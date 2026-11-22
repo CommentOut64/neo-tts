@@ -1,11 +1,13 @@
 import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
+import Module from "node:module";
 import { describe, expect, it, vi } from "vitest";
 
 import {
   APP_CHECK_UPDATE_CHANNEL,
   APP_OPEN_EXTERNAL_URL_CHANNEL,
+  APP_PROJECT_SAVE_DIALOG_CHANNEL,
   APP_REQUEST_EXIT_CHANNEL,
   APP_RESTART_AND_APPLY_UPDATE_CHANNEL,
   APP_START_UPDATE_DOWNLOAD_CHANNEL,
@@ -1262,5 +1264,62 @@ describe("desktop main", () => {
     });
 
     expect(handledChannels).not.toContain("app:renderer-log");
+  });
+
+  it("joins initialDir and suggestedName with path.join in APP_PROJECT_SAVE_DIALOG_CHANNEL", async () => {
+    const handlers = new Map<string, (...args: unknown[]) => Promise<unknown> | unknown>();
+    await runMain({
+      app: {
+        requestSingleInstanceLock: () => true,
+        whenReady: async () => {},
+        on: () => {},
+        quit: () => {},
+      },
+      ipcMain: {
+        handle: (channel, listener) => {
+          handlers.set(channel, listener);
+        },
+        on: () => {},
+      },
+      projectRoot: "F:/neo-tts",
+      runtimeLogger: {
+        info: vi.fn(),
+        warn: vi.fn(),
+        error: vi.fn(),
+      },
+      startBackend: async () => createBackendOwnerStub(createDeferred<Error | null>().promise),
+      createMainWindow: () => createWindowStub(),
+    });
+
+    const saveHandler = handlers.get(APP_PROJECT_SAVE_DIALOG_CHANNEL);
+    expect(saveHandler).toBeTypeOf("function");
+
+    const showSaveDialog = vi
+      .fn()
+      .mockResolvedValueOnce({ canceled: false, filePath: path.join("F:/projects", "demo.neo") })
+      .mockResolvedValueOnce({ canceled: true, filePath: "" });
+    const originalLoad = (Module as unknown as { _load: (...args: unknown[]) => unknown })._load;
+    (Module as unknown as { _load: (...args: unknown[]) => unknown })._load = function (
+      request: string,
+      ...rest: unknown[]
+    ) {
+      if (request === "electron") {
+        return { dialog: { showSaveDialog } };
+      }
+      return originalLoad.call(this, request, ...rest);
+    };
+    try {
+      const selected = await saveHandler!({}, { initialDir: "F:/projects", suggestedName: "demo.neo" });
+      expect(selected).toBe(path.join("F:/projects", "demo.neo"));
+      expect(showSaveDialog).toHaveBeenCalledWith({
+        defaultPath: path.join("F:/projects", "demo.neo"),
+        filters: [{ name: "Neo project", extensions: ["neo"] }],
+      });
+
+      const canceled = await saveHandler!({}, { initialDir: "F:/projects", suggestedName: "demo.neo" });
+      expect(canceled).toBeNull();
+    } finally {
+      (Module as unknown as { _load: (...args: unknown[]) => unknown })._load = originalLoad;
+    }
   });
 });

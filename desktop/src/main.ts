@@ -491,10 +491,13 @@ export async function runMain(options: RunMainOptions): Promise<void> {
 	options.ipcMain.handle(APP_PROJECT_SAVE_DIALOG_CHANNEL, async (_event, request) => {
 		const { dialog } = require("electron") as typeof import("electron");
 		const input = request && typeof request === "object" ? request as { initialDir?: unknown; suggestedName?: unknown } : {};
+		const initialDir = typeof input.initialDir === "string" && input.initialDir.length > 0 ? input.initialDir : undefined;
+		const suggestedName = typeof input.suggestedName === "string" && input.suggestedName.length > 0 ? input.suggestedName : undefined;
+		const defaultPath = initialDir && suggestedName
+			? path.join(initialDir, suggestedName)
+			: suggestedName ?? initialDir;
 		const result = await dialog.showSaveDialog({
-			defaultPath: typeof input.suggestedName === "string" && input.suggestedName.length > 0
-				? input.suggestedName
-				: typeof input.initialDir === "string" ? input.initialDir : undefined,
+			defaultPath,
 			filters: [{ name: "Neo project", extensions: ["neo"] }],
 		});
 		return result.canceled ? null : result.filePath ?? null;
