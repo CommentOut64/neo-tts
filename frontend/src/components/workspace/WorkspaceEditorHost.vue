@@ -14,6 +14,7 @@ import { registerWorkspaceExitHandlers } from "@/composables/useWorkspaceExitBri
 import { useWorkspaceLightEdit } from "@/composables/useWorkspaceLightEdit";
 import { useWorkspaceAutoplay } from "@/composables/useWorkspaceAutoplay";
 import { useParameterPanel } from "@/composables/useParameterPanel";
+import { useProjectCapability } from "@/composables/useProjectLifecycle";
 import { useWorkspaceListReorder } from "@/composables/useWorkspaceListReorder";
 import { useWorkspaceReorderDraft } from "@/composables/useWorkspaceReorderDraft";
 import type { EditableEdge, EditableSegment } from "@/types/editSession";
@@ -98,6 +99,7 @@ const workspaceProcessing = useWorkspaceProcessing();
 const segmentSelection = useSegmentSelection();
 const { isAutoPlayEnabled, toggleAutoPlay } = useWorkspaceAutoplay();
 const parameterPanel = useParameterPanel();
+const projectCapability = useProjectCapability();
 const reorderDraft = useWorkspaceReorderDraft();
 
 const endSessionDialogVisible = ref(false);
@@ -260,6 +262,45 @@ function areSegmentDraftsEqual(
     left.terminal_source === right.terminal_source;
 }
 
+function areSegmentDraftMapsEqual(
+  left: Map<string, WorkspaceSegmentTextDraft>,
+  right: Record<string, WorkspaceSegmentTextDraft>,
+): boolean {
+  const rightEntries = Object.entries(right);
+  if (left.size !== rightEntries.length) {
+    return false;
+  }
+  return rightEntries.every(([segmentId, rightDraft]) => {
+    const leftDraft = left.get(segmentId);
+    return leftDraft !== undefined && areSegmentDraftsEqual(leftDraft, rightDraft);
+  });
+}
+
+function buildSourceDocFromSessionSegments(
+  drafts: Map<string, WorkspaceSegmentTextDraft> = lightEdit.draftTextBySegmentId.value,
+) {
+  return buildWorkspaceSourceDoc({
+    segments: sortedReadySegments.value.map((segment) => {
+      const draft = drafts.get(segment.segment_id);
+      return {
+        segmentId: segment.segment_id,
+        orderKey: segment.order_key,
+        stem: draft ? draft.stem : segment.stem,
+        terminal_raw: draft ? draft.terminal_raw : (segment.terminal_raw ?? ""),
+        terminal_closer_suffix: draft
+          ? draft.terminal_closer_suffix
+          : (segment.terminal_closer_suffix ?? ""),
+        terminal_source: draft
+          ? draft.terminal_source
+          : (segment.terminal_source ?? "synthetic"),
+        detectedLanguage: segment.detected_language ?? null,
+        textLanguage: segment.text_language ?? null,
+      };
+    }),
+    edges: workspaceEdges.value,
+  });
+}
+
 function getSessionSegmentById(segmentId: string): EditableSegment | undefined {
   return sortedReadySegments.value.find((segment) => segment.segment_id === segmentId);
 }
@@ -415,7 +456,7 @@ const canStartFreshReorder = computed(() =>
     hasTextDraft: lightEdit.dirtyCount.value > 0,
     hasParameterDraft: parameterPanel.hasDirty.value,
     hasPendingRerender: pendingRerenderTargets.value.count > 0,
-    canMutate: runtimeState.canMutate.value,
+    canMutate: runtimeState.canMutate.value && !projectCapability.readOnly.value,
     isInteractionLocked: workspaceProcessing.isInteractionLocked.value,
   }),
 );
@@ -431,6 +472,7 @@ const modeLabel = computed(() => (isEditing.value ? "编辑态" : "展示态"));
 const compositionAvailable = computed(
   () => semanticDocument.value.compositionAvailability.ready,
 );
+const isReadOnlyProject = computed(() => projectCapability.readOnly.value);
 const isInteractionLocked = computed(
   () => workspaceProcessing.isInteractionLocked.value,
 );
@@ -478,7 +520,7 @@ const dragGhostStyle = computed<Record<string, string>>(() => {
     listReorder.pointerClientX.value === null ||
     listReorder.pointerClientY.value === null
   ) {
-    return {};
+    return {} as Record<string, string>;
   }
 
   return {
@@ -973,13 +1015,6 @@ function requestNextLayoutMode(nextMode: WorkspaceEditorLayoutMode) {
   layoutMode.value = result.layoutMode;
 }
 
-function getBackendSegmentText(segmentId: string): string {
-  const segment = sortedReadySegments.value.find(
-    (item) => item.segment_id === segmentId,
-  );
-  return segment ? buildSegmentDisplayText(segment) : "";
-}
-
 function getBackendSegmentDraft(segmentId: string): WorkspaceSegmentTextDraft {
   return backendSegmentDraftById.value[segmentId] ??
     createEmptyWorkspaceSegmentTextDraft(segmentId);
@@ -1033,6 +1068,10 @@ function onEditorCreate({ editor }: { editor: any }) {
 
 function startEditMode(clickEvent?: MouseEvent) {
   if (isEditing.value) {
+    return;
+  }
+  if (isReadOnlyProject.value) {
+    ElMessage.warning("当前项目处于只读降级状态，禁止编辑正文");
     return;
   }
   if (!ensureNoReorderDraft()) {
@@ -1466,6 +1505,9 @@ function onCanvasContextMenu(event: MouseEvent) {
   if (isEditing.value) {
     return;
   }
+  if (isReadOnlyProject.value) {
+    return;
+  }
 
   const target = findCanvasTarget(event.target as any);
   if (target?.type !== "segment" || !target.segmentId) {
@@ -1602,7 +1644,7 @@ watch(
     } else {
       if (
         shouldPreserveLocalTextDraftsOnVersionChange({
-          previousSessionKey,
+          previousSessionKey: previousSessionKey ?? null,
           nextSessionKey,
           isEditing: isEditing.value,
           dirtySegmentIds: lightEdit.dirtySegmentIds.value,
@@ -1623,19 +1665,7 @@ watch(
         isEditing.value = false;
         syncDisplayDocument();
       } else {
-        setSourceDoc(buildWorkspaceSourceDoc({
-          segments: sortedReadySegments.value.map((segment) => ({
-            segmentId: segment.segment_id,
-            orderKey: segment.order_key,
-            stem: segment.stem,
-            terminal_raw: segment.terminal_raw ?? "",
-            terminal_closer_suffix: segment.terminal_closer_suffix ?? "",
-            terminal_source: segment.terminal_source ?? "synthetic",
-            detectedLanguage: segment.detected_language ?? null,
-            textLanguage: segment.text_language ?? null,
-          })),
-          edges: workspaceEdges.value,
-        }));
+        setSourceDoc(buildSourceDocFromSessionSegments());
         sourceDocSessionKey.value = currentSessionKey.value;
         editingSourceDocBaseline.value = null;
         editingCompositionLayoutHintsBaseline.value = null;
@@ -1665,9 +1695,27 @@ watch(
 watch(
   sourceDocSegmentDrafts,
   (nextDrafts) => {
-    lightEdit.replaceAllDrafts(nextDrafts);
+    if (!areSegmentDraftMapsEqual(lightEdit.draftTextBySegmentId.value, nextDrafts)) {
+      lightEdit.replaceAllDrafts(nextDrafts);
+    }
   },
   { immediate: true, deep: true },
+);
+
+watch(
+  () => lightEdit.draftTextBySegmentId.value,
+  (nextDrafts) => {
+    // 项目打开/恢复或外部清空草稿时同步更新展示态 sourceDoc
+    if (isEditing.value || sortedReadySegments.value.length === 0) {
+      return;
+    }
+    if (areSegmentDraftMapsEqual(nextDrafts, sourceDocSegmentDrafts.value)) {
+      return;
+    }
+    setSourceDoc(buildSourceDocFromSessionSegments(nextDrafts));
+    syncDisplayDocument(true);
+  },
+  { immediate: true },
 );
 
 watch(
@@ -1849,7 +1897,7 @@ watch(isEditing, (editing) => {
         <button
           v-if="!isEditing && segmentCount > 0"
           class="rounded border border-border px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-secondary/50"
-          :disabled="isInteractionLocked"
+          :disabled="isInteractionLocked || isReadOnlyProject"
           @click="enterEditMode"
         >
           编辑正文
@@ -1913,7 +1961,7 @@ watch(isEditing, (editing) => {
     />
 
     <div
-      v-if="listReorder.mode === 'dragging' && listReorder.draggingSegmentId"
+      v-if="listReorder.mode.value === 'dragging' && listReorder.draggingSegmentId.value"
       class="workspace-reorder-ghost"
       :style="dragGhostStyle"
     >

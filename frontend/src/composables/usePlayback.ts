@@ -383,10 +383,11 @@ export function usePlayback() {
       syncCursorState();
     }
 
-    if (playbackCursorError.value) {
+    const cursorErrorAfterSync = playbackCursorError.value as Error | null;
+    if (cursorErrorAfterSync) {
       console.warn("[playback] play aborted due to cursor error", {
         currentSample: currentSample.value,
-        error: playbackCursorError.value.message,
+        error: cursorErrorAfterSync.message,
       });
       return;
     }

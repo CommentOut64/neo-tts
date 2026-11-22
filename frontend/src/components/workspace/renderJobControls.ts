@@ -46,7 +46,7 @@ export function resolveWorkspaceProgressState({
   renderJob,
 }: {
   inferenceProgress?: InferenceProgressState | null;
-  renderJob?: RenderJobResponse | null;
+  renderJob?: Pick<RenderJobResponse, "status"> | null;
 }): WorkspaceProgressState {
   const inferenceStatus = inferenceProgress?.status;
   const inferenceActive = Boolean(

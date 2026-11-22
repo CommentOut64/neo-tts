@@ -140,7 +140,7 @@ describe("useWorkspaceExitBridge", () => {
     expect(() => useWorkspaceExitBridge().clearDraft()).not.toThrow();
   });
 
-  it("退出编排器在 save_and_exit 时调用 flushDraft", async () => {
+  it("退出编排器在 save_and_exit 时调用 flushDraft 与 saveProjectBeforeExit 且不提交参数", async () => {
     const sequence: string[] = [];
     const { registerWorkspaceExitHandlers } = await import(
       "../src/composables/useWorkspaceExitBridge"
@@ -152,6 +152,11 @@ describe("useWorkspaceExitBridge", () => {
       },
       clearDraft: () => {
         sequence.push("clear-draft");
+      },
+      hasDirtyProject: () => true,
+      saveProjectBeforeExit: async () => {
+        sequence.push("save-project-before-exit");
+        return true;
       },
     });
     parameterPanelMock.hasDirty.value = true;
@@ -173,9 +178,10 @@ describe("useWorkspaceExitBridge", () => {
 
     expect(sequence).toEqual([
       "flush-draft",
-      "submit-parameter-draft",
+      "save-project-before-exit",
       "prepare-exit",
     ]);
+    expect(parameterPanelMock.submitDraft).not.toHaveBeenCalled();
     unregister();
   });
 

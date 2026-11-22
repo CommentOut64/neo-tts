@@ -59,6 +59,9 @@ const {
       hasPendingTextChanges: vi.fn(() => false),
       flushDraft: vi.fn(),
       clearDraft: vi.fn(),
+      hasDirtyProject: vi.fn(() => false),
+      saveProjectBeforeExit: vi.fn().mockResolvedValue(true),
+      discardProjectBeforeExit: vi.fn(),
     },
     editSessionApiMock: {
       pauseRenderJob: vi.fn().mockResolvedValue(undefined),
@@ -133,6 +136,8 @@ describe("useAppExit", () => {
     };
     parameterPanelMock.hasDirty.value = false;
     workspaceExitBridgeMock.hasPendingTextChanges.mockReturnValue(false);
+    workspaceExitBridgeMock.hasDirtyProject.mockReturnValue(false);
+    workspaceExitBridgeMock.saveProjectBeforeExit.mockResolvedValue(true);
     editSessionApiMock.waitForRenderJobTerminal.mockResolvedValue("paused");
     systemApiMock.prepareExit.mockResolvedValue({
       status: "prepared",
@@ -188,9 +193,10 @@ describe("useAppExit", () => {
     expect(systemApiMock.prepareExit).not.toHaveBeenCalled();
   });
 
-  it("选择保存修改并退出时会先暂停任务，再保存文本，再提交参数，再调 prepare-exit", async () => {
+  it("选择保存修改并退出时会先暂停任务，再保存文本草稿并触发项目保存，且不调用 submitDraft", async () => {
     const sequence: string[] = [];
     workspaceExitBridgeMock.hasPendingTextChanges.mockReturnValue(true);
+    workspaceExitBridgeMock.hasDirtyProject.mockReturnValue(true);
     parameterPanelMock.hasDirty.value = true;
     runtimeStateMock.currentRenderJob.value = {
       job_id: "job-1",
@@ -207,6 +213,10 @@ describe("useAppExit", () => {
     });
     workspaceExitBridgeMock.flushDraft.mockImplementation(() => {
       sequence.push("flush-draft");
+    });
+    workspaceExitBridgeMock.saveProjectBeforeExit.mockImplementation(async () => {
+      sequence.push("save-project-before-exit");
+      return true;
     });
     parameterPanelMock.submitDraft.mockImplementation(async () => {
       sequence.push("submit-parameter-draft");
@@ -230,9 +240,10 @@ describe("useAppExit", () => {
       "pause-render-job",
       "wait-render-job",
       "flush-draft",
-      "submit-parameter-draft",
+      "save-project-before-exit",
       "prepare-exit",
     ]);
+    expect(parameterPanelMock.submitDraft).not.toHaveBeenCalled();
     expect(parameterPanelMock.discardDraft).not.toHaveBeenCalled();
     expect(workspaceExitBridgeMock.clearDraft).not.toHaveBeenCalled();
   });

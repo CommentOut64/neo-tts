@@ -4,10 +4,17 @@ import {
   resolveReferenceSelectionBySource,
   resolveReferenceSelectionForBinding,
 } from "@/features/reference-binding";
-import type { VoiceProfile } from "@/types/tts";
+import type { InferenceParams, VoiceProfile } from "@/types/tts";
 import VoiceSelect from "@/components/VoiceSelect.vue";
 import InferenceSettingsPanel from "@/components/InferenceSettingsPanel.vue";
 import type { InputTextLanguage } from "@/composables/useInputDraft";
+import { useProjectCapability } from "@/composables/useProjectLifecycle";
+
+type InferenceSettingsPanelParams = Omit<
+  InferenceParams,
+  "chunk_length" | "text_split_method"
+> &
+  Partial<Pick<InferenceParams, "chunk_length" | "text_split_method">>;
 
 const props = defineProps<{
   modelValue: {
@@ -44,15 +51,20 @@ const emit = defineEmits<{
   reset: [];
 }>();
 
+const projectCapability = useProjectCapability();
+const isReadOnlyProject = computed(() => projectCapability.readOnly.value);
+
 const selectedVoice = computed(() => {
   return props.voices.find((v) => v.name === props.modelValue.voice_id) || null;
 });
 
 function update(key: string, value: any) {
+  if (isReadOnlyProject.value) return;
   emit("update:modelValue", { ...props.modelValue, [key]: value });
 }
 
 function handleVoiceChange(val: string) {
+  if (isReadOnlyProject.value) return;
   const v = props.voices.find((vo) => vo.name === val);
   const newParams = { ...props.modelValue, voice_id: val };
   if (v && v.defaults) {
@@ -79,6 +91,7 @@ function handleVoiceChange(val: string) {
 }
 
 function handleReferenceSourceChange(source: "preset" | "custom") {
+  if (isReadOnlyProject.value) return;
   if (!props.modelValue.voice_id) {
     update("ref_source", source);
     return;
@@ -101,19 +114,24 @@ function handleReferenceSourceChange(source: "preset" | "custom") {
   });
 }
 
-function handleInferenceParamsUpdate(nextParams: typeof props.modelValue) {
+function handleInferenceParamsUpdate(nextParams: InferenceSettingsPanelParams) {
+  if (isReadOnlyProject.value) return;
   if (nextParams.text_lang !== props.modelValue.text_lang) {
     emit("request-text-language-change", nextParams.text_lang as InputTextLanguage);
     return;
   }
 
-  emit("update:modelValue", nextParams);
+  emit("update:modelValue", {
+    ...props.modelValue,
+    ...nextParams,
+  });
 }
 </script>
 
 <template>
   <div
     class="space-y-5 w-full h-full overflow-y-auto scrollbar-thin scrollbar-thumb-border scrollbar-track-transparent"
+    :class="isReadOnlyProject ? 'pointer-events-none select-none opacity-60' : ''"
   >
     <!-- 顶部状态卡片 -->
     <section class="bg-card rounded-card p-4 shadow-card border border-border dark:border-transparent animate-fall">

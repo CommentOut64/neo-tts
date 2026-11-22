@@ -9,6 +9,7 @@ import { createSegmentRerenderQueue } from "./segmentRerenderQueue";
 import { resolveMainActionButtonState } from "./mainActionButtonState";
 import { resolveRerenderTargets } from "./rerenderTargets";
 import { useParameterPanel } from "@/composables/useParameterPanel";
+import { useProjectCapability } from "@/composables/useProjectLifecycle";
 import { useWorkspaceProcessing } from "@/composables/useWorkspaceProcessing";
 import { useWorkspaceReorderDraft } from "@/composables/useWorkspaceReorderDraft";
 import { useSegmentSelection } from "@/composables/useSegmentSelection";
@@ -27,6 +28,7 @@ const {
 } = editSession;
 const runtimeState = useRuntimeState();
 const workspaceProcessing = useWorkspaceProcessing();
+const projectCapability = useProjectCapability();
 const reorderDraft = useWorkspaceReorderDraft();
 const segmentSelection = useSegmentSelection();
 const rerenderTargets = computed(() =>
@@ -116,7 +118,11 @@ const buttonState = computed(() =>
     hasReorderDraft: reorderDraft.hasDraft.value,
     canRandomDraw: randomDrawSegmentId.value !== null,
     canInitialize: false,
-    canMutate: runtimeState.canMutate.value && !workspaceProcessing.isInteractionLocked.value,
+    canMutate:
+      runtimeState.canMutate.value &&
+      !workspaceProcessing.isInteractionLocked.value &&
+      projectCapability.canRender.value &&
+      !projectCapability.readOnly.value,
   }),
 );
 const canShowDiscardBubble = computed(

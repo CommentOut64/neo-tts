@@ -37,6 +37,22 @@ export function useWorkspaceLightEdit() {
     return dirtySegmentIds.value.has(segId);
   };
 
+  const exportSegmentTextDrafts = (): Record<string, WorkspaceSegmentTextDraft> => {
+    return Object.fromEntries(
+      Array.from(draftTextBySegmentId.value.entries()).map(([segId, draft]) => [segId, { ...draft }]),
+    );
+  };
+
+  const restoreSegmentTextDrafts = (
+    drafts: Record<string, WorkspaceSegmentTextDraft> | Map<string, WorkspaceSegmentTextDraft> | null | undefined,
+  ): void => {
+    if (!drafts) {
+      replaceAllDrafts({});
+      return;
+    }
+    replaceAllDrafts(drafts);
+  };
+
   return {
     draftTextBySegmentId: computed(() => new Map(draftTextBySegmentId.value)),
     dirtySegmentIds: computed(() => new Set(dirtySegmentIds.value)),
@@ -53,6 +69,8 @@ export function useWorkspaceLightEdit() {
     clearDraft,
     clearAll,
     replaceAllDrafts,
+    exportSegmentTextDrafts,
+    restoreSegmentTextDrafts,
     getDraft,
     isDirty,
   };

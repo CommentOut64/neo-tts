@@ -32,6 +32,7 @@ const params = ref({
   temperature: 1.0,
   top_p: 1.0,
   top_k: 15,
+  noise_scale: 0.35,
   pause_length: 0.3,
   text_lang: 'auto',
   text_split_method: 'cut5',
@@ -74,6 +75,7 @@ watch(selectedVoice, (voice) => {
     temperature: voice.defaults.temperature,
     top_p: voice.defaults.top_p,
     top_k: voice.defaults.top_k,
+    noise_scale: voice.defaults.noise_scale ?? 0.35,
     pause_length: voice.defaults.pause_length,
     text_lang: 'auto',
     text_split_method: 'cut5',
@@ -153,6 +155,7 @@ function resetParams() {
     temperature: voice.defaults.temperature,
     top_p: voice.defaults.top_p,
     top_k: voice.defaults.top_k,
+    noise_scale: voice.defaults.noise_scale ?? 0.35,
     pause_length: voice.defaults.pause_length,
     text_lang: 'auto',
     text_split_method: 'cut5',
@@ -229,6 +232,7 @@ async function init() {
       if (typeof p.temperature === 'number') params.value.temperature = p.temperature
       if (typeof p.top_p === 'number') params.value.top_p = p.top_p
       if (typeof p.top_k === 'number') params.value.top_k = p.top_k
+      if (typeof p.noise_scale === 'number') params.value.noise_scale = p.noise_scale
       if (typeof p.pause_length === 'number') params.value.pause_length = p.pause_length
       if (typeof p.text_lang === 'string') params.value.text_lang = p.text_lang
       if (typeof p.text_split_method === 'string') params.value.text_split_method = p.text_split_method

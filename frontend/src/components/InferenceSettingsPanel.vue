@@ -61,7 +61,7 @@ function update<K extends keyof InferenceSettingsPanelParams>(
           <ParameterSlider :model-value="params.top_k" label="Top K" :min="1" :max="50" :step="1" tooltip="候选 token 数量" @update:model-value="update('top_k', $event)" />
           <ParameterSlider v-if="props.showNoiseScale" :model-value="params.noise_scale ?? 0.35" label="Noise Scale" :min="0.1" :max="1.0" :step="0.05" tooltip="控制 SoVITS 解码噪声" @update:model-value="update('noise_scale', $event)" />
           <ParameterSlider :model-value="params.pause_length" label="停顿时长" :min="0.0" :max="1.0" :step="0.05" unit="s" tooltip="分段间停顿秒数" @update:model-value="update('pause_length', $event)" />
-          <ParameterSlider v-if="props.showChunkLength" :model-value="params.chunk_length" label="分段长度" :min="10" :max="100" :step="1" tooltip="文本分段字符数" @update:model-value="update('chunk_length', $event)" />
+          <ParameterSlider v-if="props.showChunkLength" :model-value="params.chunk_length ?? 50" label="分段长度" :min="10" :max="100" :step="1" tooltip="文本分段字符数" @update:model-value="update('chunk_length', $event)" />
           <div class="flex flex-col gap-3">
             <label class="text-[13px] font-semibold text-foreground">文本语言</label>
             <el-select :model-value="params.text_lang" size="small" class="!w-min" style="min-width: 90px;" @update:model-value="update('text_lang', $event)">

@@ -19,10 +19,13 @@ export type ProjectActionResponse = {
   ok: boolean;
   project_id: string | null;
   workspace_id: string | null;
-  workspace_path?: string;
+  workspace_path?: string | null;
+  target_path?: string | null;
   save_revision: number;
   dirty: boolean;
   last_save_stale?: boolean;
+  model_resolution_status?: "exact" | "read_only_degraded" | "incompatible" | string;
+  model_diagnostics?: Record<string, unknown> | null;
   capability: ProjectCapability;
   project?: Record<string, unknown>;
   error?: ProjectError;

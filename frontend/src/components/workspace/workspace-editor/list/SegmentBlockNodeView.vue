@@ -12,9 +12,21 @@ const segmentId = computed(() =>
   typeof props.node.attrs.segmentId === "string" ? props.node.attrs.segmentId : "",
 );
 
+type SegmentDecorationStorage = {
+  state?: {
+    renderMap?: { orderedSegmentIds?: string[] };
+    showReorderHandle?: boolean;
+  };
+};
+
+function readDecorationStorage() {
+  return (props.editor.storage as unknown as { segmentDecoration?: SegmentDecorationStorage })
+    .segmentDecoration;
+}
+
 const lineNumberLabel = computed(() => {
-  const orderedSegmentIds = props.editor.storage.segmentDecoration?.state?.renderMap
-    ?.orderedSegmentIds as string[] | undefined;
+  const orderedSegmentIds = readDecorationStorage()?.state?.renderMap
+    ?.orderedSegmentIds;
   if (!orderedSegmentIds || segmentId.value.length === 0) {
     return "";
   }
@@ -24,7 +36,7 @@ const lineNumberLabel = computed(() => {
 });
 
 const showReorderHandle = computed(() => {
-  return Boolean(props.editor.storage.segmentDecoration?.state?.showReorderHandle);
+  return Boolean(readDecorationStorage()?.state?.showReorderHandle);
 });
 </script>
 

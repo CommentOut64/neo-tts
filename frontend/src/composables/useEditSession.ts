@@ -350,13 +350,11 @@ export function useEditSession() {
       return
     }
 
-    if (sessionStatus.value !== 'ready') {
-      if (sessionStatus.value === 'empty') {
-        resetSessionState()
-      } else {
-        formalStateStatus.value = 'idle'
-        clearFormalResources()
-      }
+    if (sessionStatus.value === 'empty') {
+      resetSessionState()
+    } else {
+      formalStateStatus.value = 'idle'
+      clearFormalResources()
     }
   }
 

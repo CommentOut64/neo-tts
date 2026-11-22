@@ -29,8 +29,12 @@ const title = computed(() => {
 });
 
 const isDirty = computed(() => {
-  const dirtyEdgeIds = (props.editor.storage.segmentDecoration?.state?.dirtyEdgeIds ??
-    new Set<string>()) as Set<string>;
+  const decorationStorage = (
+    props.editor.storage as unknown as {
+      segmentDecoration?: { state?: { dirtyEdgeIds?: Set<string> } };
+    }
+  ).segmentDecoration;
+  const dirtyEdgeIds = decorationStorage?.state?.dirtyEdgeIds ?? new Set<string>();
   return shouldHighlightPauseBoundaryAsDirty({
     edgeId:
       typeof props.node.attrs.edgeId === "string" ? props.node.attrs.edgeId : null,

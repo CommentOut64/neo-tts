@@ -13,18 +13,20 @@ async function handleClear() {
 
   try {
     await runClearInputDraftFlow({
-      confirmClearDraft: () => ElMessageBox.confirm(
-        '这会同时清空输入框和当前会话，请先导出音频后再清空',
-        '清空输入与会话',
-        {
-          confirmButtonText: '确认清空',
-          cancelButtonText: '取消',
-          type: 'warning',
-          closeOnClickModal: false,
-          closeOnPressEscape: false,
-          lockScroll: false,
-        },
-      ),
+      confirmClearDraft: async () => {
+        await ElMessageBox.confirm(
+          '这会同时清空输入框和当前会话，请先导出音频后再清空',
+          '清空输入与会话',
+          {
+            confirmButtonText: '确认清空',
+            cancelButtonText: '取消',
+            type: 'warning',
+            closeOnClickModal: false,
+            closeOnPressEscape: false,
+            lockScroll: false,
+          },
+        )
+      },
       executeClear: async () => {
         await editSession.endSession({
           nextInputText: '',

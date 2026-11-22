@@ -32,9 +32,16 @@ import ExportDialog from '@/components/workspace/ExportDialog.vue'
 import ParameterDraftConfirm from '@/components/workspace/ParameterDraftConfirm.vue'
 import { resolveWorkspaceEntryAction } from '@/components/workspace/sessionHandoff'
 import { buildTextLanguageResolutionDialogModel } from '@/utils/textLanguageResolution'
+import ProjectToolbar from '@/components/project/ProjectToolbar.vue'
+import ReadOnlyCapabilityBanner from '@/components/project/ReadOnlyCapabilityBanner.vue'
+import ProjectErrorDialog from '@/components/project/ProjectErrorDialog.vue'
+import { confirmUnsavedProjectChanges } from '@/components/project/unsavedChangesGuard'
 import { useProjectLifecycle } from '@/composables/useProjectLifecycle'
 import { useWorkspaceDraftPersistence } from '@/composables/useWorkspaceDraftPersistence'
-import { chooseNeoProjectFile, chooseNeoProjectSavePath } from '@/platform/projectFileDialog'
+import { useWorkspaceLightEdit } from '@/composables/useWorkspaceLightEdit'
+import { useWorkspaceReorderDraft } from '@/composables/useWorkspaceReorderDraft'
+import { registerWorkspaceExitHandlers, useWorkspaceExitBridge } from '@/composables/useWorkspaceExitBridge'
+import { chooseLegacySessionFile, chooseNeoProjectFile, chooseNeoProjectSavePath } from '@/platform/projectFileDialog'
 import type { ProjectPayload } from '@/types/projects'
 
 const route = useRoute()
@@ -49,6 +56,7 @@ const {
   snapshot,
   timeline,
   documentVersion,
+  appliedText,
   segments,
   edges,
   groups,
@@ -67,7 +75,11 @@ const {
 const { currentRenderJob } = useRuntimeState()
 const parameterPanel = useParameterPanel()
 const workspaceDraftPersistence = useWorkspaceDraftPersistence()
+const lightEdit = useWorkspaceLightEdit()
+const reorderDraft = useWorkspaceReorderDraft()
 const suppressRebuildPrompt = ref(false)
+const isRestoringProject = ref(false)
+const pendingProjectSwitchClear = ref(false)
 const restoredProjectSession = ref(false)
 const { exportDialogVisible, closeExportDialog } = useWorkspaceDialogState()
 const voices = ref<VoiceProfile[]>([])
@@ -274,6 +286,8 @@ function buildProjectPayload(): ProjectPayload {
     baseSnapshotId: snapshotId,
     inputRevision: draftRevision.value,
     parameterPatch: parameterPanel.draftPatch.value as Record<string, unknown>,
+    stagedOrder: reorderDraft.stagedOrder.value,
+    segmentTextDrafts: lightEdit.exportSegmentTextDrafts(),
     inputDraft: {
       text: text.value,
       draftRevision: draftRevision.value,
@@ -291,6 +305,7 @@ function buildProjectPayload(): ProjectPayload {
       project_id: documentId,
       workspace_id: null,
       head_snapshot_id: snapshotId,
+      baseline_snapshot_id: null,
       timeline_manifest_id: timelineId,
       head_revision: version,
       baseline_revision: 0,
@@ -311,6 +326,9 @@ function buildProjectPayload(): ProjectPayload {
       config: {
         default_render_profile_id: snapshot.value?.default_render_profile_id ?? null,
         default_voice_binding_id: snapshot.value?.default_voice_binding_id ?? null,
+        timeline_manifest_id: timelineId,
+        block_ids: timeline.value?.block_entries?.map((entry) => entry.block_asset_id) ?? [],
+        composition_manifest_id: null,
         render_profiles: renderProfiles.value,
         voice_bindings: voiceBindings.value,
         groups: groups.value,
@@ -368,107 +386,254 @@ function buildProjectPayload(): ProjectPayload {
   }
 }
 
+function clearLocalProjectDrafts() {
+  workspaceDraftPersistence.clearAllSnapshots()
+  lightEdit.clearAll()
+  parameterPanel.discardDraft()
+  reorderDraft.clearDraft()
+  setText("")
+}
+
 const projectLifecycle = useProjectLifecycle({
   capture: buildProjectPayload,
-  flushDraft: async () => {
-    if (parameterPanel.hasDirty.value) {
-      await parameterPanel.submitDraft()
+  flushDraft: () => {
+    const exitBridge = useWorkspaceExitBridge()
+    if (exitBridge.hasPendingTextChanges()) {
+      exitBridge.flushDraft()
     }
   },
   restore: async (project) => {
     suppressRebuildPrompt.value = true
+    isRestoringProject.value = true
     restoredProjectSession.value = Boolean(
       project && typeof project === "object" && (
         typeof project.head_snapshot_id === "string" ||
         typeof project.baseline_snapshot_id === "string"
       ),
     )
+    if (pendingProjectSwitchClear.value) {
+      pendingProjectSwitchClear.value = false
+      clearLocalProjectDrafts()
+    }
+    const hadLocalTextInput = text.value.trim().length > 0 && draftRevision.value > 0
+    const hadLocalParameterDraft = parameterPanel.hasDirty.value
+    const hadLocalLightEditDraft = lightEdit.dirtyCount.value > 0
+    const hadLocalReorderDraft = reorderDraft.hasDraft.value
     const rawDraft = project && typeof project.draft_payload === "object"
       ? project.draft_payload
       : null
     const restoredEnvelope = workspaceDraftPersistence.restoreEnvelope(rawDraft)
-    // Keep an existing local draft on conflict.  A server-captured draft is
-    // only adopted when the input surface is empty, then formal state loads.
+    // Load formal state first so segment/document compatibility is verified
+    // before adopting any draft layers, and keep local drafts on conflict.
     try {
-      if (restoredEnvelope) {
-        setText(restoredEnvelope.inputDraft.text)
-      }
       await discoverSession()
-      if (!restoredEnvelope && appliedText.value) {
+      const currentDocumentId = snapshot.value?.document_id ?? null
+      const currentSegmentIds = (snapshot.value?.segments ?? segments.value).map((s) => s.segment_id)
+      const segmentIdSet = new Set(currentSegmentIds)
+      const isEnvelopeCompatible = Boolean(
+        restoredEnvelope &&
+        (!currentDocumentId || restoredEnvelope.documentId === currentDocumentId),
+      )
+
+      if (isEnvelopeCompatible && restoredEnvelope && !hadLocalTextInput) {
+        setText(restoredEnvelope.inputDraft.text)
+        const refDraft = restoredEnvelope.inputDraft.referenceDraft
+        if (refDraft) {
+          if (typeof refDraft.voice_id === "string" && refDraft.voice_id) {
+            initParams.value.voice_id = refDraft.voice_id
+          }
+          if (refDraft.ref_source === "preset" || refDraft.ref_source === "custom") {
+            initParams.value.ref_source = refDraft.ref_source
+          }
+          if (typeof refDraft.ref_text === "string") {
+            initParams.value.ref_text = refDraft.ref_text
+          }
+          if (typeof refDraft.ref_lang === "string") {
+            initParams.value.ref_lang = refDraft.ref_lang
+          }
+        }
+      } else if (!restoredEnvelope && !hadLocalTextInput && appliedText.value) {
         backfillInputDraftFromAppliedText(appliedText.value)
       }
+
+      if (isEnvelopeCompatible && restoredEnvelope) {
+        if (!hadLocalParameterDraft) {
+          parameterPanel.restoreDraftPatch(restoredEnvelope.parameterPatch)
+        }
+        if (!hadLocalLightEditDraft) {
+          const compatibleSegmentDrafts = Object.fromEntries(
+            Object.entries(restoredEnvelope.segmentTextDrafts).filter(([segId]) => segmentIdSet.has(segId)),
+          )
+          lightEdit.restoreSegmentTextDrafts(compatibleSegmentDrafts)
+        }
+        if (!hadLocalReorderDraft && Array.isArray(restoredEnvelope.stagedOrder)) {
+          const staged = restoredEnvelope.stagedOrder
+          const matchesAllSegments =
+            staged.length === currentSegmentIds.length &&
+            staged.every((id) => segmentIdSet.has(id)) &&
+            new Set(staged).size === currentSegmentIds.length
+          if (matchesAllSegments) {
+            reorderDraft.setStagedOrder(staged, currentSegmentIds)
+          } else {
+            reorderDraft.clearDraft()
+          }
+        }
+      }
     } finally {
+      // 等待 restore 触发的同步/异步 watcher（含编辑器草稿回灌）冲洗完成后再解除抑制，避免打开工程即标脏
+      await nextTick()
+      await nextTick()
       promptedRebuildRevision.value = draftRevision.value
       suppressRebuildPrompt.value = false
+      isRestoringProject.value = false
     }
   },
 })
 const projectError = computed(() => projectLifecycle.lastError.value)
 const projectFileId = projectLifecycle.projectId
+const projectTargetPath = projectLifecycle.targetPath
 const projectFileRevision = projectLifecycle.saveRevision
 const projectFileDirty = projectLifecycle.dirty
 const projectFileReadOnly = projectLifecycle.readOnly
-const projectFileBusy = projectLifecycle.isBusy
+const isChoosingProjectPath = ref(false)
+const projectFileBusy = computed(() => projectLifecycle.isBusy.value || isChoosingProjectPath.value)
+const projectCapability = projectLifecycle.capability
+const projectModelStatus = projectLifecycle.modelResolutionStatus
+const projectModelDiagnostics = projectLifecycle.modelDiagnostics
+const projectLastSaveStale = projectLifecycle.lastSaveStale
+const projectLifecycleState = projectLifecycle.lifecycleState
+
+async function resolveDirtyProjectBeforeSwitch(title: string, message: string): Promise<boolean> {
+  const action = await confirmUnsavedProjectChanges({
+    dirty: projectLifecycle.dirty.value,
+    readOnly: projectLifecycle.readOnly.value,
+    title,
+    message,
+  })
+  if (action === "cancel") {
+    return false
+  }
+  if (action === "save") {
+    return await handleProjectSave()
+  }
+  return true
+}
 
 async function handleProjectNew() {
-  if (projectLifecycle.dirty.value) {
-    try {
-      await ElMessageBox.confirm("当前项目有未保存修改，确认新建项目并放弃这些修改吗？", "新建项目", {
-        confirmButtonText: "新建",
-        cancelButtonText: "取消",
-        type: "warning",
-      })
-    } catch {
-      return
-    }
+  if (!(await resolveDirtyProjectBeforeSwitch("新建项目", "当前项目有未保存修改，是否在新建前保存？"))) {
+    return
   }
   if (sessionStatus.value !== "empty") await clearSession()
+  clearLocalProjectDrafts()
   restoredProjectSession.value = false
   const response = await projectLifecycle.createNew()
   if (response) ElMessage.success("已创建新项目工作区")
 }
 
-async function handleProjectOpen() {
-  const path = await chooseNeoProjectFile()
-  if (!path) return
-  const response = await projectLifecycle.open(path)
-  if (response) ElMessage.success("项目已打开")
+async function runProjectPathDialog(picker: () => Promise<string | null>): Promise<string | null> {
+  if (isChoosingProjectPath.value) {
+    return null
+  }
+  isChoosingProjectPath.value = true
+  try {
+    return await picker()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : "无法打开系统文件选择框")
+    return null
+  } finally {
+    isChoosingProjectPath.value = false
+  }
 }
 
-async function handleProjectSave() {
-  const response = await projectLifecycle.save()
-  if (response) ElMessage.success(response.dirty ? "项目已保存，但捕获后仍有新修改" : "项目已保存")
+async function handleProjectOpen() {
+  if (!(await resolveDirtyProjectBeforeSwitch("打开项目", "当前项目有未保存修改，是否在打开其他项目前保存？"))) {
+    return
+  }
+  const path = await runProjectPathDialog(() => chooseNeoProjectFile())
+  if (!path) return
+  pendingProjectSwitchClear.value = true
+  try {
+    const response = await projectLifecycle.open(path)
+    if (response) ElMessage.success("项目已打开")
+  } finally {
+    pendingProjectSwitchClear.value = false
+  }
+}
+
+async function handleProjectImportLegacy() {
+  if (!(await resolveDirtyProjectBeforeSwitch("导入旧工程", "当前项目有未保存修改，是否在导入前保存？"))) {
+    return
+  }
+  const path = await runProjectPathDialog(() => chooseLegacySessionFile())
+  if (!path) return
+  pendingProjectSwitchClear.value = true
+  try {
+    const response = await projectLifecycle.importLegacy(path)
+    if (response) ElMessage.success("已导入旧工程")
+  } finally {
+    pendingProjectSwitchClear.value = false
+  }
+}
+
+async function handleProjectSave(): Promise<boolean> {
+  if (projectLifecycle.readOnly.value) {
+    await projectLifecycle.save()
+    return false
+  }
+  let target = projectLifecycle.targetPath.value ?? undefined
+  if (!target) {
+    const chosen = await runProjectPathDialog(() =>
+      chooseNeoProjectSavePath(undefined, `${projectLifecycle.projectId.value ?? "project"}.neo`),
+    )
+    if (!chosen) return false
+    target = chosen
+  }
+  const response = await projectLifecycle.save(undefined, target)
+  if (!response) return false
+  ElMessage.success(response.dirty ? "项目已保存，但捕获后仍有新修改" : "项目已保存")
+  return true
 }
 
 async function handleProjectSaveAs() {
-  const path = await chooseNeoProjectSavePath(undefined, `${projectLifecycle.projectId.value ?? "project"}.neo`)
+  const path = await runProjectPathDialog(() =>
+    chooseNeoProjectSavePath(undefined, `${projectLifecycle.projectId.value ?? "project"}.neo`),
+  )
   if (!path) return
   const response = await projectLifecycle.saveAs(path)
   if (response) ElMessage.success("项目已另存为")
 }
 
 async function handleProjectClose() {
-  if (projectLifecycle.dirty.value) {
-    try {
-      await ElMessageBox.confirm("当前项目有未保存修改，确认关闭并放弃这些修改吗？", "关闭项目", {
-        confirmButtonText: "关闭",
-        cancelButtonText: "取消",
-        type: "warning",
-      })
-    } catch {
-      return
-    }
+  if (!(await resolveDirtyProjectBeforeSwitch("关闭项目", "当前项目有未保存修改，是否在关闭前保存？"))) {
+    return
   }
+  const closed = await projectLifecycle.close()
+  if (!closed) return
   if (sessionStatus.value !== "empty") await clearSession()
+  clearLocalProjectDrafts()
   restoredProjectSession.value = false
-  projectLifecycle.close()
 }
 
 watch(
-  [draftRevision, () => parameterPanel.hasDirty.value, sessionStatus],
+  [
+    draftRevision,
+    () => parameterPanel.draftPatch.value,
+    () => lightEdit.draftTextBySegmentId.value,
+    () => reorderDraft.stagedOrder.value,
+    sessionStatus,
+  ],
   () => {
-    if (!isBootstrappingWorkspace.value && sessionStatus.value !== "empty") projectLifecycle.markDirty(true)
+    if (
+      !isBootstrappingWorkspace.value &&
+      !suppressRebuildPrompt.value &&
+      !isRestoringProject.value &&
+      !projectLifecycle.readOnly.value &&
+      (sessionStatus.value !== "empty" || Boolean(projectLifecycle.projectId.value))
+    ) {
+      projectLifecycle.markDirty(true)
+    }
   },
+  { deep: true },
 )
 
 function applyVoiceDefaults(params: WorkspaceInitParams, voice: VoiceProfile | null): WorkspaceInitParams {
@@ -582,7 +747,11 @@ watch(
 
 async function hydrateWorkspaceRoute() {
   try {
-    const [, loadedVoices] = await Promise.all([discoverSession(), fetchVoices()])
+    const [, , loadedVoices] = await Promise.all([
+      projectLifecycle.hydrateFromBackendState(),
+      discoverSession(),
+      fetchVoices(),
+    ])
     voices.value = loadedVoices
     parameterPanel.setVoices(loadedVoices)
     if (voices.value.length === 0) return
@@ -684,11 +853,26 @@ async function handleRequestTextLanguageChange(nextLanguage: InputTextLanguage) 
   setTextLanguage(nextLanguage)
 }
 
+const unregisterProjectExitHandlers = registerWorkspaceExitHandlers({
+  hasDirtyProject: () => projectLifecycle.dirty.value,
+  saveProjectBeforeExit: async () => await handleProjectSave(),
+  discardProjectBeforeExit: () => {
+    clearLocalProjectDrafts()
+  },
+  prepareProjectForUpdate: async () => {
+    return await resolveDirtyProjectBeforeSwitch(
+      "更新应用前保存项目",
+      "检测到当前项目有未保存修改，更新需要重启应用。是否先保存后重启？",
+    )
+  },
+})
+
 onMounted(() => {
   void hydrateWorkspaceRoute()
 })
 
 onBeforeUnmount(() => {
+  unregisterProjectExitHandlers()
   closeExportDialog()
 })
 
@@ -745,7 +929,8 @@ const handleInit = async () => {
   // new initialize request against the imported project.
   if (restoredProjectSession.value && sessionStatus.value !== "ready") {
     await discoverSession()
-    if (sessionStatus.value !== "ready") {
+    const refreshedStatus: string = sessionStatus.value
+    if (refreshedStatus !== "ready") {
       ElMessage.error("项目会话尚未恢复，已取消重新初始化")
       return
     }
@@ -939,22 +1124,23 @@ watch(
 </script>
 
 <template>
-  <div class="max-w-[1440px] mx-auto px-4 lg:px-8 py-6 h-[calc(100vh-3.5rem)] flex flex-col md:flex-row gap-6">
-    <div class="fixed top-14 left-4 right-4 z-20 flex items-center gap-2 rounded-md border border-border bg-background/95 px-3 py-2 shadow-sm backdrop-blur">
-      <button class="rounded border border-border px-2 py-1 text-xs" :disabled="projectFileBusy" @click="handleProjectNew">新建</button>
-      <button class="rounded border border-border px-2 py-1 text-xs" :disabled="projectFileBusy" @click="handleProjectOpen">打开</button>
-      <button class="rounded border border-border px-2 py-1 text-xs" :disabled="projectFileBusy || projectFileReadOnly" @click="handleProjectSave">保存</button>
-      <button class="rounded border border-border px-2 py-1 text-xs" :disabled="projectFileBusy || projectFileReadOnly" @click="handleProjectSaveAs">另存为</button>
-      <button class="rounded border border-border px-2 py-1 text-xs" :disabled="projectFileBusy" @click="handleProjectClose">关闭</button>
-      <span class="ml-2 text-xs text-muted-fg">
-        {{ projectFileId || '未命名项目' }} · rev {{ projectFileRevision }}
-        <span v-if="projectFileDirty" class="text-amber-600">· 未保存</span>
-        <span v-if="projectFileReadOnly" class="text-red-600">· 只读降级</span>
-      </span>
-      <span v-if="projectError" class="ml-auto max-w-[40%] truncate text-xs text-red-600" :title="projectError.message">
-        {{ projectError.code }}: {{ projectError.message }}
-      </span>
-    </div>
+  <div class="max-w-[1440px] mx-auto px-4 lg:px-8 pt-16 pb-6 h-[calc(100vh-3.5rem)] flex flex-col md:flex-row gap-6">
+    <ProjectToolbar
+      :project-id="projectFileId"
+      :target-path="projectTargetPath"
+      :save-revision="projectFileRevision"
+      :dirty="projectFileDirty"
+      :read-only="projectFileReadOnly"
+      :busy="projectFileBusy"
+      :last-save-stale="projectLastSaveStale"
+      :lifecycle-state="projectLifecycleState"
+      @new="handleProjectNew"
+      @open="handleProjectOpen"
+      @save="handleProjectSave"
+      @save-as="handleProjectSaveAs"
+      @close="handleProjectClose"
+      @import-legacy="handleProjectImportLegacy"
+    />
     <!-- Left panel: parameters -->
     <aside class="w-full md:w-[35%] lg:w-[30%] md:max-h-[calc(100vh-8rem)] md:overflow-y-auto space-y-5 scrollbar-thin scrollbar-thumb-border scrollbar-track-transparent pr-1">
       <div v-if="isBootstrappingWorkspace"></div>
@@ -974,17 +1160,22 @@ watch(
     </aside>
     
     <!-- Right Panel: State Management -->
-    <main class="w-full md:w-[65%] lg:w-[70%] flex flex-col min-w-0 min-h-0 overflow-hidden relative">
+    <main class="w-full md:w-[65%] lg:w-[70%] flex flex-col min-w-0 min-h-0 overflow-hidden relative gap-3">
+      <ReadOnlyCapabilityBanner
+        :capability="projectCapability"
+        :model-resolution-status="projectModelStatus"
+        :diagnostics="projectModelDiagnostics"
+      />
       <div v-if="isBootstrappingWorkspace" class="h-full"></div>
       <WorkspaceEmptyState 
         v-else-if="sessionStatus === 'empty'" 
         :text="text" 
-        :can-submit="!!initParams.voice_id && !!text"
+        :can-submit="!projectFileReadOnly && !!initParams.voice_id && !!text"
         @submit="handleInit" 
       />
       <WorkspaceFailedState v-else-if="sessionStatus === 'failed'" />
       
-      <div v-else-if="sessionStatus === 'ready' || sessionStatus === 'initializing'" class="w-full h-full flex flex-col pt-2 gap-3">
+      <div v-else-if="sessionStatus === 'ready' || sessionStatus === 'initializing'" class="w-full flex-1 min-h-0 flex flex-col pt-2 gap-3">
         <!-- 主画布：统一 Editor -->
         <WorkspaceEditorHost />
 
@@ -1011,5 +1202,11 @@ watch(
     @cancel="clearPendingGuardedAction"
     @discard="handleDiscardDraftAndContinue"
     @submit="handleSubmitDraftAndContinue"
+  />
+  <ProjectErrorDialog
+    :error="projectError"
+    @dismiss="projectLifecycle.clearError()"
+    @retry="handleProjectSave()"
+    @save-as="handleProjectSaveAs()"
   />
 </template>

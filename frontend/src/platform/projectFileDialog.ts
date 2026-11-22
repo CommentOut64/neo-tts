@@ -22,3 +22,7 @@ export async function chooseNeoProjectSavePath(
   const folder = await import("@/api/system").then(({ openFolderDialog }) => openFolderDialog(initialDir));
   return folder ? `${folder.replace(/[\\/]$/, "")}/${suggestedName}` : null;
 }
+
+export async function chooseLegacySessionFile(initialDir?: string): Promise<string | null> {
+  return openFileDialog(".db", initialDir);
+}

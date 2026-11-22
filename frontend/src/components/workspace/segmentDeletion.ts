@@ -80,8 +80,8 @@ export async function confirmSegmentDeletion(
       [
         h(ElCheckbox, {
           modelValue: checked.value,
-          "onUpdate:modelValue": (val: boolean) => {
-            checked.value = val;
+          "onUpdate:modelValue": (val: string | number | boolean) => {
+            checked.value = Boolean(val);
           },
         }),
         h("span", { style: "font-size: 13px;" }, "以后默认删除，不再提醒"),

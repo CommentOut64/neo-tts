@@ -3,7 +3,7 @@ import { NodeSelection, Plugin } from "@tiptap/pm/state";
 
 import { normalizeEditorPastedText } from "./documentModel";
 
-type EditorViewLike = Parameters<NonNullable<InstanceType<typeof Plugin>["props"]>["handlePaste"]>[0];
+type EditorViewLike = Parameters<NonNullable<NonNullable<InstanceType<typeof Plugin>["props"]>["handlePaste"]>>[0];
 
 export interface SegmentEditingGuardOptions {
   onProtectedTerminalCapsule: () => void;

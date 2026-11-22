@@ -84,7 +84,7 @@ export function findNodeAtPosition(
 export function extractRenderMapFromDoc(
   doc: JSONContent,
   orderedSegmentIds: string[],
-  layoutMode: WorkspaceEditorLayoutMode = "composition",
+  _layoutMode: WorkspaceEditorLayoutMode = "composition",
 ): WorkspaceRenderMap {
   const segmentRanges: WorkspaceRenderMap["segmentRanges"] = [];
   const edgeAnchors: WorkspaceRenderMap["edgeAnchors"] = [];

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const apiMock = vi.hoisted(() => ({
+  closeProject: vi.fn(),
   createProject: vi.fn(),
   openProject: vi.fn(),
   saveProject: vi.fn(),
@@ -72,5 +73,60 @@ describe("useProjectLifecycle", () => {
     expect(restore).toHaveBeenCalledWith({ project_id: "p1" });
     expect(lifecycle.readOnly.value).toBe(true);
     expect(lifecycle.capability.value.edit).toBe(false);
+  });
+
+  it("保存传入目标路径时透传 target 并更新 targetPath", async () => {
+    apiMock.saveProject.mockResolvedValue(
+      response({ save_revision: 1, target_path: "F:/projects/demo.neo" }),
+    );
+    const { useProjectLifecycle } = await import("../src/composables/useProjectLifecycle");
+    const lifecycle = useProjectLifecycle({
+      capture: () => ({ project: { project_id: "p1" } }),
+    });
+
+    await expect(lifecycle.save(undefined, "F:/projects/demo.neo")).resolves.toMatchObject({
+      target_path: "F:/projects/demo.neo",
+    });
+    expect(apiMock.saveProject).toHaveBeenCalledWith(
+      { project: { project_id: "p1" } },
+      undefined,
+      "F:/projects/demo.neo",
+    );
+    expect(lifecycle.targetPath.value).toBe("F:/projects/demo.neo");
+  });
+
+  it("关闭项目调用后端 /close 并重置本地与只读状态", async () => {
+    apiMock.openProject.mockResolvedValue(
+      response({
+        project: { project_id: "p1" },
+        target_path: "F:/projects/demo.neo",
+        model_resolution_status: "read_only_degraded",
+        capability: { play: true, export: true, edit: false, render: false, boundary: false },
+      }),
+    );
+    apiMock.closeProject.mockResolvedValue(
+      response({
+        project_id: null,
+        workspace_id: null,
+        target_path: null,
+        save_revision: 0,
+        dirty: false,
+        model_resolution_status: "exact",
+        capability: { play: true, export: true, edit: true, render: true, boundary: true },
+      }),
+    );
+    const { useProjectLifecycle } = await import("../src/composables/useProjectLifecycle");
+    const lifecycle = useProjectLifecycle();
+
+    await lifecycle.open("F:/projects/demo.neo");
+    expect(lifecycle.readOnly.value).toBe(true);
+    expect(lifecycle.targetPath.value).toBe("F:/projects/demo.neo");
+
+    await expect(lifecycle.close()).resolves.toMatchObject({ workspace_id: null });
+    expect(apiMock.closeProject).toHaveBeenCalledOnce();
+    expect(lifecycle.workspaceId.value).toBeNull();
+    expect(lifecycle.targetPath.value).toBeNull();
+    expect(lifecycle.readOnly.value).toBe(false);
+    expect(lifecycle.capability.value.edit).toBe(true);
   });
 });

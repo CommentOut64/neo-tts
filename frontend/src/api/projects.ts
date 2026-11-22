@@ -21,11 +21,18 @@ export async function openProject(path: string): Promise<ProjectActionResponse> 
 export async function saveProject(
   payload: ProjectPayload,
   token?: ProjectCaptureToken,
+  target?: string,
 ): Promise<ProjectActionResponse> {
   const { data } = await axios.post<ProjectActionResponse>("/v1/projects/save", {
     payload,
     ...(token ? { token } : {}),
+    ...(target ? { target } : {}),
   });
+  return data;
+}
+
+export async function closeProject(): Promise<ProjectActionResponse> {
+  const { data } = await axios.post<ProjectActionResponse>("/v1/projects/close", {});
   return data;
 }
 

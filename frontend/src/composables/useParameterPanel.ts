@@ -323,8 +323,12 @@ export function useParameterPanel() {
       }),
       edge: base.edge
         ? {
-            ...base.edge,
-            ...draftPatch.value.edge,
+            pause_duration_seconds:
+              draftPatch.value.edge?.pause_duration_seconds ?? base.edge.pause_duration_seconds,
+            boundary_strategy:
+              draftPatch.value.edge?.boundary_strategy ?? base.edge.boundary_strategy,
+            boundary_strategy_locked: base.edge.boundary_strategy_locked,
+            effective_boundary_strategy: base.edge.effective_boundary_strategy,
           }
         : null,
     };
@@ -623,6 +627,58 @@ export function useParameterPanel() {
     clearDraftState();
   }
 
+  function restoreDraftPatch(rawPatch: unknown) {
+    clearDraftState();
+    if (!rawPatch || typeof rawPatch !== "object" || Array.isArray(rawPatch)) {
+      return;
+    }
+    const candidate = rawPatch as Record<string, unknown>;
+    const nextRenderProfile =
+      candidate.renderProfile && typeof candidate.renderProfile === "object" && !Array.isArray(candidate.renderProfile)
+        ? { ...(candidate.renderProfile as RenderProfilePatch) }
+        : {};
+    const nextVoiceBinding =
+      candidate.voiceBinding && typeof candidate.voiceBinding === "object" && !Array.isArray(candidate.voiceBinding)
+        ? { ...(candidate.voiceBinding as VoiceBindingPatch) }
+        : {};
+    const nextEdge =
+      candidate.edge && typeof candidate.edge === "object" && !Array.isArray(candidate.edge)
+        ? { ...(candidate.edge as EdgeUpdateBody) }
+        : {};
+
+    draftPatch.value = {
+      renderProfile: nextRenderProfile,
+      voiceBinding: nextVoiceBinding,
+      edge: nextEdge,
+    };
+
+    const restoredDirtyKeys = new Set<string>();
+    for (const [key, value] of Object.entries(nextRenderProfile)) {
+      if (value === undefined) continue;
+      if (key === "reference_override" && value && typeof value === "object") {
+        const override = value as ReferenceBindingOverridePatch;
+        referenceSourceIntent.value = override.operation === "clear" ? "preset" : "custom";
+        restoredDirtyKeys.add("reference.source");
+        if (override.reference_audio_path !== undefined) restoredDirtyKeys.add("reference.reference_audio_path");
+        if (override.reference_text !== undefined) restoredDirtyKeys.add("reference.reference_text");
+        if (override.reference_language !== undefined) restoredDirtyKeys.add("reference.reference_language");
+      } else {
+        restoredDirtyKeys.add(`renderProfile.${key}`);
+      }
+    }
+    for (const [key, value] of Object.entries(nextVoiceBinding)) {
+      if (value !== undefined) {
+        restoredDirtyKeys.add(`voiceBinding.${key}`);
+      }
+    }
+    for (const [key, value] of Object.entries(nextEdge)) {
+      if (value !== undefined) {
+        restoredDirtyKeys.add(`edge.${key}`);
+      }
+    }
+    dirtyFieldSet.value = restoredDirtyKeys;
+  }
+
   function buildEdgeSummary(): string {
     const currentEdge = resolvedValues.value.edge;
     if (!currentEdge) {
@@ -875,6 +931,7 @@ export function useParameterPanel() {
     applyUploadedReferenceAudio,
     updateEdgeField,
     discardDraft,
+    restoreDraftPatch,
     submitDraft,
     cancelPendingScopeChange,
     discardAndContinue,

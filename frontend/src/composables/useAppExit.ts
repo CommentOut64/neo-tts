@@ -127,7 +127,8 @@ export function useAppExit() {
     const workspaceExitBridge = useWorkspaceExitBridge();
     const hasPendingTextChanges = workspaceExitBridge.hasPendingTextChanges();
     const hasDirtyParameterDraft = parameterPanel.hasDirty.value;
-    const hasPendingChanges = hasPendingTextChanges || hasDirtyParameterDraft;
+    const hasDirtyProject = workspaceExitBridge.hasDirtyProject?.() ?? false;
+    const hasPendingChanges = hasPendingTextChanges || hasDirtyParameterDraft || hasDirtyProject;
     const choice = await resolveExitChoice(hasPendingChanges);
     if (choice === "continue_editing") {
       return;
@@ -141,8 +142,13 @@ export function useAppExit() {
         if (hasPendingTextChanges) {
           workspaceExitBridge.flushDraft();
         }
-        if (hasDirtyParameterDraft) {
-          await parameterPanel.submitDraft();
+        if (hasDirtyProject || hasDirtyParameterDraft) {
+          if (workspaceExitBridge.saveProjectBeforeExit) {
+            const saved = await workspaceExitBridge.saveProjectBeforeExit();
+            if (!saved) {
+              return;
+            }
+          }
         }
       }
 
@@ -155,6 +161,7 @@ export function useAppExit() {
         if (hasDirtyParameterDraft) {
           parameterPanel.discardDraft();
         }
+        await workspaceExitBridge.discardProjectBeforeExit?.();
       }
 
       if (result.launcherExitRequested) {

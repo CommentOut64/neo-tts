@@ -3,6 +3,7 @@ import { computed } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 
 import { useParameterPanel } from "@/composables/useParameterPanel";
+import { useProjectCapability } from "@/composables/useProjectLifecycle";
 import { useWorkspaceProcessing } from "@/composables/useWorkspaceProcessing";
 import { useWorkspaceReorderDraft } from "@/composables/useWorkspaceReorderDraft";
 import type { VoiceProfile } from "@/types/tts";
@@ -20,6 +21,7 @@ const props = defineProps<{
 }>();
 
 const panel = useParameterPanel();
+const projectCapability = useProjectCapability();
 const workspaceProcessing = useWorkspaceProcessing();
 const reorderDraft = useWorkspaceReorderDraft();
 
@@ -27,7 +29,8 @@ const scope = computed(() => panel.scopeContext.value.scope);
 const hasDirty = computed(() => panel.hasDirty.value);
 const isSubmitting = computed(() => panel.isSubmitting.value);
 const confirmVisible = computed(() => panel.confirmVisible.value);
-const isLocked = computed(() => workspaceProcessing.isInteractionLocked.value);
+const isReadOnlyProject = computed(() => projectCapability.readOnly.value);
+const isLocked = computed(() => workspaceProcessing.isInteractionLocked.value || isReadOnlyProject.value);
 const isReorderLocked = computed(
   () => reorderDraft.hasDraft.value || reorderDraft.isSubmitting.value,
 );
@@ -57,6 +60,10 @@ async function confirmGlobalParameterSubmitIfNeeded() {
 }
 
 async function handleSubmit() {
+  if (isReadOnlyProject.value) {
+    ElMessage.warning("当前项目处于只读降级状态，禁止提交参数修改");
+    return;
+  }
   try {
     if (!(await confirmGlobalParameterSubmitIfNeeded())) {
       return;
@@ -73,6 +80,10 @@ async function handleSubmit() {
 }
 
 async function handleSubmitAndContinue() {
+  if (isReadOnlyProject.value) {
+    ElMessage.warning("当前项目处于只读降级状态，禁止提交参数修改");
+    return;
+  }
   try {
     if (!(await confirmGlobalParameterSubmitIfNeeded())) {
       return;

@@ -6,6 +6,7 @@ import {
   startAppUpdateDownload,
 } from "@/api/system";
 import { ElMessage } from "element-plus";
+import { useWorkspaceExitBridge } from "@/composables/useWorkspaceExitBridge";
 import type {
   AppUpdateCheckResponse,
   AppUpdateProgress,
@@ -129,6 +130,14 @@ export function useAppUpdate() {
     const releaseId = updateState.value.releaseId;
     if (!releaseId) {
       return;
+    }
+
+    const exitBridge = useWorkspaceExitBridge();
+    if (exitBridge.hasDirtyProject?.() && exitBridge.prepareProjectForUpdate) {
+      const ready = await exitBridge.prepareProjectForUpdate();
+      if (!ready) {
+        return;
+      }
     }
 
     const previousState = updateState.value;
