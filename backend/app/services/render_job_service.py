@@ -1466,6 +1466,22 @@ class RenderJobService:
             plan.job_id,
             len(plan.segments),
         )
+        if self._repository is not None and hasattr(self._repository, "save_snapshot") and plan.segments:
+            render_profile, voice_binding = self._build_default_configuration(plan.request)
+            init_working_snapshot = DocumentSnapshot(
+                snapshot_id=f"working-init-{plan.job_id}",
+                document_id=plan.document_id,
+                snapshot_kind="staging",
+                document_version=plan.document_version,
+                groups=list(plan.groups),
+                render_profiles=list(plan.render_profiles) if plan.render_profiles else [render_profile],
+                voice_bindings=list(plan.voice_bindings) if plan.voice_bindings else [voice_binding],
+                default_render_profile_id=plan.default_render_profile_id or render_profile.render_profile_id,
+                default_voice_binding_id=plan.default_voice_binding_id or voice_binding.voice_binding_id,
+                segments=list(plan.segments),
+                edges=list(plan.edges),
+            )
+            self._repository.save_snapshot(init_working_snapshot)
         self._runtime.update_job(
             plan.job_id,
             total_segment_count=len(plan.segments),

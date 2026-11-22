@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Any
 from uuid import uuid4
 
@@ -10,6 +11,7 @@ from backend.app.services.project_session_service import CaptureToken, ProjectSe
 from backend.app.services.project_store import NeoError
 
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1/projects", tags=["projects"])
 
 
@@ -24,6 +26,19 @@ def _service(request: Request) -> ProjectSessionService:
 
 
 def _summary(service: ProjectSessionService, *, root=None, project_id: str | None = None) -> dict[str, Any]:
+    if root is None and service.workspace_id is None:
+        return {
+            "ok": True,
+            "project_id": project_id,
+            "workspace_id": None,
+            "workspace_path": None,
+            "target_path": None,
+            "save_revision": 0,
+            "dirty": False,
+            "last_save_stale": getattr(service, "last_save_stale", False),
+            "model_resolution_status": getattr(service, "current_model_resolution_status", "exact"),
+            "capability": getattr(service, "current_capability", service.capability_for_status("exact")),
+        }
     root = root or service.workspace_path
     metadata_path = root / "workspace.json"
     metadata: dict[str, Any] = {}
@@ -31,14 +46,23 @@ def _summary(service: ProjectSessionService, *, root=None, project_id: str | Non
         import json
 
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    target_path = metadata.get("target_path")
+    if not target_path and getattr(service, "target_path", None) is not None:
+        target_path = str(service.target_path)
     return {
         "ok": True,
         "project_id": project_id or metadata.get("project_id"),
         "workspace_id": metadata.get("workspace_id", service.workspace_id),
         "workspace_path": str(root),
+        "target_path": target_path,
         "save_revision": metadata.get("last_save_revision", 0),
         "dirty": metadata.get("dirty", False),
         "last_save_stale": getattr(service, "last_save_stale", False),
+        "model_resolution_status": getattr(
+            service,
+            "current_model_resolution_status",
+            metadata.get("model_resolution_status", "exact"),
+        ),
         "capability": getattr(service, "current_capability", service.capability_for_status("exact")),
     }
 
@@ -46,6 +70,31 @@ def _summary(service: ProjectSessionService, *, root=None, project_id: str | Non
 def _request_id(request: Request) -> str:
     """Return a caller supplied trace id, or create one for this operation."""
     return request.headers.get("x-request-id") or uuid4().hex
+
+
+def _safe_active_snapshot(request: Request) -> dict[str, Any]:
+    service = getattr(request.app.state, "project_session_service", None)
+    if service is not None:
+        try:
+            return _summary(service)
+        except Exception:
+            pass
+    return {
+        "project_id": None,
+        "workspace_id": getattr(service, "workspace_id", None) if service is not None else None,
+        "workspace_path": None,
+        "target_path": None,
+        "save_revision": 0,
+        "dirty": False,
+        "model_resolution_status": "exact",
+        "capability": {
+            "play": True,
+            "export": True,
+            "edit": True,
+            "render": True,
+            "boundary": True,
+        },
+    }
 
 
 def _project_error_response(exc: Exception, request: Request) -> JSONResponse:
@@ -58,10 +107,18 @@ def _project_error_response(exc: Exception, request: Request) -> JSONResponse:
     request_id = _request_id(request)
     if isinstance(exc, NeoError):
         code = exc.code
-        status_code = 409 if code in {"NEO_WRITE_BUSY", "NEO_TARGET_BUSY"} else 422
-        retryable = code in {"NEO_WRITE_BUSY", "NEO_TARGET_BUSY"}
-        action = "retry" if retryable else "repair_project"
-        phase = "storage"
+        if code == "READ_ONLY_DEGRADED":
+            status_code, retryable, action, phase = 423, False, "save_as_or_resolve_model", "capability"
+        elif code == "ACTIVE_JOB_CONFLICT":
+            status_code, retryable, action, phase = 409, True, "wait_or_cancel_job", "lifecycle"
+        elif code == "WORKSPACE_CREATE_FAILED":
+            status_code, retryable, action, phase = 500, False, "retry_or_check_disk", "workspace"
+        elif code == "DRAFT_FLUSH_FAILED":
+            status_code, retryable, action, phase = 422, False, "retry_or_discard_draft", "draft"
+        elif code in {"NEO_WRITE_BUSY", "NEO_TARGET_BUSY"}:
+            status_code, retryable, action, phase = 409, True, "retry", "storage"
+        else:
+            status_code, retryable, action, phase = 422, False, "repair_project", "storage"
     elif isinstance(exc, FileNotFoundError):
         code, status_code, retryable, action, phase = "NEO_NOT_FOUND", 404, False, "choose_path", "storage"
     elif isinstance(exc, (KeyError, TypeError, ValueError)):
@@ -69,6 +126,15 @@ def _project_error_response(exc: Exception, request: Request) -> JSONResponse:
     else:
         code, status_code, retryable, action, phase = "NEO_STORAGE_ERROR", 500, False, "view_logs", "storage"
     message = str(exc) or code
+    active_state = _safe_active_snapshot(request)
+    logger.warning(
+        "project_action_failed request_id=%s project_id=%s save_revision=%s phase=%s error_code=%s",
+        request_id,
+        active_state.get("project_id"),
+        active_state.get("save_revision"),
+        phase,
+        code,
+    )
     error = {
         "code": code,
         "phase": phase,
@@ -81,17 +147,14 @@ def _project_error_response(exc: Exception, request: Request) -> JSONResponse:
         status_code=status_code,
         content={
             "ok": False,
-            "project_id": None,
-            "workspace_id": getattr(getattr(request.app.state, "project_session_service", None), "workspace_id", None),
-            "save_revision": 0,
-            "dirty": True,
-            "capability": {
-                "play": False,
-                "export": False,
-                "edit": False,
-                "render": False,
-                "boundary": False,
-            },
+            "project_id": active_state.get("project_id"),
+            "workspace_id": active_state.get("workspace_id"),
+            "workspace_path": active_state.get("workspace_path"),
+            "target_path": active_state.get("target_path"),
+            "save_revision": active_state.get("save_revision", 0),
+            "dirty": active_state.get("dirty", False),
+            "model_resolution_status": active_state.get("model_resolution_status", "exact"),
+            "capability": active_state.get("capability"),
             # ``detail`` keeps compatibility with FastAPI HTTPException clients;
             # ``error`` is the S3 project-action envelope used by new clients.
             "detail": error,
@@ -109,6 +172,7 @@ def _raise_project_error(exc: Exception, request: Request) -> JSONResponse:
 def create_project(body: dict[str, Any], request: Request):
     service = _service(request)
     try:
+        service.assert_no_active_job()
         root = service.create_workspace(
             project_id=body.get("project_id"),
             workspace_id=body.get("workspace_id"),
@@ -124,6 +188,16 @@ def open_project(body: dict[str, Any], request: Request):
     try:
         data = service.open_project(body["path"])
         return {**_summary(service), "project": data["project"]}
+    except Exception as exc:
+        return _raise_project_error(exc, request)
+
+
+@router.post("/close")
+def close_project(request: Request):
+    service = _service(request)
+    try:
+        service.close_project()
+        return _summary(service)
     except Exception as exc:
         return _raise_project_error(exc, request)
 

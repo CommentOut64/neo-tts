@@ -182,7 +182,7 @@ class ExportService:
                         right_segment_id=edge.right_segment_id,
                         right_render_version=right.render_version,
                         edge_version=edge.edge_version,
-                        boundary_strategy=edge.boundary_strategy,
+                        boundary_strategy=edge.effective_boundary_strategy or edge.boundary_strategy,
                     )
                 )
             if snapshot.composition_manifest_id:

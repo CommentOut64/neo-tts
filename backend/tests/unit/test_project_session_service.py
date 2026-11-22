@@ -111,11 +111,11 @@ def test_deferred_model_replacement_status_stays_read_only(tmp_path):
 
 
 def test_open_deferred_replacement_status_does_not_unlock_editing(tmp_path):
-    source = ProjectSessionService(user_data_root=tmp_path / "source")
-    source_root = source.create_workspace(project_id="p1", workspace_id="w1")
+    source_root = tmp_path / "source"
+    source_root.mkdir(parents=True, exist_ok=True)
     captured = payload()
     captured["project"]["model_resolution_status"] = "replacement_compatible"
-    assert source.save(captured) == 1
+    assert ProjectStore(source_root / "p1.neo").save(captured) == 1
 
     target = ProjectSessionService(user_data_root=tmp_path / "target")
     restored = target.open_project(source_root / "p1.neo")

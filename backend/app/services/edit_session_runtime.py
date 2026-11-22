@@ -92,6 +92,13 @@ class EditSessionRuntime:
             return
         raise RuntimeError("An active render job is already running.")
 
+    def has_active_job(self) -> bool:
+        with self._lock:
+            if self._active_job_id is None:
+                return False
+            active_job = self._jobs.get(self._active_job_id)
+            return active_job is not None and active_job.status in self.ACTIVE_STATUSES
+
     def subscribe(self, job_id: str) -> queue.Queue[dict[str, Any]]:
         subscriber: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=64)
         with self._lock:

@@ -41,6 +41,8 @@ class EditSessionMaintenanceService:
         self.last_periodic_report = MaintenanceReport()
 
     async def reconcile_on_startup(self) -> MaintenanceReport:
+        if self._project_session is not None and hasattr(self._project_session, "recover_workspace_on_startup"):
+            self._project_session.recover_workspace_on_startup()
         recoverable = self._repository.load_recoverable_state()
         recovered_document_id = recoverable.active_session.document_id if recoverable is not None else None
         zombie_job_ids: list[str] = []

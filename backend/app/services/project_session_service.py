@@ -5,21 +5,29 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import io
 import json
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import threading
+import time
 from typing import Any, Iterator
 from uuid import uuid4
+import wave
 
 from backend.app.services.project_store import (
     NeoClosureError,
+    NeoError,
     NeoHashMismatchError,
     NeoTargetBusyError,
     NeoWriteBusyError,
+    ProjectActiveJobError,
+    ProjectReadOnlyError,
     ProjectStore,
+    WorkspaceCreateError,
     sha256_bytes,
 )
 from backend.app.core.exceptions import AssetNotFoundError
@@ -31,6 +39,7 @@ from backend.app.inference.asset_fingerprint import fingerprint_text
 from backend.app.inference.editable_types import build_boundary_asset_id
 from backend.app.schemas.edit_session import (
     ActiveDocumentState,
+    CheckpointState,
     DocumentSnapshot,
     EditableEdge,
     EditableSegment,
@@ -89,17 +98,23 @@ class ProjectSessionService:
         model_catalog: object | None = None,
         edit_session_repository: object | None = None,
         session_reference_asset_service: SessionReferenceAssetService | None = None,
+        edit_session_runtime: object | None = None,
     ) -> None:
         self.user_data_root = Path(user_data_root).resolve()
         self.workspaces_root = self.user_data_root / "workspaces"
         self.workspaces_root.mkdir(parents=True, exist_ok=True)
+        self.pins_dir = self.user_data_root / "pins"
+        self.pins_dir.mkdir(parents=True, exist_ok=True)
+        self.last_project_pointer = self.user_data_root / "last_project.json"
         self.workspace_id = workspace_id
+        self.target_path: Path | None = None
         self._lock = threading.RLock()
         self._gc_lock = threading.RLock()
         self._pins: dict[str, int] = {}
         self._asset_store = asset_store
         self._model_catalog = model_catalog
         self._edit_session_repository = edit_session_repository
+        self._edit_session_runtime = edit_session_runtime
         if session_reference_asset_service is not None:
             self._session_reference_asset_service = session_reference_asset_service
         elif asset_store is not None and hasattr(asset_store, "assets_root"):
@@ -108,8 +123,80 @@ class ProjectSessionService:
             )
         else:
             self._session_reference_asset_service = None
+        self.current_model_resolution_status = "exact"
         self.current_capability = self.capability_for_status("exact")
         self.last_model_diagnostics: dict[str, Any] = {}
+        self.last_save_stale = False
+        self._dirty_mark_epoch = 0
+        self._save_capture_ctx = threading.local()
+        if self.workspace_id is None:
+            self._restore_last_project_pointer()
+        else:
+            self._load_workspace_state(self.workspace_id)
+
+    def _load_workspace_state(self, workspace_id: str) -> None:
+        meta_path = self._workspace_path(workspace_id) / "workspace.json"
+        if not meta_path.is_file():
+            return
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        raw_target = meta.get("target_path")
+        self.target_path = Path(raw_target).resolve() if isinstance(raw_target, str) and raw_target else None
+        status = str(meta.get("model_resolution_status") or "exact")
+        self.current_model_resolution_status = status
+        self.current_capability = self.capability_for_status(status)
+        diagnostics = meta.get("diagnostics")
+        self.last_model_diagnostics = dict(diagnostics) if isinstance(diagnostics, dict) else {}
+
+    def _persist_last_project_pointer(self, workspace_id: str) -> None:
+        payload = {
+            "workspace_id": workspace_id,
+            "target_path": str(self.target_path) if self.target_path else None,
+            "updated_at": _now(),
+        }
+        self.last_project_pointer.write_text(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True),
+            encoding="utf-8",
+        )
+
+    def _clear_last_project_pointer(self) -> None:
+        if self.last_project_pointer.exists():
+            self.last_project_pointer.unlink(missing_ok=True)
+
+    def _restore_last_project_pointer(self) -> None:
+        if not self.last_project_pointer.is_file():
+            return
+        try:
+            pointer = json.loads(self.last_project_pointer.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        wid = pointer.get("workspace_id") if isinstance(pointer, dict) else None
+        if not isinstance(wid, str) or not wid:
+            return
+        try:
+            meta_path = self._workspace_path(wid) / "workspace.json"
+        except ValueError:
+            return
+        if not meta_path.is_file():
+            return
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if meta.get("clean_closed", False):
+            return
+        self.workspace_id = wid
+        self._load_workspace_state(wid)
+
+    def set_edit_session_runtime(self, runtime: object | None) -> None:
+        self._edit_session_runtime = runtime
+
+    def assert_no_active_job(self) -> None:
+        runtime = self._edit_session_runtime
+        if runtime is not None and hasattr(runtime, "has_active_job") and runtime.has_active_job():
+            raise ProjectActiveJobError("cannot switch or close project while a render job is active")
 
     @staticmethod
     def capability_for_status(status: str) -> dict[str, bool]:
@@ -205,56 +292,139 @@ class ProjectSessionService:
         with self._lock:
             wid = workspace_id or uuid4().hex
             root = self._workspace_path(wid)
-            root.mkdir(parents=True, exist_ok=False)
-            for child in (
-                "assets/formal",
-                "assets/references",
-                "assets/staging",
-                "preview",
-                "exports",
-            ):
-                (root / child).mkdir(parents=True, exist_ok=True)
             pid = self._validate_logical_id(project_id or uuid4().hex, "project id")
-            ProjectStore(root / "session.db").initialize(
-                project_id=pid, workspace_id=wid, initial_snapshot_id=f"initial-{pid}"
-            )
-            (root / "workspace.json").write_text(
-                json.dumps(
-                    {
-                        "workspace_id": wid,
-                        "project_id": pid,
-                        "created_at": _now(),
-                        "last_opened_at": _now(),
-                        "last_save_revision": 0,
-                        "dirty": False,
-                        "schema_version": 1,
-                    },
-                    sort_keys=True,
-                ),
-                encoding="utf-8",
-            )
+            try:
+                root.mkdir(parents=True, exist_ok=False)
+                # Per D-A: global EditSessionRepository + EditAssetStore is the
+                # single active truth; workspace stores only lightweight metadata.
+                (root / "workspace.json").write_text(
+                    json.dumps(
+                        {
+                            "workspace_id": wid,
+                            "project_id": pid,
+                            "target_path": None,
+                            "clean_closed": False,
+                            "model_resolution_status": "exact",
+                            "created_at": _now(),
+                            "last_opened_at": _now(),
+                            "last_save_revision": 0,
+                            "dirty": False,
+                            "schema_version": 1,
+                        },
+                        sort_keys=True,
+                    ),
+                    encoding="utf-8",
+                )
+            except OSError as exc:
+                raise WorkspaceCreateError(str(exc)) from exc
             self.workspace_id = wid
+            self.target_path = None
+            self.current_model_resolution_status = "exact"
             self.current_capability = self.capability_for_status("exact")
             self.last_model_diagnostics = {}
+            self.last_save_stale = False
+            self._persist_last_project_pointer(wid)
             return root
 
     def mark_dirty(self, dirty: bool = True) -> None:
+        if dirty:
+            self._dirty_mark_epoch += 1
         path = self.workspace_path / "workspace.json"
         data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         data["dirty"] = dirty
         data["last_opened_at"] = _now()
         path.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
 
+    @staticmethod
+    def _is_pid_alive(pid: int) -> bool:
+        if pid <= 0:
+            return False
+        if pid == os.getpid():
+            return True
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                return ctypes.get_last_error() == 5
+            try:
+                exit_code = wintypes.DWORD()
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == STILL_ACTIVE
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def _active_cross_process_pinned_asset_ids(self) -> set[str]:
+        pinned: set[str] = set()
+        if not self.pins_dir.is_dir():
+            return pinned
+        now = time.time()
+        for lease_file in list(self.pins_dir.glob("*.pin.json")):
+            if lease_file.is_symlink():
+                continue
+            try:
+                data = json.loads(lease_file.read_text(encoding="utf-8"))
+                expires_at = float(data["expires_at"])
+                pid = int(data["pid"])
+                asset_ids = data.get("asset_ids", [])
+                if not isinstance(asset_ids, list):
+                    raise ValueError("invalid pin asset_ids")
+            except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+                lease_file.unlink(missing_ok=True)
+                continue
+            if expires_at <= now or not self._is_pid_alive(pid):
+                lease_file.unlink(missing_ok=True)
+                continue
+            for item in asset_ids:
+                if isinstance(item, str) and item:
+                    pinned.add(item)
+        return pinned
+
     @contextmanager
-    def pin_assets(self, asset_ids: Iterator[str] | list[str] | set[str]) -> Iterator[None]:
+    def pin_assets(
+        self,
+        asset_ids: Iterator[str] | list[str] | set[str],
+        *,
+        ttl_seconds: float = 3600.0,
+    ) -> Iterator[None]:
         """Pin a captured asset closure across save/play/export/GC operations."""
         ids = [str(asset_id) for asset_id in asset_ids]
+        lease_path: Path | None = None
+        if ids:
+            self.pins_dir.mkdir(parents=True, exist_ok=True)
+            lease_path = self.pins_dir / f"{os.getpid()}-{uuid4().hex}.pin.json"
+            lease_tmp = lease_path.with_name(f".{lease_path.name}.tmp")
+            lease_payload = json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "asset_ids": sorted(set(ids)),
+                    "created_at": _now(),
+                    "expires_at": time.time() + ttl_seconds,
+                },
+                sort_keys=True,
+            )
+            lease_tmp.write_text(lease_payload, encoding="utf-8")
+            os.rename(lease_tmp, lease_path)
         with self._gc_lock:
             for asset_id in ids:
                 self._pins[asset_id] = self._pins.get(asset_id, 0) + 1
         try:
             yield
         finally:
+            if lease_path is not None:
+                lease_path.unlink(missing_ok=True)
             with self._gc_lock:
                 for asset_id in ids:
                     count = self._pins.get(asset_id, 0) - 1
@@ -265,7 +435,8 @@ class ProjectSessionService:
 
     def pinned_asset_ids(self) -> set[str]:
         with self._gc_lock:
-            return set(self._pins)
+            local = set(self._pins)
+        return local | self._active_cross_process_pinned_asset_ids()
 
     @contextmanager
     def read_assets(self, asset_ids: Iterator[str] | list[str] | set[str]) -> Iterator[None]:
@@ -332,6 +503,62 @@ class ProjectSessionService:
             and dict(project.get("reference_hashes") or {}) != dict(token.reference_hashes)
         )
 
+    def _capture_live_session_state(self) -> dict[str, Any] | None:
+        repository = self._edit_session_repository
+        if repository is None or not hasattr(repository, "get_active_session"):
+            return None
+        with self._lock:
+            active = repository.get_active_session()
+            if active is None:
+                return None
+            head = (
+                repository.get_snapshot(active.head_snapshot_id)
+                if active.head_snapshot_id and hasattr(repository, "get_snapshot")
+                else None
+            )
+            checkpoint = (
+                repository.get_latest_checkpoint(active.document_id)
+                if hasattr(repository, "get_latest_checkpoint")
+                else None
+            )
+            return {
+                "document_id": active.document_id,
+                "head_snapshot_id": active.head_snapshot_id,
+                "baseline_snapshot_id": active.baseline_snapshot_id,
+                "timeline_manifest_id": head.timeline_manifest_id if head is not None else None,
+                "checkpoint_id": checkpoint.checkpoint_id if checkpoint is not None else None,
+                "document_version": head.document_version if head is not None else None,
+            }
+
+    def _resolve_save_target_path(
+        self,
+        payload: dict[str, Any],
+        target: str | Path | None,
+    ) -> Path:
+        meta_path = self.workspace_path / "workspace.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+        persisted_target = meta.get("target_path")
+        resolved_persisted_target = (
+            Path(persisted_target).resolve()
+            if isinstance(persisted_target, str) and persisted_target
+            else None
+        )
+        target_path = (
+            Path(target).resolve()
+            if target
+            else (
+                self.target_path
+                or resolved_persisted_target
+                or (
+                    self.workspace_path
+                    / f"{payload.get('project', {}).get('project_id', self.workspace_id)}.neo"
+                )
+            )
+        )
+        if target_path.suffix != ".neo":
+            target_path = target_path.with_suffix(".neo")
+        return target_path
+
     def save(
         self,
         payload: dict[str, Any],
@@ -339,12 +566,23 @@ class ProjectSessionService:
         *,
         target: str | Path | None = None,
         force_partial: bool = False,
+        cancel_token: threading.Event | None = None,
     ) -> int:
+        is_save_as = target is not None and force_partial
+        if not is_save_as and not self.current_capability.get("edit", False):
+            raise ProjectReadOnlyError(
+                "project is read-only degraded and cannot overwrite the original .neo file"
+            )
+        if cancel_token is not None and cancel_token.is_set():
+            raise NeoWriteBusyError("save cancelled before capture")
         # Resolve the workspace before taking the cross-process lock.  The
         # service starts without an active workspace in the application
         # lifespan, and ``_workspace_write_lock`` necessarily needs a real
         # workspace path to create/open its lock file.
         self._prepare_save_workspace(payload, token)
+        with self._lock:
+            captured_live = self._capture_live_session_state()
+            captured_dirty_epoch = self._dirty_mark_epoch
         # Register every captured asset before the writer releases the session
         # lock.  GC observes the pin count under the same workspace mutex and
         # therefore cannot delete an asset between closure capture and replace.
@@ -366,9 +604,33 @@ class ProjectSessionService:
             for item in payload.get("assets", [])
             if isinstance(item, dict) and item.get("asset_id")
         )
+        existing_blob_digests: set[str] | None = None
+        existing_assets: dict[str, dict[str, Any]] | None = None
+        if not force_partial:
+            resolved_target = self._resolve_save_target_path(payload, target)
+            if resolved_target.exists() and not resolved_target.is_symlink():
+                existing_store = ProjectStore(resolved_target)
+                existing_blob_digests = existing_store.list_existing_blob_digests()
+                existing_assets = existing_store.list_existing_assets()
         with self.pin_assets(asset_ids):
-            hydrated = self._hydrate_payload_assets(payload)
-            return self._save_impl(hydrated, token, target=target, force_partial=force_partial)
+            hydrated = self._hydrate_payload_assets(
+                payload,
+                existing_blob_digests=existing_blob_digests,
+                existing_assets=existing_assets,
+            )
+            if cancel_token is not None and cancel_token.is_set():
+                raise NeoWriteBusyError("save cancelled before write critical section")
+            prev_ctx = getattr(self._save_capture_ctx, "value", None)
+            self._save_capture_ctx.value = (captured_live, captured_dirty_epoch, cancel_token)
+            try:
+                return self._save_impl(
+                    hydrated,
+                    token,
+                    target=target,
+                    force_partial=force_partial,
+                )
+            finally:
+                self._save_capture_ctx.value = prev_ctx
 
     def _augment_payload_from_edit_session(self, payload: dict[str, Any]) -> dict[str, Any]:
         repository = self._edit_session_repository
@@ -444,6 +706,37 @@ class ProjectSessionService:
             project["checkpoint_partial_id"] = checkpoint.head_snapshot_id
             project["checkpoint_working_id"] = checkpoint.working_snapshot_id
             project["timeline_manifest_id"] = checkpoint.timeline_manifest_id
+            cp_asset_id = f"checkpoint-{checkpoint.checkpoint_id}"
+            cp_bytes = json.dumps(
+                checkpoint.model_dump(mode="json"),
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            cp_digest = sha256_bytes(cp_bytes)
+            assets_by_id[cp_asset_id] = {
+                "asset_id": cp_asset_id,
+                "kind": "checkpoint",
+                "role": "checkpoint",
+                "blob_sha256": cp_digest,
+                "media_type": "application/json",
+                "codec": "json",
+                "byte_count": len(cp_bytes),
+                "ready": 1,
+                "metadata": {"format_version": 1, "checkpoint_id": checkpoint.checkpoint_id},
+            }
+            asset_refs.append(
+                {
+                    "owner_type": "project",
+                    "owner_id": active.document_id,
+                    "asset_id": cp_asset_id,
+                    "purpose": "checkpoint",
+                }
+            )
+            blobs_list = [dict(b) for b in payload.get("blobs", []) if isinstance(b, dict)]
+            if not any(b.get("sha256") == cp_digest for b in blobs_list):
+                blobs_list.append({"sha256": cp_digest, "byte_count": len(cp_bytes), "data": cp_bytes})
+            payload = {**payload, "blobs": blobs_list}
         elif snapshots:
             project["timeline_manifest_id"] = snapshots[0].get("config", {}).get("timeline_manifest_id")
         augmented = dict(payload)
@@ -511,17 +804,33 @@ class ProjectSessionService:
                         "metadata": {"format_version": 1},
                     })
                     known.add(block_id)
-                owner_id = next(
-                    (str(ref.get("owner_id")) for ref in refs
-                     if ref.get("asset_id") == timeline_id and ref.get("owner_type") == "snapshot"),
-                    timeline_id,
+                snapshot_owner = next(
+                    (
+                        str(ref.get("owner_id"))
+                        for ref in refs
+                        if ref.get("asset_id") == timeline_id and ref.get("owner_type") == "snapshot"
+                    ),
+                    None,
                 )
-                refs.append({
-                    "owner_type": "snapshot" if owner_id != timeline_id else "timeline",
-                    "owner_id": owner_id,
-                    "asset_id": block_id,
-                    "purpose": "block",
-                })
+                project_id = str((payload.get("project") or {}).get("project_id") or "")
+                if snapshot_owner:
+                    refs.append(
+                        {
+                            "owner_type": "snapshot",
+                            "owner_id": snapshot_owner,
+                            "asset_id": block_id,
+                            "purpose": "block",
+                        }
+                    )
+                elif project_id:
+                    refs.append(
+                        {
+                            "owner_type": "project",
+                            "owner_id": project_id,
+                            "asset_id": block_id,
+                            "purpose": "block",
+                        }
+                    )
         deduped: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         for ref in refs:
             key = (str(ref.get("owner_type", "")), str(ref.get("owner_id", "")), str(ref.get("asset_id", "")), str(ref.get("purpose", "")))
@@ -635,6 +944,8 @@ class ProjectSessionService:
                 "default_render_profile_id": snapshot.default_render_profile_id,
                 "default_voice_binding_id": snapshot.default_voice_binding_id,
                 "timeline_manifest_id": snapshot.timeline_manifest_id,
+                "composition_manifest_id": snapshot.composition_manifest_id,
+                "block_ids": list(snapshot.block_ids),
                 "groups": [group.model_dump(mode="json") for group in snapshot.groups],
                 "render_profiles": [profile.model_dump(mode="json") for profile in snapshot.render_profiles],
                 "voice_bindings": [binding.model_dump(mode="json") for binding in snapshot.voice_bindings],
@@ -995,7 +1306,40 @@ class ProjectSessionService:
             ".flac": "audio/flac",
         }.get(str(suffix).lower(), "application/octet-stream")
 
-    def _hydrate_payload_assets(self, payload: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _probe_audio_metadata(data: bytes, path: Path) -> dict[str, Any]:
+        if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+            try:
+                with wave.open(io.BytesIO(data), "rb") as wav_file:
+                    channels = int(wav_file.getnchannels())
+                    sample_rate = int(wav_file.getframerate())
+                    sampwidth = int(wav_file.getsampwidth())
+                    nframes = int(wav_file.getnframes())
+                    duration_ms = round(nframes * 1000 / sample_rate) if sample_rate > 0 else None
+                    return {
+                        "media_type": "audio/wav",
+                        "codec": f"pcm_s{sampwidth * 8}le" if sampwidth > 0 else "raw",
+                        "sample_rate": sample_rate if sample_rate > 0 else None,
+                        "channels": channels if channels > 0 else None,
+                        "duration_ms": duration_ms,
+                    }
+            except (wave.Error, EOFError):
+                pass
+        if data[:4] == b"fLaC":
+            return {"media_type": "audio/flac", "codec": "flac"}
+        if data[:3] == b"ID3" or (len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
+            return {"media_type": "audio/mpeg", "codec": "mp3"}
+        if path.suffix.lower() == ".json":
+            return {"media_type": "application/json", "codec": "json"}
+        return {}
+
+    def _hydrate_payload_assets(
+        self,
+        payload: dict[str, Any],
+        *,
+        existing_blob_digests: set[str] | None = None,
+        existing_assets: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """Attach bytes for existing formal assets captured by logical ID.
 
         The browser capture intentionally carries only stable asset IDs.  When
@@ -1009,27 +1353,63 @@ class ProjectSessionService:
         assets = [dict(asset) for asset in payload.get("assets", [])]
         blobs = [dict(blob) for blob in payload.get("blobs", [])]
         blob_by_digest = {str(blob.get("sha256")): blob for blob in blobs if blob.get("sha256")}
+        known_existing_digests = existing_blob_digests or set()
+        known_existing_assets = existing_assets or {}
         for asset in assets:
             asset_id = str(asset.get("asset_id", ""))
             if not asset_id:
                 continue
             current_digest = asset.get("blob_sha256")
-            if current_digest and current_digest in blob_by_digest:
+            if current_digest and (
+                current_digest in blob_by_digest
+                or (current_digest in known_existing_digests and int(asset.get("ready", 0)))
+            ):
                 continue
             path = self._asset_material_path(asset)
             if path is None:
                 if int(asset.get("ready", 0)):
                     raise NeoClosureError(f"ready asset {asset_id} is not materialized")
                 continue
+            prior = known_existing_assets.get(asset_id)
+            if (
+                prior is not None
+                and int(prior.get("ready", 0)) == 1
+                and prior.get("blob_sha256") in known_existing_digests
+                and int(prior.get("byte_count", -1)) == path.stat().st_size
+            ):
+                for field in (
+                    "blob_sha256",
+                    "byte_count",
+                    "media_type",
+                    "codec",
+                    "duration_ms",
+                    "sample_rate",
+                    "channels",
+                    "ready",
+                ):
+                    asset[field] = prior[field]
+                if not asset.get("metadata") and isinstance(prior.get("metadata_json"), dict):
+                    asset["metadata"] = dict(prior["metadata_json"])
+                continue
             data = path.read_bytes()
             digest = sha256_bytes(data)
             asset["blob_sha256"] = digest
             asset["byte_count"] = len(data)
             asset["ready"] = 1
-            if not asset.get("media_type") or asset.get("media_type") == "application/octet-stream":
-                asset["media_type"] = "application/json" if path.name.endswith(".json") else "audio/wav"
-            if not asset.get("codec") or asset.get("codec") == "raw":
-                asset["codec"] = "json" if path.name.endswith(".json") else "raw"
+            if path.name.endswith(".json"):
+                asset["media_type"] = "application/json"
+                asset["codec"] = "json"
+            else:
+                probed = self._probe_audio_metadata(data, path)
+                if probed:
+                    for key, value in probed.items():
+                        if value is not None:
+                            asset[key] = value
+                else:
+                    if not asset.get("media_type") or asset.get("media_type") == "application/octet-stream":
+                        asset["media_type"] = "audio/wav"
+                    if not asset.get("codec"):
+                        asset["codec"] = "raw"
             metadata_path = path.parent / "metadata.json"
             if metadata_path.is_file() and not metadata_path.is_symlink():
                 try:
@@ -1053,7 +1433,7 @@ class ProjectSessionService:
                         asset["metadata"] = merged_metadata
                     else:
                         asset["metadata"] = metadata
-            if digest not in blob_by_digest:
+            if digest not in blob_by_digest and digest not in known_existing_digests:
                 blob = {"sha256": digest, "byte_count": len(data), "data": data}
                 blobs.append(blob)
                 blob_by_digest[digest] = blob
@@ -1204,6 +1584,97 @@ class ProjectSessionService:
                     # releases the lock even if explicit unlock is unavailable.
                     pass
 
+    @staticmethod
+    def _sanitize_payload_for_storage(payload: dict[str, Any]) -> dict[str, Any]:
+        """Strip host-local absolute paths from snapshots, assets, and references before writing .neo."""
+        sanitized = dict(payload)
+        next_snapshots: list[dict[str, Any]] = []
+        for snap in payload.get("snapshots", []):
+            if not isinstance(snap, dict):
+                next_snapshots.append(snap)
+                continue
+            snap_copy = dict(snap)
+            config_key = "config_json" if "config_json" in snap_copy else "config"
+            raw_config = snap_copy.get(config_key)
+            if isinstance(raw_config, dict):
+                config_copy = dict(raw_config)
+                bindings = config_copy.get("voice_bindings")
+                if isinstance(bindings, list):
+                    cleaned_bindings = []
+                    for binding in bindings:
+                        if isinstance(binding, dict):
+                            b_copy = dict(binding)
+                            b_copy.pop("gpt_path", None)
+                            b_copy.pop("sovits_path", None)
+                            cleaned_bindings.append(b_copy)
+                        else:
+                            cleaned_bindings.append(binding)
+                    config_copy["voice_bindings"] = cleaned_bindings
+                profiles = config_copy.get("render_profiles")
+                if isinstance(profiles, list):
+                    cleaned_profiles = []
+                    for profile in profiles:
+                        if isinstance(profile, dict):
+                            p_copy = dict(profile)
+                            p_copy.pop("reference_audio_path", None)
+                            overrides = p_copy.get("reference_overrides_by_binding")
+                            if isinstance(overrides, dict):
+                                cleaned_overrides = {}
+                                for b_key, ov in overrides.items():
+                                    if isinstance(ov, dict):
+                                        ov_copy = dict(ov)
+                                        ov_copy.pop("reference_audio_path", None)
+                                        cleaned_overrides[b_key] = ov_copy
+                                    else:
+                                        cleaned_overrides[b_key] = ov
+                                p_copy["reference_overrides_by_binding"] = cleaned_overrides
+                            cleaned_profiles.append(p_copy)
+                        else:
+                            cleaned_profiles.append(profile)
+                    config_copy["render_profiles"] = cleaned_profiles
+                snap_copy[config_key] = config_copy
+            segments = snap_copy.get("segments")
+            if isinstance(segments, list):
+                cleaned_segments = []
+                for seg in segments:
+                    if isinstance(seg, dict):
+                        seg_copy = dict(seg)
+                        for b_key in ("binding_json", "binding"):
+                            if isinstance(seg_copy.get(b_key), dict):
+                                b_copy = dict(seg_copy[b_key])
+                                b_copy.pop("gpt_path", None)
+                                b_copy.pop("sovits_path", None)
+                                seg_copy[b_key] = b_copy
+                        cleaned_segments.append(seg_copy)
+                    else:
+                        cleaned_segments.append(seg)
+                snap_copy["segments"] = cleaned_segments
+            next_snapshots.append(snap_copy)
+        sanitized["snapshots"] = next_snapshots
+
+        def _strip_meta(items: Any) -> list[Any]:
+            cleaned: list[Any] = []
+            for item in items or []:
+                if not isinstance(item, dict):
+                    cleaned.append(item)
+                    continue
+                copy_item = dict(item)
+                for meta_key in ("metadata_json", "metadata"):
+                    if isinstance(copy_item.get(meta_key), dict):
+                        meta_copy = dict(copy_item[meta_key])
+                        meta_copy.pop("audio_path", None)
+                        meta_copy.pop("legacy_path", None)
+                        copy_item[meta_key] = meta_copy
+                cleaned.append(copy_item)
+            return cleaned
+
+        if "assets" in sanitized:
+            sanitized["assets"] = _strip_meta(sanitized["assets"])
+        for ref_key in ("references", "reference_entries"):
+            if ref_key in sanitized:
+                sanitized[ref_key] = _strip_meta(sanitized[ref_key])
+        return sanitized
+
     def _save_impl(
         self,
         payload: dict[str, Any],
@@ -1228,71 +1699,63 @@ class ProjectSessionService:
         target: str | Path | None = None,
         force_partial: bool = False,
     ) -> int:
+        captured_live, captured_dirty_epoch, cancel_token = getattr(
+            self._save_capture_ctx, "value", (None, None, None)
+        )
         with self._lock:
             if self.workspace_id is None:
                 raise RuntimeError("workspace not initialized")
-            payload = dict(payload)
+            if cancel_token is not None and cancel_token.is_set():
+                raise NeoWriteBusyError("save cancelled before write critical section")
+            payload = self._sanitize_payload_for_storage(dict(payload))
             project_payload = dict(payload.get("project", {}))
             self._validate_logical_id(str(project_payload.get("project_id", "")), "project id")
             project_payload["workspace_id"] = self.workspace_id
+            # Backend owns model resolution status; client payload cannot elevate it.
+            project_payload["model_resolution_status"] = self.current_model_resolution_status
             payload["project"] = project_payload
-            target_path = (
-                Path(target).resolve()
-                if target
-                else self.workspace_path
-                / f"{payload['project'].get('project_id', self.workspace_id)}.neo"
+            meta_path = self.workspace_path / "workspace.json"
+            meta = (
+                json.loads(meta_path.read_text(encoding="utf-8"))
+                if meta_path.exists()
+                else {}
             )
+            target_path = self._resolve_save_target_path(payload, target)
             if target_path.exists() and target_path.is_symlink():
                 raise ValueError("project target must not be a symlink")
-            if target_path.suffix != ".neo":
-                target_path = target_path.with_suffix(".neo")
             target_path.parent.mkdir(parents=True, exist_ok=True)
             partial = target_path.with_name(target_path.name + ".partial")
             if partial.exists():
                 raise NeoTargetBusyError(f"partial save already exists: {partial.name}")
             base_revision = 0
             if target_path.exists() and not force_partial:
-                existing = ProjectStore(target_path).load()["project"]
-                base_revision = int(existing["save_revision"])
+                base_revision = ProjectStore(target_path).read_save_revision()
                 if token is not None and base_revision != token.expected_save_revision:
                     raise NeoWriteBusyError(
                         f"expected revision {token.expected_save_revision}, got {base_revision}"
                     )
+            elif force_partial and target_path.exists():
+                # D-B: overwriting an existing .neo via save-as increments from its revision.
+                base_revision = ProjectStore(target_path).read_save_revision()
             elif not force_partial and token is not None and token.expected_save_revision != 0:
                 raise NeoWriteBusyError(
                     "expected existing target revision but target does not exist"
                 )
             if target_path.exists() and not force_partial:
-                # Ordinary saves stay on the existing SQLite file. ProjectStore
-                # performs one BEGIN IMMEDIATE transaction and only upserts or
-                # removes rows in the captured closure; a rollback preserves the
-                # previous file without a replacement window.
+                # D-C: ordinary saves run in DELETE journal mode under one
+                # BEGIN IMMEDIATE transaction and verify only newly written BLOBs.
                 store = ProjectStore(target_path)
-                rev = store.save(payload, expected_save_revision=base_revision)
-                with store.connect() as conn:
-                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    conn.execute("PRAGMA journal_mode=DELETE")
-                for suffix in ("-wal", "-shm"):
-                    sidecar = Path(str(target_path) + suffix)
-                    if sidecar.exists():
-                        if sidecar.stat().st_size:
-                            raise NeoTargetBusyError(f"sqlite sidecar not closed: {sidecar.name}")
-                        sidecar.unlink()
+                rev = store.save(
+                    payload,
+                    expected_save_revision=base_revision,
+                    validate_all_blobs=False,
+                )
             else:
                 # First save, save-as, migration and explicit compaction use a
                 # sibling partial and replace only after a complete validation.
                 store = ProjectStore(partial)
                 try:
                     rev = store.save(payload, base_save_revision=base_revision)
-                    with store.connect() as conn:
-                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                        conn.execute("PRAGMA journal_mode=DELETE")
-                    for suffix in ("-wal", "-shm"):
-                        sidecar = Path(str(partial) + suffix)
-                        if sidecar.exists():
-                            if sidecar.stat().st_size:
-                                raise NeoTargetBusyError(f"sqlite sidecar not closed: {sidecar.name}")
-                            sidecar.unlink()
                     last_error: PermissionError | None = None
                     for delay in (0.05, 0.1, 0.2):
                         try:
@@ -1315,26 +1778,28 @@ class ProjectSessionService:
             # after the target replace (so target failures leave it untouched)
             # and return that active revision to callers.
             save_as = target is not None and force_partial
-            meta_path = self.workspace_path / "workspace.json"
-            meta = (
-                json.loads(meta_path.read_text(encoding="utf-8"))
-                if meta_path.exists()
-                else {}
+            current_live = self._capture_live_session_state() if captured_live is not None else None
+            live_stale = (
+                (captured_live is not None and current_live != captured_live)
+                or (captured_dirty_epoch is not None and self._dirty_mark_epoch != captured_dirty_epoch)
             )
-            stale = token is not None and self.is_token_stale(token, payload)
-            self.last_save_stale = bool(stale)
-            status = str(payload.get("project", {}).get("model_resolution_status", "exact"))
-            self.current_capability = self.capability_for_status(status)
+            stale = bool(live_stale or (token is not None and self.is_token_stale(token, payload)))
+            self.last_save_stale = stale
             if save_as:
                 return int(meta.get("last_save_revision", 0))
+            self.target_path = target_path
             meta.update(
                 {
+                    "target_path": str(target_path),
+                    "model_resolution_status": self.current_model_resolution_status,
+                    "clean_closed": False,
                     "last_save_revision": rev,
-                    "dirty": bool(stale),
+                    "dirty": stale,
                     "last_opened_at": _now(),
                 }
             )
             meta_path.write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
+            self._persist_last_project_pointer(self.workspace_id)
             return rev
 
     def collect_unreferenced_formal_assets(
@@ -1353,6 +1818,16 @@ class ProjectSessionService:
         if store is None or not hasattr(store, "collect_unreferenced_formal_assets"):
             raise RuntimeError("asset store is not configured")
         protected = set(referenced_asset_paths)
+        has_workspace_dir = self.workspace_id is not None and (self.workspaces_root / self.workspace_id).is_dir()
+        if has_workspace_dir:
+            with self._workspace_write_lock():
+                with self.gc_mutex():
+                    for asset_id in self.pinned_asset_ids():
+                        protected.update(
+                            f"{category}/{asset_id}"
+                            for category in ("segments", "boundaries", "blocks", "compositions", "timelines")
+                        )
+                    return store.collect_unreferenced_formal_assets(protected)
         with self.gc_mutex():
             for asset_id in self.pinned_asset_ids():
                 protected.update(
@@ -1361,44 +1836,197 @@ class ProjectSessionService:
                 )
             return store.collect_unreferenced_formal_assets(protected)
 
+    @staticmethod
+    def _is_store_readable(path: Path, *, verify_blobs: bool = False) -> bool:
+        if not path.is_file() or path.is_symlink():
+            return False
+        try:
+            store = ProjectStore(path)
+            with store.connect(readonly=True) as conn:
+                check = conn.execute("PRAGMA quick_check").fetchone()
+                if check is None or check[0] != "ok":
+                    return False
+            store.read_save_revision()
+            if verify_blobs:
+                store.load()
+                for _ in store.iter_blobs():
+                    pass
+            else:
+                store.load_metadata()
+            return True
+        except (NeoError, sqlite3.DatabaseError, OSError, ValueError, KeyError):
+            return False
+
+    def recover_workspace_on_startup(self) -> dict[str, Any]:
+        """Reconcile stale pin leases and interrupted ``.partial`` project saves."""
+        self._active_cross_process_pinned_asset_ids()
+        if self.workspace_id is None:
+            return {"status": "no_active_workspace", "workspace_id": None}
+        workspace_dir = self._workspace_path(self.workspace_id)
+        if not workspace_dir.is_dir():
+            return {"status": "workspace_missing", "workspace_id": self.workspace_id}
+        with self._lock:
+            try:
+                with self._workspace_write_lock():
+                    meta_path = workspace_dir / "workspace.json"
+                    meta = (
+                        json.loads(meta_path.read_text(encoding="utf-8"))
+                        if meta_path.is_file()
+                        else {}
+                    )
+                    raw_target = meta.get("target_path")
+                    if not isinstance(raw_target, str) or not raw_target:
+                        return {"status": "workspace_only", "workspace_id": self.workspace_id}
+                    target = Path(raw_target).resolve()
+                    partial = target.with_name(target.name + ".partial")
+                    if self._is_store_readable(target, verify_blobs=False):
+                        if partial.exists() and not partial.is_symlink():
+                            partial.unlink(missing_ok=True)
+                            action = "partial_cleaned"
+                        else:
+                            action = "target_intact"
+                    elif partial.exists() and self._is_store_readable(partial, verify_blobs=True):
+                        os.replace(partial, target)
+                        meta["last_save_revision"] = ProjectStore(target).read_save_revision()
+                        action = "partial_promoted"
+                    else:
+                        if partial.exists() and not partial.is_symlink():
+                            partial.unlink(missing_ok=True)
+                        action = "unreadable_target"
+                    if action in {"partial_cleaned", "partial_promoted"}:
+                        meta["recovered_at"] = _now()
+                        meta_path.write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
+                    return {
+                        "status": action,
+                        "workspace_id": self.workspace_id,
+                        "target_path": str(target),
+                    }
+            except NeoWriteBusyError:
+                return {"status": "locked", "workspace_id": self.workspace_id}
+
     def open_project(self, path: str | Path) -> dict[str, Any]:
+        self.assert_no_active_job()
         raw_source = Path(path)
         if raw_source.is_symlink():
             raise ValueError("project path must not be a symlink")
         source = raw_source.resolve()
         if source.suffix != ".neo" or not source.is_file():
             raise ValueError("project path must be a .neo file")
-        data = self._apply_model_resolution(ProjectStore(source).load())
-        project = data["project"]
-        root = self.create_workspace(project_id=project["project_id"])
-        project["workspace_id"] = self.workspace_id
-        # Importing a capture must preserve its save_revision; using the
-        # normal save path would silently advance it and make workspace
-        # metadata disagree with the .neo file.
-        ProjectStore(root / "session.db").restore(data)
-        self._materialize_assets(data, root)
-        self._install_edit_session_state(data)
-        self.current_capability = self.capability_for_status(
-            str(data.get("project", {}).get("model_resolution_status", "exact"))
-        )
-        workspace_meta = json.loads((root / "workspace.json").read_text(encoding="utf-8"))
-        workspace_meta["last_save_revision"] = int(data["project"].get("save_revision", 0))
-        (root / "workspace.json").write_text(json.dumps(workspace_meta, sort_keys=True), encoding="utf-8")
-        self.mark_dirty(False)
-        return data
+        with self._lock:
+            prev_state = (
+                self.workspace_id,
+                self.target_path,
+                dict(self.current_capability),
+                self.current_model_resolution_status,
+                dict(self.last_model_diagnostics),
+                self.last_save_stale,
+            )
+            created_root: Path | None = None
+            try:
+                source_store = ProjectStore(source)
+                loaded = source_store.load_metadata()
+                # Validate snapshot payload conversion before mutating workspace or live session.
+                self._validate_snapshots_convertible(loaded)
+                data = self._apply_model_resolution(loaded)
+                project = data["project"]
+                created_root = self.create_workspace(project_id=project["project_id"])
+                project["workspace_id"] = self.workspace_id
+                self._materialize_assets(data, created_root, blob_store=source_store)
+                self._install_edit_session_state(data, blob_store=source_store)
+                status = str(data.get("project", {}).get("model_resolution_status", "exact"))
+                self.target_path = source
+                self.current_model_resolution_status = status
+                self.current_capability = self.capability_for_status(status)
+                self.last_model_diagnostics = dict(data.get("project", {}).get("diagnostics_json") or {})
+                self.last_save_stale = False
+                workspace_meta = json.loads((created_root / "workspace.json").read_text(encoding="utf-8"))
+                workspace_meta.update(
+                    {
+                        "target_path": str(source),
+                        "model_resolution_status": status,
+                        "diagnostics": self.last_model_diagnostics,
+                        "last_save_revision": int(data["project"].get("save_revision", 0)),
+                        "dirty": False,
+                        "clean_closed": False,
+                        "last_opened_at": _now(),
+                    }
+                )
+                (created_root / "workspace.json").write_text(
+                    json.dumps(workspace_meta, sort_keys=True), encoding="utf-8"
+                )
+                self._persist_last_project_pointer(self.workspace_id)
+                return data
+            except Exception:
+                (
+                    self.workspace_id,
+                    self.target_path,
+                    self.current_capability,
+                    self.current_model_resolution_status,
+                    self.last_model_diagnostics,
+                    self.last_save_stale,
+                ) = prev_state
+                if created_root is not None and created_root.exists():
+                    shutil.rmtree(created_root, ignore_errors=True)
+                if prev_state[0] is not None:
+                    self._persist_last_project_pointer(prev_state[0])
+                else:
+                    self._clear_last_project_pointer()
+                raise
 
-    def _materialize_assets(self, data: dict[str, Any], workspace_root: Path) -> None:
+    def close_project(self) -> None:
+        self.assert_no_active_job()
+        with self._lock:
+            if self.workspace_id is not None:
+                try:
+                    meta_path = self.workspace_path / "workspace.json"
+                    if meta_path.is_file():
+                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                        meta.update(
+                            {
+                                "clean_closed": True,
+                                "dirty": False,
+                                "last_opened_at": _now(),
+                            }
+                        )
+                        meta_path.write_text(json.dumps(meta, sort_keys=True), encoding="utf-8")
+                except OSError:
+                    pass
+            self._clear_last_project_pointer()
+            self.workspace_id = None
+            self.target_path = None
+            self.last_save_stale = False
+            self.current_model_resolution_status = "exact"
+            self.current_capability = self.capability_for_status("exact")
+            self.last_model_diagnostics = {}
+
+    def _validate_snapshots_convertible(self, data: dict[str, Any]) -> None:
+        project = data.get("project", {})
+        document_id = str(project.get("project_id") or "")
+        for raw in data.get("snapshots", []):
+            self._to_document_snapshot(raw, document_id)
+
+    def _materialize_assets(
+        self,
+        data: dict[str, Any],
+        workspace_root: Path,
+        *,
+        blob_store: ProjectStore | None = None,
+    ) -> None:
         blobs = {
             str(blob["sha256"]): bytes(blob["data"])
             for blob in data.get("blobs", [])
             if blob.get("sha256")
         }
+        assets_by_digest: dict[str, list[dict[str, Any]]] = {}
         for asset in data.get("assets", []):
             if not int(asset.get("ready", 0)) or not asset.get("blob_sha256"):
                 continue
-            data_bytes = blobs.get(str(asset["blob_sha256"]))
-            if data_bytes is None:
+            if str(asset.get("kind", "")) == "checkpoint":
                 continue
+            digest = str(asset["blob_sha256"])
+            assets_by_digest.setdefault(digest, []).append(asset)
+
+        def materialize_one(asset: dict[str, Any], data_bytes: bytes) -> None:
             asset_id = self._validate_logical_id(str(asset["asset_id"]), "asset id")
             kind = str(asset.get("kind", ""))
             role = str(asset.get("role", ""))
@@ -1410,7 +2038,7 @@ class ProjectSessionService:
                     metadata=metadata if isinstance(metadata, dict) else {},
                     workspace_root=workspace_root,
                 )
-                continue
+                return
             category = {
                 "boundary": "boundaries",
                 "timeline": "timelines",
@@ -1421,19 +2049,17 @@ class ProjectSessionService:
                 "timeline": "timelines",
             }.get(role, "segments"))
             filename = "manifest.json" if category == "timelines" else "audio.wav"
-            target_dir = workspace_root / "assets" / "formal" / category / asset_id
-            target_dir.mkdir(parents=True, exist_ok=True)
-            (target_dir / filename).write_bytes(data_bytes)
-            if isinstance(metadata, dict) and metadata:
-                (target_dir / "metadata.json").write_text(
-                    json.dumps(metadata, ensure_ascii=False, sort_keys=True),
-                    encoding="utf-8",
-                )
-            # The current EditAssetStore is the active runtime asset adapter;
-            # mirror the same logical asset there when it is configured.
             store = self._asset_store
             if store is None:
-                continue
+                target_dir = workspace_root / "assets" / "formal" / category / asset_id
+                target_dir.mkdir(parents=True, exist_ok=True)
+                (target_dir / filename).write_bytes(data_bytes)
+                if isinstance(metadata, dict) and metadata:
+                    (target_dir / "metadata.json").write_text(
+                        json.dumps(metadata, ensure_ascii=False, sort_keys=True),
+                        encoding="utf-8",
+                    )
+                return
             try:
                 path_builder = {
                     "boundaries": store.boundary_asset_path,
@@ -1451,7 +2077,19 @@ class ProjectSessionService:
                         encoding="utf-8",
                     )
             except (AttributeError, ValueError):
-                continue
+                return
+
+        if blobs:
+            for digest, asset_list in assets_by_digest.items():
+                data_bytes = blobs.get(digest)
+                if data_bytes is None:
+                    continue
+                for asset in asset_list:
+                    materialize_one(asset, data_bytes)
+        elif blob_store is not None and assets_by_digest:
+            for digest, _byte_count, data_bytes in blob_store.iter_blobs():
+                for asset in assets_by_digest.get(digest, []):
+                    materialize_one(asset, data_bytes)
 
     def _materialize_reference_asset(
         self,
@@ -1475,8 +2113,8 @@ class ProjectSessionService:
         digest = sha256_bytes(data_bytes)
         created_at = str(metadata.get("created_at") or _now())
 
-        def write_tree(root: Path) -> None:
-            target_dir = root / "assets" / "references" / session_id / reference_asset_id
+        def write_references_dir(ref_root: Path) -> None:
+            target_dir = ref_root / session_id / reference_asset_id
             target_dir.mkdir(parents=True, exist_ok=True)
             audio_path = target_dir / f"audio{suffix}"
             audio_path.write_bytes(data_bytes)
@@ -1496,34 +2134,76 @@ class ProjectSessionService:
                 encoding="utf-8",
             )
 
-        write_tree(workspace_root)
         store = self._asset_store
         if store is not None and hasattr(store, "assets_root"):
-            write_tree(Path(store.assets_root).parent if Path(store.assets_root).name == "assets" else Path(store.assets_root))
+            write_references_dir(Path(store.assets_root) / "references")
+        else:
+            write_references_dir(workspace_root / "assets" / "references")
 
-    def _install_edit_session_state(self, data: dict[str, Any]) -> None:
+    def _derive_block_ids_from_timeline(self, timeline_manifest_id: str | None) -> list[str]:
+        store = self._asset_store
+        if not timeline_manifest_id or store is None or not hasattr(store, "timeline_manifest_path"):
+            return []
+        try:
+            manifest_path = store.timeline_manifest_path(timeline_manifest_id) / "manifest.json"
+            if not manifest_path.is_file():
+                return []
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (AttributeError, OSError, ValueError, json.JSONDecodeError):
+            return []
+        entries = manifest.get("block_entries", []) if isinstance(manifest, dict) else []
+        if not isinstance(entries, list):
+            return []
+        return [
+            str(entry["block_asset_id"])
+            for entry in entries
+            if isinstance(entry, dict) and entry.get("block_asset_id")
+        ]
+
+    def _install_edit_session_state(
+        self,
+        data: dict[str, Any],
+        *,
+        blob_store: ProjectStore | None = None,
+    ) -> None:
         repository = self._edit_session_repository
         if repository is None:
             return
+        project = data["project"]
         snapshots = data.get("snapshots", [])
+        has_head_snapshot = project.get("head_snapshot_id") is not None or any(
+            isinstance(item, dict) and item.get("kind") == "head"
+            for item in snapshots
+        )
+        # S3 §3.2: an initial-only project (no head/timeline) opens as an empty
+        # live edit-session rather than fabricating a ready session.
+        if not has_head_snapshot:
+            repository.clear()
+            return
         converted: list[DocumentSnapshot] = []
         for raw in snapshots:
-            converted.append(
-                self._to_document_snapshot(
-                    self._rewrite_reference_overrides(
-                        raw,
-                        data,
-                        document_id=str(data["project"]["project_id"]),
-                    ),
-                    data["project"]["project_id"],
-                )
+            snapshot_obj = self._to_document_snapshot(
+                self._rewrite_reference_overrides(
+                    raw,
+                    data,
+                    document_id=str(project["project_id"]),
+                ),
+                project["project_id"],
             )
+            if snapshot_obj.timeline_manifest_id is None and project.get("timeline_manifest_id"):
+                snapshot_obj = snapshot_obj.model_copy(
+                    update={"timeline_manifest_id": project.get("timeline_manifest_id")}
+                )
+            if not snapshot_obj.block_ids and snapshot_obj.timeline_manifest_id:
+                derived_blocks = self._derive_block_ids_from_timeline(snapshot_obj.timeline_manifest_id)
+                if derived_blocks:
+                    snapshot_obj = snapshot_obj.model_copy(update={"block_ids": derived_blocks})
+            converted.append(snapshot_obj)
         if not converted:
             return
         repository.clear()
         for snapshot in converted:
             repository.save_snapshot(snapshot)
-        project = data["project"]
         head_id = project.get("head_snapshot_id") or next(
             (item.snapshot_id for item in converted if item.snapshot_kind == "head"),
             converted[-1].snapshot_id,
@@ -1558,6 +2238,27 @@ class ProjectSessionService:
                 initialize_request=initialize_request,
             )
         )
+        if hasattr(repository, "save_checkpoint"):
+            blobs_by_digest = {
+                str(blob["sha256"]): bytes(blob["data"])
+                for blob in data.get("blobs", [])
+                if isinstance(blob, dict) and blob.get("sha256")
+            }
+            for asset in data.get("assets", []):
+                if not isinstance(asset, dict):
+                    continue
+                if str(asset.get("kind", "")) != "checkpoint" or not int(asset.get("ready", 0)):
+                    continue
+                digest = asset.get("blob_sha256")
+                if not digest:
+                    continue
+                raw_bytes = blobs_by_digest.get(str(digest))
+                if raw_bytes is None and blob_store is not None:
+                    raw_bytes = blob_store.get_blob(str(digest))
+                if raw_bytes is None:
+                    continue
+                checkpoint_state = CheckpointState.model_validate_json(raw_bytes.decode("utf-8"))
+                repository.save_checkpoint(checkpoint_state)
 
     def _rewrite_reference_overrides(
         self,
@@ -1687,7 +2388,7 @@ class ProjectSessionService:
                     text_language=str(text.get("text_language", "auto")),
                     terminal_raw=str(text.get("terminal_raw", "")),
                     terminal_closer_suffix=str(text.get("terminal_closer_suffix", "")),
-                    terminal_source=text.get("terminal_source", "synthetic"),
+                    terminal_source="original" if text.get("terminal_source") == "original" else "synthetic",
                     render_version=int(status.get("render_version", 0)),
                     render_asset_id=item.get("formal_asset_id", item.get("render_asset_id")),
                     group_id=item.get("group_id"),
@@ -1733,6 +2434,7 @@ class ProjectSessionService:
             document_version=int(raw.get("revision", raw.get("document_version", 0))),
             segment_ids=[item.segment_id for item in segments],
             edge_ids=[item.edge_id for item in edges],
+            block_ids=list(config.get("block_ids") or []),
             groups=groups,
             render_profiles=profiles,
             voice_bindings=bindings,
@@ -1743,6 +2445,48 @@ class ProjectSessionService:
             segments=segments,
             edges=edges,
         )
+
+    def _try_relocate_model_by_hashes(
+        self,
+        catalog: object,
+        identity: dict[str, Any],
+    ) -> tuple[object, object | None] | None:
+        gpt_hash = str(identity.get("gpt_content_sha256") or "").strip()
+        sovits_hash = str(identity.get("sovits_content_sha256") or "").strip()
+        if not gpt_hash or not sovits_hash or not hasattr(catalog, "list_tree"):
+            return None
+        try:
+            tree = catalog.list_tree()
+        except Exception:
+            return None
+        preset_id = identity.get("preset_id")
+        for item in tree:
+            model = getattr(item, "model", None)
+            if model is None:
+                continue
+            if getattr(model, "version_status", "active") in {"incompatible", "failed", "missing", "stale"}:
+                continue
+            if (
+                getattr(model, "gpt_content_sha256", "") != gpt_hash
+                or getattr(model, "sovits_content_sha256", "") != sovits_hash
+            ):
+                continue
+            gpt_hint = getattr(model, "gpt_path_hint", "")
+            sovits_hint = getattr(model, "sovits_path_hint", "")
+            if not gpt_hint or not sovits_hint or not Path(gpt_hint).is_file() or not Path(sovits_hint).is_file():
+                continue
+            try:
+                if self._file_sha256(gpt_hint) != gpt_hash or self._file_sha256(sovits_hint) != sovits_hash:
+                    continue
+            except OSError:
+                continue
+            presets = list(getattr(item, "presets", ()) or ())
+            matched_preset = next(
+                (p for p in presets if preset_id and getattr(p, "preset_id", None) == preset_id),
+                presets[0] if presets else None,
+            )
+            return model, matched_preset
+        return None
 
     def _apply_model_resolution(self, data: dict[str, Any]) -> dict[str, Any]:
         project = data.get("project")
@@ -1767,11 +2511,13 @@ class ProjectSessionService:
                 "model_id": model_id,
             }
             project["capability"] = self.capability_for_status("exact")
+            self.current_model_resolution_status = "exact"
             self.current_capability = project["capability"]
             self.last_model_diagnostics = project["diagnostics_json"]
             return data
         if not model_id or catalog is None:
             project["capability"] = self.capability_for_status(status)
+            self.current_model_resolution_status = status
             self.current_capability = project["capability"]
             self.last_model_diagnostics = diagnostics
             return data
@@ -1784,16 +2530,38 @@ class ProjectSessionService:
                 preset_revision=str(identity.get("preset_revision", "")),
             )
         except LookupError as exc:
-            status = "read_only_degraded"
-            diagnostics.update({"code": "MODEL_MISSING", "message": str(exc), "model_id": model_id})
+            relocated = self._try_relocate_model_by_hashes(catalog, identity)
+            if relocated is not None:
+                relocated_model, relocated_preset = relocated
+                status = "exact"
+                diagnostics.update(
+                    {
+                        "code": "MODEL_RELOCATED",
+                        "model_id": model_id,
+                        "relocated_model_id": getattr(relocated_model, "model_id", model_id),
+                        "path_hint": {
+                            "gpt": getattr(relocated_model, "gpt_path_hint", ""),
+                            "sovits": getattr(relocated_model, "sovits_path_hint", ""),
+                        },
+                        "preset_id": getattr(relocated_preset, "preset_id", identity.get("preset_id")),
+                        "capabilities": list(getattr(relocated_model, "capabilities", ())),
+                    }
+                )
+            else:
+                status = "read_only_degraded"
+                diagnostics.update({"code": "MODEL_MISSING", "message": str(exc), "model_id": model_id})
         except ValueError as exc:
             status = "read_only_degraded"
             code = "MODEL_INCOMPATIBLE"
             try:
                 model_record = catalog.get_model(model_id)
-                if getattr(model_record, "version_status", "") in {"missing", "stale"}:
+                version_status = getattr(model_record, "version_status", "")
+                if version_status in {"missing", "stale"}:
                     code = "MODEL_MISSING"
-                elif getattr(model_record, "version_status", "") not in {"incompatible", "failed"}:
+                elif version_status == "incompatible":
+                    status = "incompatible"
+                    code = "MODEL_INCOMPATIBLE"
+                elif version_status != "failed":
                     code = "MODEL_REVISION_MISMATCH"
             except LookupError:
                 code = "MODEL_MISSING"
@@ -1823,8 +2591,26 @@ class ProjectSessionService:
                 except OSError:
                     unreadable_paths.append(path)
             if missing_paths or unreadable_paths:
-                status = "read_only_degraded"
-                diagnostics.update({"code": "MODEL_MISSING", "message": "catalog model path is missing", "model_id": model_id})
+                relocated = self._try_relocate_model_by_hashes(catalog, identity)
+                if relocated is not None:
+                    relocated_model, relocated_preset = relocated
+                    status = "exact"
+                    diagnostics.update(
+                        {
+                            "code": "MODEL_RELOCATED",
+                            "model_id": model_id,
+                            "relocated_model_id": getattr(relocated_model, "model_id", model_id),
+                            "path_hint": {
+                                "gpt": getattr(relocated_model, "gpt_path_hint", ""),
+                                "sovits": getattr(relocated_model, "sovits_path_hint", ""),
+                            },
+                            "preset_id": getattr(relocated_preset, "preset_id", identity.get("preset_id")),
+                            "capabilities": list(getattr(relocated_model, "capabilities", ())),
+                        }
+                    )
+                else:
+                    status = "read_only_degraded"
+                    diagnostics.update({"code": "MODEL_MISSING", "message": "catalog model path is missing", "model_id": model_id})
             elif (
                 stored_hashes and any(stored_hashes[key] != value for key, value in expected_hashes.items() if key in stored_hashes)
             ) or (
@@ -1845,6 +2631,7 @@ class ProjectSessionService:
         project["model_resolution_status"] = status
         project["diagnostics_json"] = diagnostics
         project["capability"] = self.capability_for_status(status)
+        self.current_model_resolution_status = status
         self.current_capability = project["capability"]
         self.last_model_diagnostics = diagnostics
         return data
@@ -1863,18 +2650,22 @@ class ProjectSessionService:
         source = Path(session_db).resolve()
         if source.name != "session.db" or not source.is_file():
             raise ValueError("legacy session.db required")
-        payload = self._read_legacy_payload(source, project_id=project_id)
+        payload = self._apply_model_resolution(
+            self._read_legacy_payload(source, project_id=project_id)
+        )
         root = self.create_workspace(project_id=payload["project"]["project_id"])
         payload["project"]["workspace_id"] = self.workspace_id
         ProjectStore(root / "session.db").restore(payload)
         self._materialize_assets(payload, root)
         self._install_edit_session_state(payload)
-        self.current_capability = self.capability_for_status(
-            str(payload.get("project", {}).get("model_resolution_status", "exact"))
-        )
+        status = str(payload.get("project", {}).get("model_resolution_status", "exact"))
+        self.current_model_resolution_status = status
+        self.current_capability = self.capability_for_status(status)
+        self.last_model_diagnostics = dict(payload.get("project", {}).get("diagnostics_json") or {})
         (root / "legacy.session.db").write_bytes(source.read_bytes())
         workspace_meta = json.loads((root / "workspace.json").read_text(encoding="utf-8"))
         workspace_meta["last_save_revision"] = int(payload["project"].get("save_revision", 0))
+        workspace_meta["model_resolution_status"] = status
         (root / "workspace.json").write_text(json.dumps(workspace_meta, sort_keys=True), encoding="utf-8")
         self.mark_dirty(False)
         return root
@@ -1913,7 +2704,42 @@ class ProjectSessionService:
             for asset_ref in asset_refs:
                 asset_ref["owner_id"] = document_id
             timeline_id = next((item.get("timeline_manifest_id") for item in reversed(snapshots) if item.get("timeline_manifest_id")), None)
-            return {"project": {"project_id": document_id, "head_snapshot_id": head, "baseline_snapshot_id": baseline, "timeline_manifest_id": timeline_id, "draft_payload": {}, "model_identity": {}, "workspace_id": None}, "snapshots": snapshots, "assets": assets, "references": [], "asset_refs": asset_refs, "blobs": blobs}
+            model_identity: dict[str, Any] = {}
+            head_raw = next((item for item in snapshots if item["snapshot_id"] == head), snapshots[-1])
+            bindings = head_raw.get("voice_bindings")
+            if isinstance(bindings, list) and bindings and isinstance(bindings[0], dict):
+                b0 = bindings[0]
+                model_identity = {
+                    "model_id": b0.get("model_id") or b0.get("model_key") or "",
+                    "model_revision": b0.get("model_revision") or "",
+                    "preset_id": b0.get("preset_id") or b0.get("voice_id"),
+                    "preset_revision": b0.get("preset_revision") or "",
+                }
+            elif isinstance((active or {}).get("initialize_request"), dict):
+                init_req = active["initialize_request"]
+                if init_req.get("model_id"):
+                    model_identity = {
+                        "model_id": init_req.get("model_id") or "",
+                        "model_revision": init_req.get("model_revision") or "",
+                        "preset_id": init_req.get("preset_id") or init_req.get("voice_id"),
+                        "preset_revision": init_req.get("preset_revision") or "",
+                    }
+            return {
+                "project": {
+                    "project_id": document_id,
+                    "head_snapshot_id": head,
+                    "baseline_snapshot_id": baseline,
+                    "timeline_manifest_id": timeline_id,
+                    "draft_payload": {},
+                    "model_identity": model_identity,
+                    "workspace_id": None,
+                },
+                "snapshots": snapshots,
+                "assets": assets,
+                "references": [],
+                "asset_refs": asset_refs,
+                "blobs": blobs,
+            }
 
     @staticmethod
     def _read_legacy_assets(assets_root: Path, snapshots: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:

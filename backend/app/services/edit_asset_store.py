@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -80,12 +81,52 @@ class EditAssetStore:
     def assets_root(self) -> Path:
         return self._assets_dir
 
-    def write_staging_bytes(self, job_id: str, relative_path: str, payload: bytes) -> Path:
+    def write_staging_bytes(
+        self,
+        job_id: str,
+        relative_path: str,
+        payload: bytes,
+        *,
+        expected_sha256: str | None = None,
+    ) -> Path:
+        staging_root_resolved = self._staging_root.resolve()
+        if self._staging_root.is_symlink():
+            raise ValueError("Staging root must not be a symlink.")
         job_root = self._staging_root / self._validate_leaf_name(job_id)
+        if job_root.is_symlink():
+            raise ValueError("Staging job root must not be a symlink.")
         relative = self._validate_relative_path(relative_path)
+        if not relative.parts:
+            raise ValueError("Relative staging path must not be empty.")
+        cursor = job_root
+        for part in relative.parts:
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise ValueError("Staging path must not contain symlinks.")
+        resolved_job_root = job_root.resolve()
+        if staging_root_resolved not in resolved_job_root.parents:
+            raise ValueError("Staging job root escapes staging root.")
         target_path = (job_root / relative).resolve()
+        if resolved_job_root not in target_path.parents:
+            raise ValueError("Staging path escapes job root.")
+
+        digest = hashlib.sha256(payload).hexdigest()
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise ValueError("Staging payload digest mismatch.")
+
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_bytes(payload)
+        tmp_path = target_path.with_name(f".{target_path.name}.{uuid4().hex}.tmp")
+        try:
+            with open(tmp_path, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if hashlib.sha256(tmp_path.read_bytes()).hexdigest() != digest:
+                raise ValueError("Staging write digest mismatch.")
+            os.replace(tmp_path, target_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
         return target_path
 
     def promote_staging_tree(self, job_id: str, target_prefix: str) -> list[Path]:

@@ -51,6 +51,22 @@ class NeoTargetBusyError(NeoError):
     code = "NEO_TARGET_BUSY"
 
 
+class ProjectReadOnlyError(NeoError):
+    code = "READ_ONLY_DEGRADED"
+
+
+class ProjectActiveJobError(NeoError):
+    code = "ACTIVE_JOB_CONFLICT"
+
+
+class WorkspaceCreateError(NeoError):
+    code = "WORKSPACE_CREATE_FAILED"
+
+
+class DraftFlushError(NeoError):
+    code = "DRAFT_FLUSH_FAILED"
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -144,6 +160,8 @@ class ProjectStore:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)}")
+        if not readonly:
+            conn.execute("PRAGMA journal_mode=DELETE")
         try:
             yield conn
         finally:
@@ -159,7 +177,6 @@ class ProjectStore:
         initial_snapshot_id: str | None = None,
     ) -> None:
         with self.connect() as conn:
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(f"PRAGMA application_id={APPLICATION_ID}")
             conn.execute("PRAGMA user_version=1")
             conn.executescript(SCHEMA_SQL)
@@ -283,12 +300,36 @@ class ProjectStore:
             raise NeoHashMismatchError(digest)
         return data
 
+    def list_existing_blob_digests(self) -> set[str]:
+        """Return existing BLOB sha256 digests from index without reading blob bytes."""
+        self.validate_header()
+        with self.connect(readonly=True) as conn:
+            return {str(row[0]) for row in conn.execute("SELECT sha256 FROM blobs")}
+
+    def list_existing_assets(self) -> dict[str, dict[str, Any]]:
+        """Return existing asset metadata rows indexed by asset_id without reading BLOBs."""
+        self.validate_header()
+        with self.connect(readonly=True) as conn:
+            rows = conn.execute(
+                "SELECT asset_id,kind,role,blob_sha256,media_type,codec,byte_count,duration_ms,sample_rate,channels,ready,metadata_json FROM assets"
+            )
+            result: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                item = dict(row)
+                try:
+                    item["metadata_json"] = json.loads(item["metadata_json"])
+                except (TypeError, json.JSONDecodeError):
+                    item["metadata_json"] = {}
+                result[str(item["asset_id"])] = item
+            return result
+
     def save(
         self,
         payload: dict[str, Any],
         *,
         expected_save_revision: int | None = None,
         base_save_revision: int | None = None,
+        validate_all_blobs: bool = True,
     ) -> int:
         """Persist a complete capture payload in one transaction.
 
@@ -368,17 +409,28 @@ class ProjectStore:
                     conn.execute(f"DELETE FROM blobs WHERE sha256 NOT IN ({placeholders})", tuple(retained_blobs))
                 else:
                     conn.execute("DELETE FROM blobs")
+                existing_blob_digests = {
+                    str(row[0]) for row in conn.execute("SELECT sha256 FROM blobs")
+                }
+                written_blob_digests: set[str] = set()
                 for blob in payload.get("blobs", []):
+                    digest_hint = blob.get("sha256")
+                    if digest_hint and "data" not in blob and str(digest_hint) in existing_blob_digests:
+                        continue
                     data = blob.get("data", b"")
                     if isinstance(data, str):
                         data = data.encode()
                     digest = sha256_bytes(data)
-                    if blob.get("sha256", digest) != digest:
+                    if digest_hint is not None and digest_hint != digest:
                         raise NeoHashMismatchError(digest)
+                    written_blob_digests.add(digest)
+                    if digest in existing_blob_digests:
+                        continue
                     conn.execute(
                         "INSERT OR REPLACE INTO blobs VALUES(?,?,?,?)",
                         (digest, len(data), data, blob.get("created_at", utc_now())),
                     )
+                    existing_blob_digests.add(digest)
                 for asset in payload.get("assets", []):
                     conn.execute(
                         "INSERT OR REPLACE INTO assets VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -541,7 +593,10 @@ class ProjectStore:
                 foreign_key_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
                 if foreign_key_errors:
                     raise NeoClosureError("foreign key closure is incomplete")
-                self._validate_closure(conn)
+                self._validate_closure(
+                    conn,
+                    blob_digests_to_verify=None if validate_all_blobs else written_blob_digests,
+                )
                 conn.commit()
                 return next_revision
         except sqlite3.IntegrityError as exc:
@@ -551,7 +606,12 @@ class ProjectStore:
                 raise NeoWriteBusyError(str(exc)) from exc
             raise
 
-    def _validate_closure(self, conn: sqlite3.Connection) -> None:
+    def _validate_closure(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        blob_digests_to_verify: set[str] | None = None,
+    ) -> None:
         project = conn.execute("SELECT * FROM project").fetchone()
         if project is None:
             raise NeoSchemaError("project row missing")
@@ -637,7 +697,7 @@ class ProjectStore:
                 missing = {"model_id", "model_revision", "preset_id", "preset_revision"} - set(binding)
                 if missing:
                     raise NeoSchemaError(f"group {row2[0]} binding missing {sorted(missing)}")
-        valid_asset_kinds = {"formal", "boundary", "timeline", "latent", "trace", "reference_audio", "reference_text", "checkpoint", "preview", "export"}
+        valid_asset_kinds = {"formal", "boundary", "block", "timeline", "latent", "trace", "reference_audio", "reference_text", "checkpoint", "preview", "export"}
         for asset in conn.execute("SELECT asset_id,kind,blob_sha256,byte_count,ready FROM assets"):
             if asset[1] not in valid_asset_kinds or int(asset[3]) < 0 or int(asset[4]) not in (0, 1):
                 raise NeoSchemaError(f"invalid asset {asset[0]}")
@@ -650,7 +710,17 @@ class ProjectStore:
         """).fetchone()
         if bad:
             raise NeoClosureError("asset blob missing")
-        for row in conn.execute("SELECT sha256,byte_count,data FROM blobs"):
+        if blob_digests_to_verify is None:
+            blob_rows = conn.execute("SELECT sha256,byte_count,data FROM blobs")
+        elif blob_digests_to_verify:
+            placeholders = ",".join("?" for _ in blob_digests_to_verify)
+            blob_rows = conn.execute(
+                f"SELECT sha256,byte_count,data FROM blobs WHERE sha256 IN ({placeholders})",
+                tuple(blob_digests_to_verify),
+            )
+        else:
+            blob_rows = ()
+        for row in blob_rows:
             data = bytes(row[2])
             if len(data) != row[1] or sha256_bytes(data) != row[0]:
                 raise NeoHashMismatchError(row[0])
@@ -681,63 +751,94 @@ class ProjectStore:
             if conn.execute(owner_exists, (ref[1],)).fetchone() is None:
                 raise NeoClosureError(f"asset ref owner {ref[0]}:{ref[1]} is missing")
 
+    def read_save_revision(self) -> int:
+        """Read only ``project.save_revision`` after header validation without loading BLOBs."""
+        self.validate_header()
+        with self.connect(readonly=True) as conn:
+            row = conn.execute("SELECT save_revision FROM project LIMIT 1").fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def load_metadata(self) -> dict[str, Any]:
+        """Validate integrity/closure and load all metadata tables without retaining BLOB bytes."""
+        self.validate_header()
+        with self.connect(readonly=True) as conn:
+            self._validate_closure(conn)
+            return self._read_metadata_from_conn(conn)
+
+    def iter_blobs(self) -> Iterator[tuple[str, int, bytes]]:
+        """Stream BLOB rows one at a time after header validation."""
+        self.validate_header()
+        with self.connect(readonly=True) as conn:
+            for row in conn.execute("SELECT sha256,byte_count,data FROM blobs"):
+                digest = str(row[0])
+                byte_count = int(row[1])
+                data = bytes(row[2])
+                if len(data) != byte_count or sha256_bytes(data) != digest:
+                    raise NeoHashMismatchError(digest)
+                yield digest, byte_count, data
+
+    def _read_metadata_from_conn(self, conn: sqlite3.Connection) -> dict[str, Any]:
+        project = dict(conn.execute("SELECT * FROM project").fetchone())
+        for key in ("draft_payload", "model_identity_json", "diagnostics_json"):
+            project[key] = json.loads(project[key])
+        snapshots = []
+        for row in conn.execute(
+            "SELECT * FROM snapshots ORDER BY revision,snapshot_id"
+        ):
+            snap = dict(row)
+            snap["config_json"] = json.loads(snap["config_json"])
+            sid = snap["snapshot_id"]
+            snap["segments"] = [
+                self._decode_entity_json(dict(r), ("text_json", "binding_json", "parameter_json", "status_json"))
+                for r in conn.execute(
+                    "SELECT * FROM segments WHERE snapshot_id=? ORDER BY position",
+                    (sid,),
+                )
+            ]
+            snap["edges"] = [
+                self._decode_entity_json(dict(r), ("policy_json", "status_json"))
+                for r in conn.execute(
+                    "SELECT * FROM edges WHERE snapshot_id=? ORDER BY position",
+                    (sid,),
+                )
+            ]
+            snap["groups"] = [
+                self._decode_entity_json(dict(r), ("binding_json", "parameter_json"))
+                for r in conn.execute(
+                    "SELECT * FROM groups WHERE snapshot_id=? ORDER BY position",
+                    (sid,),
+                )
+            ]
+            snapshots.append(snap)
+        assets = [
+            self._decode_entity_json(dict(r), ("metadata_json",))
+            for r in conn.execute("SELECT * FROM assets")
+        ]
+        refs = [
+            self._decode_entity_json(dict(r), ("metadata_json",))
+            for r in conn.execute("SELECT * FROM reference_entries")
+        ]
+        return {
+            "project": project,
+            "snapshots": snapshots,
+            "assets": assets,
+            "references": refs,
+            "asset_refs": [
+                dict(r) for r in conn.execute("SELECT * FROM asset_refs")
+            ],
+            "blobs": [],
+        }
+
     def load(self) -> dict[str, Any]:
         self.validate_header()
         with self.connect(readonly=True) as conn:
             self._validate_closure(conn)
-            project = dict(conn.execute("SELECT * FROM project").fetchone())
-            for key in ("draft_payload", "model_identity_json", "diagnostics_json"):
-                project[key] = json.loads(project[key])
-            snapshots = []
-            for row in conn.execute(
-                "SELECT * FROM snapshots ORDER BY revision,snapshot_id"
-            ):
-                snap = dict(row)
-                snap["config_json"] = json.loads(snap["config_json"])
-                sid = snap["snapshot_id"]
-                snap["segments"] = [
-                    self._decode_entity_json(dict(r), ("text_json", "binding_json", "parameter_json", "status_json"))
-                    for r in conn.execute(
-                        "SELECT * FROM segments WHERE snapshot_id=? ORDER BY position",
-                        (sid,),
-                    )
-                ]
-                snap["edges"] = [
-                    self._decode_entity_json(dict(r), ("policy_json", "status_json"))
-                    for r in conn.execute(
-                        "SELECT * FROM edges WHERE snapshot_id=? ORDER BY position",
-                        (sid,),
-                    )
-                ]
-                snap["groups"] = [
-                    self._decode_entity_json(dict(r), ("binding_json", "parameter_json"))
-                    for r in conn.execute(
-                        "SELECT * FROM groups WHERE snapshot_id=? ORDER BY position",
-                        (sid,),
-                    )
-                ]
-                snapshots.append(snap)
-            assets = [
-                self._decode_entity_json(dict(r), ("metadata_json",))
-                for r in conn.execute("SELECT * FROM assets")
+            loaded = self._read_metadata_from_conn(conn)
+            loaded["blobs"] = [
+                {"sha256": r[0], "byte_count": r[1], "data": bytes(r[2])}
+                for r in conn.execute("SELECT sha256,byte_count,data FROM blobs")
             ]
-            refs = [
-                self._decode_entity_json(dict(r), ("metadata_json",))
-                for r in conn.execute("SELECT * FROM reference_entries")
-            ]
-            return {
-                "project": project,
-                "snapshots": snapshots,
-                "assets": assets,
-                "references": refs,
-                "asset_refs": [
-                    dict(r) for r in conn.execute("SELECT * FROM asset_refs")
-                ],
-                "blobs": [
-                    {"sha256": r[0], "byte_count": r[1], "data": bytes(r[2])}
-                    for r in conn.execute("SELECT sha256,byte_count,data FROM blobs")
-                ],
-            }
+            return loaded
 
     @staticmethod
     def _decode_entity_json(row: dict[str, Any], columns: tuple[str, ...]) -> dict[str, Any]:

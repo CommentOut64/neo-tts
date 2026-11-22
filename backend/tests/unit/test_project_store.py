@@ -97,3 +97,16 @@ def test_project_store_rejects_unknown_version(tmp_path):
         conn.execute("PRAGMA user_version=99")
     with pytest.raises(NeoUnsupportedVersionError):
         ProjectStore(path)
+
+
+def test_project_store_locks_delete_journal_mode(tmp_path):
+    path = tmp_path / "delete-only.neo"
+    store = ProjectStore(path)
+    store.initialize(project_id="p1")
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+    store.save(payload())
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+    assert not path.with_name(f"{path.name}-wal").exists()
+    assert not path.with_name(f"{path.name}-shm").exists()

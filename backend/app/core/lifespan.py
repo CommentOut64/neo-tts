@@ -108,6 +108,7 @@ async def app_lifespan(app: FastAPI):
         user_data_root=settings.user_data_root,
         asset_store=edit_asset_store,
         edit_session_repository=edit_session_repository,
+        edit_session_runtime=edit_session_runtime,
     )
     edit_session_export_service = ExportService(
         repository=edit_session_repository,
