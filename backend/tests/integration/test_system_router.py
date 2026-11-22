@@ -64,3 +64,23 @@ def test_file_dialog_route_returns_selected_file_path(test_app_settings, monkeyp
     assert response.json() == {
         "path": "F:/GPT-SoVITS-v2pro-20250604/demo.ckpt",
     }
+
+
+def test_folder_dialog_runs_tk_in_isolated_subprocess(test_app_settings, monkeypatch: pytest.MonkeyPatch):
+    captured: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return type("Completed", (), {"returncode": 0, "stdout": '{"path": "F:/projects"}\n', "stderr": ""})()
+
+    monkeypatch.setattr(system_router.subprocess, "run", fake_run)
+    app = create_app(settings=test_app_settings)
+
+    with TestClient(app) as client:
+        response = client.get("/v1/system/dialog/folder", params={"initial_dir": "F:/projects"})
+
+    assert response.status_code == 200
+    assert response.json() == {"path": "F:/projects"}
+    assert captured["cmd"][1] == "-c"
+    assert captured["cmd"][3] == "folder"

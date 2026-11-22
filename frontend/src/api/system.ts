@@ -24,6 +24,8 @@ export async function openFolderDialog(
     "/v1/system/dialog/folder",
     {
       params: { initial_dir: initialDir },
+      // 等待用户在系统原生弹窗中选取目录，不应受默认 30s 请求超时中断。
+      timeout: 0,
     },
   );
   return data.path;
@@ -40,6 +42,7 @@ export async function openFileDialog(
         initial_dir: initialDir,
         accept,
       },
+      timeout: 0,
     },
   );
   return data.path;

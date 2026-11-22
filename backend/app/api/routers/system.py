@@ -1,9 +1,10 @@
+import json
 from pathlib import Path
-from fastapi import APIRouter, Request
+import subprocess
+import sys
+
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
-import tkinter as tk
-from tkinter import filedialog
-import threading
 
 from backend.app.schemas.system import PrepareExitResponse, SystemVersionResponse
 from backend.app.services.app_exit_service import AppExitService
@@ -13,6 +14,7 @@ from backend.app.core.logging import get_logger
 
 router = APIRouter(prefix="/v1/system", tags=["System"])
 system_logger = get_logger("system")
+
 
 class FolderSelectResponse(BaseModel):
     path: str | None
@@ -54,20 +56,104 @@ def _build_app_exit_service(request: Request) -> AppExitService:
         editable_inference_gateway_cache=getattr(request.app.state, "editable_inference_gateway_cache", None),
     )
 
-def _open_folder_dialog(initial_dir: str | None = None) -> str | None:
-    root = tk.Tk()
-    root.withdraw()
-    # Make sure dialog comes to front
+
+_TK_DIALOG_RUNNER = """
+import json, os, sys, tkinter as tk
+from pathlib import Path
+from tkinter import filedialog
+
+if sys.platform == "win32":
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
+mode = sys.argv[1]
+params = json.loads(sys.argv[2])
+root = tk.Tk()
+root.withdraw()
+try:
     root.attributes("-topmost", True)
-    
-    kwargs = {"title": "请选择导出目录"}
-    if initial_dir and Path(initial_dir).is_dir():
-        kwargs["initialdir"] = initial_dir
-        
-    selected_path = filedialog.askdirectory(**kwargs)
-    root.destroy()
-    
-    return selected_path if selected_path else None
+except Exception:
+    pass
+
+if sys.platform == "win32":
+    def _bring_to_front():
+        try:
+            import ctypes
+            from ctypes import wintypes
+            u32 = ctypes.windll.user32
+            cur_pid = os.getpid()
+            HWND_TOPMOST = -1
+            SWP_NOMOVE = 0x0002
+            SWP_NOSIZE = 0x0001
+            SWP_SHOWWINDOW = 0x0040
+            @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            def _cb(hwnd, _):
+                pid = wintypes.DWORD()
+                u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value == cur_pid and u32.IsWindowVisible(hwnd):
+                    u32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                    u32.SetForegroundWindow(hwnd)
+                return True
+            u32.EnumWindows(_cb, 0)
+        except Exception:
+            pass
+    root.after(120, _bring_to_front)
+
+kwargs = {}
+initial_dir = params.get("initial_dir")
+if isinstance(initial_dir, str) and initial_dir and Path(initial_dir).is_dir():
+    kwargs["initialdir"] = initial_dir
+if mode == "folder":
+    kwargs["title"] = "请选择导出目录"
+    selected = filedialog.askdirectory(**kwargs)
+elif mode == "file":
+    kwargs["title"] = "请选择文件"
+    kwargs["filetypes"] = [tuple(pair) for pair in params.get("filetypes", [("所有文件", "*.*")])]
+    selected = filedialog.askopenfilename(**kwargs)
+else:
+    raise ValueError(f"unsupported dialog mode: {mode}")
+root.destroy()
+print(json.dumps({"path": selected if selected else None}, ensure_ascii=False))
+""".strip()
+
+
+def _run_tk_dialog_subprocess(mode: str, params: dict) -> str | None:
+    run_kwargs: dict = {}
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.user32.AllowSetForegroundWindow(-1)
+        except Exception:
+            pass
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = 1
+        run_kwargs["startupinfo"] = startupinfo
+    completed = subprocess.run(
+        [sys.executable, "-c", _TK_DIALOG_RUNNER, mode, json.dumps(params, ensure_ascii=False)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        **run_kwargs,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "dialog subprocess failed").strip()
+        system_logger.error("system dialog failed mode={} detail={}", mode, detail)
+        raise HTTPException(status_code=500, detail=f"系统文件对话框打开失败: {detail}")
+    lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+    if not lines:
+        return None
+    data = json.loads(lines[-1])
+    path_val = data.get("path")
+    return path_val if isinstance(path_val, str) and path_val else None
+
+
+def _open_folder_dialog(initial_dir: str | None = None) -> str | None:
+    return _run_tk_dialog_subprocess("folder", {"initial_dir": initial_dir})
 
 
 def _build_file_dialog_filetypes(accept: str | None) -> list[tuple[str, str]]:
@@ -88,57 +174,29 @@ def _build_file_dialog_filetypes(accept: str | None) -> list[tuple[str, str]]:
 
 
 def _open_file_dialog(initial_dir: str | None = None, accept: str | None = None) -> str | None:
-    root = tk.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
+    return _run_tk_dialog_subprocess(
+        "file",
+        {
+            "initial_dir": initial_dir,
+            "filetypes": _build_file_dialog_filetypes(accept),
+        },
+    )
 
-    kwargs = {
-        "title": "请选择文件",
-        "filetypes": _build_file_dialog_filetypes(accept),
-    }
-    if initial_dir and Path(initial_dir).is_dir():
-        kwargs["initialdir"] = initial_dir
-
-    selected_path = filedialog.askopenfilename(**kwargs)
-    root.destroy()
-
-    return selected_path if selected_path else None
 
 @router.get("/dialog/folder", response_model=FolderSelectResponse)
 def open_folder_dialog(initial_dir: str | None = None):
-    # Depending on how the server is run, `askdirectory` MUST be called in the main thread (or a dedicated thread that can init GUI).
-    # Since FastAPI uses threads for def endpoints, running tkinter in a sub-thread sometimes hangs or causes problems.
-    # To be safe, we can try running it directly, but it might complain about "main thread".
-    # Wait, Tkinter works fine in a spawned thread as long as the event loop is started and destroyed fully in that thread.
-    result = {"path": None}
-    
-    def run_gui():
-        result["path"] = _open_folder_dialog(initial_dir)
-        
-    t = threading.Thread(target=run_gui)
-    t.start()
-    t.join()
-
-    return FolderSelectResponse(path=result["path"])
+    return FolderSelectResponse(path=_open_folder_dialog(initial_dir))
 
 
 @router.get("/dialog/file", response_model=FileSelectResponse)
 def open_file_dialog(initial_dir: str | None = None, accept: str | None = None):
-    result = {"path": None}
-
-    def run_gui():
-        result["path"] = _open_file_dialog(initial_dir, accept)
-
-    t = threading.Thread(target=run_gui)
-    t.start()
-    t.join()
-
+    selected = _open_file_dialog(initial_dir, accept)
     system_logger.info(
         "file dialog completed accept={} selected={}",
         accept,
-        bool(result["path"]),
+        bool(selected),
     )
-    return FileSelectResponse(path=result["path"])
+    return FileSelectResponse(path=selected)
 
 
 @router.post("/prepare-exit", response_model=PrepareExitResponse)
