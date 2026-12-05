@@ -33,12 +33,16 @@ const {
       getSnapshot: vi.fn(),
       getTimeline: vi.fn(),
       getVoiceBindings: vi.fn(),
+      getCurrentCheckpoint: vi.fn(),
       initializeSession: vi.fn(),
       listEdges: vi.fn(),
       listSegments: vi.fn(),
     },
     runtimeStateMock: {
+      currentRenderJob: ref(null),
       trackJob: vi.fn(),
+      resetSessionRuntime: vi.fn(),
+      installRecoverableCheckpoint: vi.fn(),
     },
     timelineMock: {
       setTimeline: vi.fn(),
@@ -197,9 +201,75 @@ function createVoiceBinding(documentVersion: number) {
 }
 
 describe("useEditSession formal state bundle", () => {
+  it("刷新ready会话会重新跟踪后端续跑/重推理任务，重复发现不重订阅", async () => {
+    const { useEditSession } = await import("../src/composables/useEditSession");
+    const editSession = useEditSession();
+    mockFormalBundle();
+    const activeJob = { job_id: "resume-in-flight", status: "rendering", progress: 0.4, message: "继续中" };
+    apiMock.getSnapshot.mockResolvedValue({ ...createReadySnapshot(2, "profile-2", "binding-2"), active_job: activeJob });
+    await editSession.discoverSession();
+    expect(runtimeStateMock.trackJob).toHaveBeenCalledExactlyOnceWith(activeJob);
+    runtimeStateMock.currentRenderJob.value = activeJob;
+    await editSession.discoverSession();
+    expect(runtimeStateMock.trackJob).toHaveBeenCalledOnce();
+  });
+
+  it("发现后端空会话会清除旧checkpoint和运行态", async () => {
+    const { useEditSession } = await import("../src/composables/useEditSession");
+    const editSession = useEditSession();
+    apiMock.getSnapshot.mockResolvedValue({ session_status: "empty", active_job: null });
+    await editSession.discoverSession();
+    expect(runtimeStateMock.resetSessionRuntime).toHaveBeenCalledOnce();
+    expect(editSession.sessionStatus.value).toBe("empty");
+    expect(editSession.snapshot.value).toBeNull();
+  });
+
+  function mockFormalBundle() {
+    apiMock.getSnapshot.mockResolvedValue(createReadySnapshot(2, "profile-2", "binding-2"));
+    apiMock.getTimeline.mockResolvedValue(createTimeline(2, "timeline-2", "seg-2"));
+    apiMock.listSegments.mockResolvedValue({ items: [createSegment(2, "seg-2")], next_cursor: null });
+    apiMock.listEdges.mockResolvedValue({ items: [], next_cursor: null });
+    apiMock.getGroups.mockResolvedValue({ items: [] });
+    apiMock.getRenderProfiles.mockResolvedValue({ items: [createRenderProfile(2)] });
+    apiMock.getVoiceBindings.mockResolvedValue({ items: [createVoiceBinding(2)] });
+  }
+
+  it("正式状态恢复时加载checkpoint，忽略其他文档的旧checkpoint", async () => {
+    const { useEditSession } = await import("../src/composables/useEditSession");
+    const editSession = useEditSession();
+    mockFormalBundle();
+    const checkpoint = { document_id: "doc-1", checkpoint_id: "cp-1" };
+    apiMock.getCurrentCheckpoint.mockResolvedValueOnce(checkpoint);
+    await editSession.refreshFormalSessionState();
+    expect(runtimeStateMock.installRecoverableCheckpoint).toHaveBeenLastCalledWith(checkpoint);
+    apiMock.getCurrentCheckpoint.mockResolvedValueOnce({ ...checkpoint, document_id: "old-doc" });
+    await editSession.refreshFormalSessionState();
+    expect(runtimeStateMock.installRecoverableCheckpoint).toHaveBeenLastCalledWith(null);
+  });
+
+  it("清空会话使旧formal bundle失效，不会把旧checkpoint装回新工作区", async () => {
+    const { useEditSession } = await import("../src/composables/useEditSession");
+    const editSession = useEditSession();
+    mockFormalBundle();
+    const deferred = createDeferred<unknown>();
+    apiMock.getCurrentCheckpoint.mockReturnValueOnce(deferred.promise);
+    const pending = editSession.refreshFormalSessionState();
+    await Promise.resolve();
+    await Promise.resolve();
+    editSession.resetSessionState();
+    deferred.resolve({ document_id: "doc-1", checkpoint_id: "stale-cp" });
+    await pending;
+    expect(editSession.sessionStatus.value).toBe("empty");
+    expect(editSession.snapshot.value).toBeNull();
+    expect(runtimeStateMock.installRecoverableCheckpoint).not.toHaveBeenCalled();
+    expect(runtimeStateMock.resetSessionRuntime).toHaveBeenCalledOnce();
+  });
+
   beforeEach(() => {
     vi.resetModules();
     vi.clearAllMocks();
+    runtimeStateMock.currentRenderJob.value = null;
+    apiMock.getCurrentCheckpoint.mockResolvedValue(null);
     inputDraftMock.text.value = "";
     inputDraftMock.source.value = "manual";
     inputDraftMock.isEmpty.value = true;

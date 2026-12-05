@@ -2,14 +2,14 @@
 import { computed, onMounted } from "vue";
 import { useInferenceRuntime } from "@/composables/useInferenceRuntime";
 import { useRuntimeState } from "@/composables/useRuntimeState";
-import { ElProgress, ElButton } from "element-plus";
+import { ElProgress, ElButton, ElMessage } from "element-plus";
 import {
   getPrimaryRenderActionKind,
   getPrimaryRenderActionLabel,
   resolveWorkspaceProgressState,
 } from "./renderJobControls";
 
-const { currentRenderJob, pauseJob, cancelJob, resumeJob } = useRuntimeState();
+const { currentRenderJob, isResumingCheckpoint, pauseJob, cancelJob, resumeJob } = useRuntimeState();
 const { progress, connectProgressStream, refreshProgress } = useInferenceRuntime("RenderJobProgressBar");
 
 const resolvedProgress = computed(() =>
@@ -33,8 +33,12 @@ function onPause() {
   }
 }
 
-function onResume() {
-  void resumeJob();
+async function onResume() {
+  try {
+    await resumeJob();
+  } catch (error) {
+    ElMessage.error(`继续生成失败：${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 const primaryActionKind = computed(() =>
@@ -86,11 +90,13 @@ function onCancel() {
         :type="primaryActionKind === 'resume' ? 'success' : 'warning'"
         plain
         size="small"
+        :loading="isResumingCheckpoint"
+        :disabled="isResumingCheckpoint"
         @click="onPrimaryAction"
       >
         {{ primaryActionLabel }}
       </el-button>
-      <el-button type="danger" plain size="small" @click="onCancel"
+      <el-button type="danger" plain size="small" :disabled="isResumingCheckpoint" @click="onCancel"
         >取消</el-button
       >
     </div>

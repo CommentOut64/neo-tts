@@ -9,6 +9,7 @@ import type {
   ProgressiveSegment,
   SegmentsInitializedPayload,
   SegmentCompletedPayload,
+  CheckpointState,
 } from "@/types/editSession";
 import {
   subscribeRenderJobEvents,
@@ -31,6 +32,8 @@ const sseConnectionState = ref<SseConnectionState>("disconnected");
 const progressiveSegments = ref<ProgressiveSegment[]>([]);
 const isInitialRendering = ref<boolean>(false);
 const lockedSegmentIds = ref<Set<string>>(new Set());
+const recoverableCheckpoint = ref<CheckpointState | null>(null);
+const isResumingCheckpoint = ref(false);
 
 let unsubscribeSse: (() => void) | null = null;
 let pollingIntervalId: ReturnType<typeof setInterval> | null = null;
@@ -293,10 +296,45 @@ export function useRuntimeState() {
 
   const canMutate = computed(() => {
     return (
-      currentRenderJob.value === null ||
-      isTerminalRenderStatus(currentRenderJob.value.status)
+      !isResumingCheckpoint.value &&
+      (currentRenderJob.value === null ||
+      isTerminalRenderStatus(currentRenderJob.value.status))
     );
   });
+
+  function installRecoverableCheckpoint(checkpoint: CheckpointState | null) {
+    recoverableCheckpoint.value = checkpoint &&
+      ["paused", "resumable"].includes(checkpoint.status) &&
+      checkpoint.remaining_segment_ids.length > 0
+      ? { ...checkpoint }
+      : null;
+  }
+
+  function resetSessionRuntime() {
+    unsubscribeSse?.();
+    unsubscribeSse = null;
+    if (pollingIntervalId) clearInterval(pollingIntervalId);
+    pollingIntervalId = null;
+    clearRenderJobReconnectTimer();
+    clearRenderJobHealthCheckInterval();
+    trackedJobEpoch += 1;
+    trackedJobId = null;
+    trackedJobOptions = {};
+    finishPromise = null;
+    emittedCommittedSignature = null;
+    pausedJobContext = null;
+    currentRenderJob.value = null;
+    recoverableCheckpoint.value = null;
+    progressiveSegments.value = [];
+    lockedSegmentIds.value = new Set();
+    isInitialRendering.value = false;
+    isResumingCheckpoint.value = false;
+    sseConnectionState.value = "disconnected";
+    clearExportTracking();
+    resolveTerminalStatus?.("cancelled_partial");
+    resolveTerminalStatus = null;
+    terminalStatusPromise = null;
+  }
 
   function trackJob(job: TrackedRenderJob, options: TrackJobOptions = {}) {
     if (!job.job_id) {
@@ -316,6 +354,7 @@ export function useRuntimeState() {
     trackedJobId = job.job_id;
     trackedJobOptions = options;
     pausedJobContext = null;
+    recoverableCheckpoint.value = null;
     emittedCommittedSignature = null;
     currentRenderJob.value = buildTrackedJobSnapshot(job, options);
     lastRenderJobSseActivityAt = 0;
@@ -363,6 +402,7 @@ export function useRuntimeState() {
     sseConnectionState.value = "disconnected";
     unsubscribeSse = subscribeRenderJobEvents(jobId, {
       onOpen: () => {
+        if (trackedJobId !== jobId || trackedJobEpoch !== jobEpoch) return;
         clearRenderJobReconnectTimer();
         renderJobReconnectAttempt = 0;
         sseConnectionState.value = "connected";
@@ -373,6 +413,7 @@ export function useRuntimeState() {
         });
       },
       onEvent: (type: RenderJobEventType, payload: any) => {
+        if (trackedJobId !== jobId || trackedJobEpoch !== jobEpoch) return;
         markRenderJobSseActivity();
         emitRenderJobEvent(type, payload, jobId);
         if (type === "job_state_changed") {
@@ -470,6 +511,7 @@ export function useRuntimeState() {
         }
       },
       onError: (err: any) => {
+        if (trackedJobId !== jobId || trackedJobEpoch !== jobEpoch) return;
         console.warn("[useRuntimeState] render job SSE disconnected, scheduling reconnect", {
           jobId,
           error: err,
@@ -535,6 +577,7 @@ export function useRuntimeState() {
   scheduleRenderJobReconnectFromLifecycle = scheduleRenderJobReconnect;
 
   function startPolling(jobId: string) {
+    const pollingEpoch = trackedJobEpoch;
     if (pollingIntervalId) {
       clearInterval(pollingIntervalId);
     }
@@ -542,6 +585,7 @@ export function useRuntimeState() {
     pollingIntervalId = setInterval(async () => {
       try {
         const job = await getRenderJob(jobId);
+        if (trackedJobId !== jobId || trackedJobEpoch !== pollingEpoch) return;
         currentRenderJob.value = mergeTrackedJobSnapshot(job);
         emitRenderJobEvent("job_state_changed", job, jobId);
         const committedPayload = extractCommittedRenderJobPayload(
@@ -572,7 +616,9 @@ export function useRuntimeState() {
       return null;
     }
 
+    const reconcileEpoch = trackedJobEpoch;
     const job = await getRenderJob(jobId);
+    if (trackedJobId !== jobId || trackedJobEpoch !== reconcileEpoch) return null;
     currentRenderJob.value = mergeTrackedJobSnapshot(job);
     emitRenderJobEvent("job_state_changed", job, jobId);
 
@@ -687,21 +733,33 @@ export function useRuntimeState() {
   }
 
   async function resumeJob() {
+    if (isResumingCheckpoint.value) return;
     const pausedContext = pausedJobContext;
-    const pausedJobId = pausedContext?.jobId ?? currentRenderJob.value?.job_id;
+    const checkpoint = recoverableCheckpoint.value;
+    const pausedJobId = pausedContext?.jobId ?? checkpoint?.job_id ?? currentRenderJob.value?.job_id;
     if (!pausedJobId) {
       throw new Error("当前没有可恢复的推理任务");
     }
 
-    const nextJob = await resumeRenderJob(pausedJobId);
-    trackJob(nextJob, {
+    isResumingCheckpoint.value = true;
+    const resumeEpoch = trackedJobEpoch;
+    try {
+      const nextJob = await resumeRenderJob(pausedJobId);
+      if (trackedJobEpoch !== resumeEpoch) return;
+      isResumingCheckpoint.value = false;
+      trackJob(nextJob, {
       ...(pausedContext?.options ?? {}),
       preservedProgressiveSegments: pausedContext
         ? [...progressiveSegments.value]
         : undefined,
       preservedProgress: pausedContext?.currentJob.progress,
       preservedMessage: pausedContext?.currentJob.message,
-    });
+      });
+    } finally {
+      if (trackedJobEpoch === resumeEpoch) {
+        isResumingCheckpoint.value = false;
+      }
+    }
   }
 
   function clearExportTracking() {
@@ -802,6 +860,10 @@ export function useRuntimeState() {
     progressiveSegments,
     isInitialRendering,
     lockedSegmentIds,
+    recoverableCheckpoint,
+    isResumingCheckpoint,
+    installRecoverableCheckpoint,
+    resetSessionRuntime,
     canMutate,
     trackJob,
     trackExportJob,

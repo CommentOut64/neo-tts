@@ -62,20 +62,30 @@ function isTerminalRenderStatus(status: RenderJobSummary["status"]) {
   return ["completed", "failed", "cancelled_partial"].includes(status);
 }
 
+const BLOCKING_RENDER_JOB_STATUSES = new Set<string>([
+  "queued",
+  "preparing",
+  "rendering",
+  "composing",
+  "committing",
+  "pause_requested",
+  "cancel_requested",
+]);
+
+export function isRenderJobBlockingProjectSwitch(job: RenderJobSummary | null): boolean {
+  if (!job) {
+    return false;
+  }
+
+  return BLOCKING_RENDER_JOB_STATUSES.has(job.status);
+}
+
 export function isExportBlockedByRenderJob(job: RenderJobSummary | null): boolean {
   if (!job) {
     return false;
   }
 
-  return [
-    "queued",
-    "preparing",
-    "rendering",
-    "composing",
-    "committing",
-    "pause_requested",
-    "cancel_requested",
-  ].includes(job.status);
+  return BLOCKING_RENDER_JOB_STATUSES.has(job.status);
 }
 
 export function resolveWorkspaceEntryAction(

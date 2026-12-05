@@ -1,4 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CheckpointState } from "../src/types/editSession";
+
+function checkpoint(): CheckpointState {
+  return {
+    checkpoint_id: "cp-1", document_id: "doc-1", job_id: "historical-job",
+    document_version: 2, head_snapshot_id: "head-2", timeline_manifest_id: "timeline-2",
+    working_snapshot_id: "working-1", next_segment_cursor: 1,
+    completed_segment_ids: ["seg-1"], remaining_segment_ids: ["seg-2"],
+    status: "resumable", resume_token: "token", updated_at: "2026-12-04T00:00:00Z",
+  };
+}
 
 const subscribeRenderJobEvents = vi.fn(() => () => {});
 const getRenderJob = vi.fn();
@@ -33,6 +44,58 @@ function createDeferred() {
 }
 
 describe("useRuntimeState", () => {
+  it("重启后仅有checkpoint也可恢复，重复点击只发一次请求", async () => {
+    const { useRuntimeState } = await import("../src/composables/useRuntimeState");
+    const runtime = useRuntimeState();
+    runtime.installRecoverableCheckpoint(checkpoint());
+    let accept!: (value: unknown) => void;
+    resumeRenderJob.mockReturnValue(new Promise((resolve) => { accept = resolve; }));
+    const resumed = runtime.resumeJob();
+    await runtime.resumeJob();
+    expect(runtime.currentRenderJob.value).toBeNull();
+    expect(runtime.canMutate.value).toBe(false);
+    expect(resumeRenderJob).toHaveBeenCalledExactlyOnceWith("historical-job");
+    accept({ job_id: "resumed-job", document_id: "doc-1", status: "queued", progress: 0, message: "" });
+    await resumed;
+    expect(runtime.currentRenderJob.value?.job_id).toBe("resumed-job");
+    expect(runtime.recoverableCheckpoint.value).toBeNull();
+    expect(runtime.isResumingCheckpoint.value).toBe(false);
+  });
+
+  it("恢复失败保留checkpoint重试；切会话后旧响应不能安装任务", async () => {
+    const { useRuntimeState } = await import("../src/composables/useRuntimeState");
+    const runtime = useRuntimeState();
+    runtime.installRecoverableCheckpoint(checkpoint());
+    resumeRenderJob.mockRejectedValueOnce(new Error("unavailable"));
+    await expect(runtime.resumeJob()).rejects.toThrow("unavailable");
+    expect(runtime.recoverableCheckpoint.value?.checkpoint_id).toBe("cp-1");
+    let accept!: (value: unknown) => void;
+    resumeRenderJob.mockReturnValueOnce(new Promise((resolve) => { accept = resolve; }));
+    const pending = runtime.resumeJob();
+    runtime.resetSessionRuntime();
+    accept({ job_id: "stale-job", status: "queued", progress: 0, message: "" });
+    await pending;
+    expect(runtime.currentRenderJob.value).toBeNull();
+    expect(runtime.recoverableCheckpoint.value).toBeNull();
+    expect(subscribeRenderJobEvents).not.toHaveBeenCalled();
+  });
+
+  it("清会话后到达的旧SSE事件不会把运行态和段列表写回来", async () => {
+    const { useRuntimeState } = await import("../src/composables/useRuntimeState");
+    const runtime = useRuntimeState();
+    runtime.trackJob({ job_id: "old-job", status: "queued", progress: 0, message: "" });
+    const handlers = subscribeRenderJobEvents.mock.calls[0]?.[1] as any;
+    runtime.resetSessionRuntime();
+    handlers.onEvent("job_state_changed", { job_id: "old-job", status: "rendering", progress: 0.5 });
+    handlers.onEvent("segments_initialized", { segments: [{ segment_id: "old-segment", order_key: 0 }] });
+    handlers.onError(new Error("old connection"));
+    expect(runtime.currentRenderJob.value).toBeNull();
+    expect(runtime.progressiveSegments.value).toEqual([]);
+    expect(runtime.canMutate.value).toBe(true);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(subscribeRenderJobEvents).toHaveBeenCalledOnce();
+  });
+
   beforeEach(() => {
     vi.useFakeTimers();
     vi.resetModules();

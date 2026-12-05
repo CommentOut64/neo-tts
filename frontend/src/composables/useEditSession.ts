@@ -2,6 +2,7 @@ import { computed, ref } from 'vue'
 import {
   deleteSession,
   getGroups,
+  getCurrentCheckpoint,
   getRenderProfiles,
   getSnapshot,
   getTimeline,
@@ -21,6 +22,7 @@ import type {
   SegmentGroup,
   RenderProfile,
   VoiceBinding,
+  CheckpointState,
 } from '@/types/editSession'
 import { useRuntimeState } from './useRuntimeState'
 import { extractStatusCode } from '@/api/requestSupport'
@@ -114,6 +116,7 @@ interface FormalSessionBundle {
   groups: SegmentGroup[]
   renderProfiles: RenderProfile[]
   voiceBindings: VoiceBinding[]
+  checkpoint: CheckpointState | null
 }
 
 export function useEditSession() {
@@ -167,6 +170,9 @@ export function useEditSession() {
   }
 
   function resetSessionState() {
+    discoverSessionEpoch += 1
+    formalStateEpoch.value += 1
+    runtimeState.resetSessionRuntime()
     const { setTimeline } = useTimeline()
     sessionStatus.value = 'empty'
     snapshot.value = null
@@ -232,6 +238,7 @@ export function useEditSession() {
     renderProfiles.value = bundle.renderProfiles
     voiceBindings.value = bundle.voiceBindings
     sessionResourcesLoaded.value = true
+    runtimeState.installRecoverableCheckpoint(bundle.checkpoint)
   }
 
   async function loadAllSegmentsPage() {
@@ -274,6 +281,7 @@ export function useEditSession() {
       groupResponse,
       profileResponse,
       bindingResponse,
+      checkpoint,
     ] = await Promise.all([
       getTimeline(),
       loadAllSegmentsPage(),
@@ -281,6 +289,7 @@ export function useEditSession() {
       getGroups(),
       getRenderProfiles(),
       getVoiceBindings(),
+      getCurrentCheckpoint(),
     ])
 
     return {
@@ -291,15 +300,20 @@ export function useEditSession() {
       groups: groupResponse.items,
       renderProfiles: profileResponse.items,
       voiceBindings: bindingResponse.items,
+      checkpoint: checkpoint?.document_id === snapshotData.document_id ? checkpoint : null,
     }
   }
 
   async function discoverSession() {
     const requestEpoch = ++discoverSessionEpoch
+    formalStateEpoch.value += 1
     try {
       const data = await getSnapshot()
       if (requestEpoch !== discoverSessionEpoch) {
         return
+      }
+      if (snapshot.value?.document_id && snapshot.value.document_id !== data.document_id) {
+        runtimeState.resetSessionRuntime()
       }
       applySnapshotMeta(data)
       
@@ -308,13 +322,22 @@ export function useEditSession() {
         clearFormalResources()
         runtimeState.trackJob(activeJob.value, { initialRendering: true })
       } else if (data.session_status === 'ready') {
+        // Targeted renders and resumed jobs keep the formal session ready.
+        // Rediscover them after reload instead of offering the old checkpoint
+        // while an accepted job is already running on the backend.
+        if (
+          data.active_job &&
+          !['completed', 'failed', 'paused', 'cancelled_partial'].includes(data.active_job.status) &&
+          runtimeState.currentRenderJob.value?.job_id !== data.active_job.job_id
+        ) {
+          runtimeState.trackJob(data.active_job)
+        }
         await refreshFormalSessionState({ snapshotData: data })
+      } else if (data.session_status === 'empty') {
+        resetSessionState()
       } else {
         formalStateStatus.value = 'idle'
         clearFormalResources()
-        if (data.session_status === 'empty') {
-          lastInitParams.value = null
-        }
       }
     } catch (err) {
       if (requestEpoch !== discoverSessionEpoch) {
@@ -486,11 +509,10 @@ export function useEditSession() {
 
   async function clearSession() {
     const documentIdToClear = snapshot.value?.document_id ?? segments.value[0]?.document_id ?? null
+    await deleteSession()
     if (documentIdToClear) {
       workspaceDraftPersistence.clearSnapshot(documentIdToClear)
     }
-
-    await deleteSession()
     resetSessionState()
   }
 
@@ -552,5 +574,6 @@ export function useEditSession() {
     rememberSessionInitialText,
     endSession,
     clearSession,
+    resetSessionState,
   }
 }

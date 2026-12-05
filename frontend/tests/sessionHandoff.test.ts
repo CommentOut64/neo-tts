@@ -4,6 +4,7 @@ import {
   buildSessionHeadText,
   isExportBlockedByRenderJob,
   isRelativeTargetDir,
+  isRenderJobBlockingProjectSwitch,
   resolveNavbarRuntimeHint,
   resolveWorkspaceEntryAction,
 } from "../src/components/workspace/sessionHandoff";
@@ -217,5 +218,41 @@ describe("sessionHandoff", () => {
         message: "queued",
       }),
     ).toBe(true);
+  });
+
+  it("渲染阻塞态与后端 ACTIVE_STATUSES 对齐，暂停与终态允许切换工程", () => {
+    expect(isRenderJobBlockingProjectSwitch(null)).toBe(false);
+    expect(
+      isRenderJobBlockingProjectSwitch({
+        job_id: "job-1",
+        status: "rendering",
+        progress: 0.5,
+        message: "rendering",
+      }),
+    ).toBe(true);
+    expect(
+      isRenderJobBlockingProjectSwitch({
+        job_id: "job-2",
+        status: "cancel_requested",
+        progress: 0.5,
+        message: "cancelling",
+      }),
+    ).toBe(true);
+    expect(
+      isRenderJobBlockingProjectSwitch({
+        job_id: "job-3",
+        status: "paused",
+        progress: 0.5,
+        message: "paused",
+      }),
+    ).toBe(false);
+    expect(
+      isRenderJobBlockingProjectSwitch({
+        job_id: "job-4",
+        status: "completed",
+        progress: 1,
+        message: "done",
+      }),
+    ).toBe(false);
   });
 });

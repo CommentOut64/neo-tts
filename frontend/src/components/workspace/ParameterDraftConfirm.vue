@@ -8,6 +8,10 @@ const emit = defineEmits<{
   discard: [];
   submit: [];
 }>();
+
+function handleVisibilityChange(visible: boolean) {
+  if (!visible) emit("cancel");
+}
 </script>
 
 <template>
@@ -18,7 +22,7 @@ const emit = defineEmits<{
     width="420px"
     :close-on-click-modal="false"
     :close-on-press-escape="false"
-    @close="emit('cancel')"
+    @update:model-value="handleVisibilityChange"
   >
     <p class="text-sm text-muted-fg leading-6">
       当前参数栏有未提交的草稿。继续操作前，请选择提交、放弃，或取消本次操作。

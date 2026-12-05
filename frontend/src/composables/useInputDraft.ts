@@ -21,6 +21,7 @@ const lastSentToSessionRevision = ref<number | null>(null)
 const source = ref<InputDraftSource>('manual')
 const lastSessionInitialText = ref<string | null>(null)
 const textLanguage = ref<InputTextLanguage>('auto')
+const pendingRebuildHandoff = ref(false)
 let hydrated = false
 
 function hasBrowserStorage(): boolean {
@@ -157,6 +158,16 @@ export function useInputDraft() {
     return router.push('/workspace')
   }
 
+  function requestRebuildHandoff() {
+    pendingRebuildHandoff.value = true
+  }
+
+  function consumeRebuildHandoff(): boolean {
+    const requested = pendingRebuildHandoff.value
+    pendingRebuildHandoff.value = false
+    return requested
+  }
+
   function markSentToSession(rev: number) {
     lastSentToSessionRevision.value = rev
     persistDraftState()
@@ -212,6 +223,8 @@ export function useInputDraft() {
     hasUnsent,
     isEmpty,
     sendToWorkspace,
+    requestRebuildHandoff,
+    consumeRebuildHandoff,
     markSentToSession,
     backfillFromAppliedText,
     handoffFromWorkspace,
