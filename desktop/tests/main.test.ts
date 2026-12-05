@@ -1312,8 +1312,9 @@ describe("desktop main", () => {
       const selected = await saveHandler!({}, { initialDir: "F:/projects", suggestedName: "demo.neo" });
       expect(selected).toBe(path.join("F:/projects", "demo.neo"));
       expect(showSaveDialog).toHaveBeenCalledWith({
+        title: "保存 .neo 工程",
         defaultPath: path.join("F:/projects", "demo.neo"),
-        filters: [{ name: "Neo project", extensions: ["neo"] }],
+        filters: [{ name: "NeoTTS 工程文件", extensions: ["neo"] }],
       });
 
       const canceled = await saveHandler!({}, { initialDir: "F:/projects", suggestedName: "demo.neo" });

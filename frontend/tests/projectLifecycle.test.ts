@@ -7,6 +7,7 @@ const apiMock = vi.hoisted(() => ({
   saveProject: vi.fn(),
   saveProjectAs: vi.fn(),
   importLegacyProject: vi.fn(),
+  renameProject: vi.fn(),
 }));
 
 vi.mock("@/api/projects", () => apiMock);
@@ -27,6 +28,25 @@ describe("useProjectLifecycle", () => {
   beforeEach(() => {
     vi.resetModules();
     vi.clearAllMocks();
+  });
+
+  it("重命名保留只读能力和草稿，不捕获、flush或restore；失败保旧路径", async () => {
+    const { useProjectLifecycle } = await import("../src/composables/useProjectLifecycle");
+    const capture = vi.fn(); const flushDraft = vi.fn(); const restore = vi.fn();
+    const lifecycle = useProjectLifecycle({ capture, flushDraft, restore });
+    apiMock.openProject.mockResolvedValueOnce(response({ target_path: "F:/old.neo", capability: { play: true, export: true, edit: false, render: false, boundary: false } }));
+    await lifecycle.open("F:/old.neo");
+    restore.mockClear(); lifecycle.markDirty(true);
+    apiMock.renameProject.mockRejectedValueOnce(new Error("conflict"));
+    expect(await lifecycle.rename("new")).toBeNull();
+    expect(lifecycle.targetPath.value).toBe("F:/old.neo");
+    expect(lifecycle.dirty.value).toBe(true);
+    apiMock.renameProject.mockResolvedValueOnce(response({ target_path: "F:/new.neo", dirty: true, capability: { play: true, export: true, edit: false, render: false, boundary: false } }));
+    await lifecycle.rename("new");
+    expect(apiMock.renameProject).toHaveBeenLastCalledWith("new", "F:/old.neo");
+    expect(lifecycle.targetPath.value).toBe("F:/new.neo");
+    expect(lifecycle.readOnly.value).toBe(true); expect(lifecycle.dirty.value).toBe(true);
+    expect(capture).not.toHaveBeenCalled(); expect(flushDraft).not.toHaveBeenCalled(); expect(restore).not.toHaveBeenCalled();
   });
 
   it("保存前执行捕获，成功后更新 revision", async () => {

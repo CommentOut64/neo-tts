@@ -5,6 +5,7 @@ import {
   getProjectState,
   importLegacyProject,
   openProject,
+  renameProject,
   saveProject,
   saveProjectAs,
 } from "@/api/projects";
@@ -337,7 +338,11 @@ export function useProjectLifecycle(options: {
     return response;
   }
 
-  async function saveAs(target: string, token?: ProjectCaptureToken) {
+  async function saveAs(
+    target: string,
+    token?: ProjectCaptureToken,
+    options?: { bindTarget?: boolean },
+  ) {
     if (!target.trim()) {
       lastError.value = errorFromUnknown(new Error("请选择另存为目标路径"));
       syncActiveCapability();
@@ -350,7 +355,9 @@ export function useProjectLifecycle(options: {
     }
     const response = await runAction(async () => {
       await flushDraftSafely();
-      return saveProjectAs(await captureSource!(), target, token);
+      return saveProjectAs(await captureSource!(), target, token, {
+        bindTarget: options?.bindTarget ?? true,
+      });
     }, "saving");
     if (response) {
       applyResponse(response);
@@ -361,6 +368,21 @@ export function useProjectLifecycle(options: {
   async function importLegacy(path: string, importedProjectId?: string) {
     const response = await runAction(() => importLegacyProject(path, importedProjectId), "opening");
     return response ? restoreResponse(response) : null;
+  }
+
+  async function rename(name: string): Promise<ProjectActionResponse | null> {
+    if (!targetPath.value) return null;
+    const expectedTargetPath = targetPath.value;
+    const response = await runAction(() => renameProject(name, expectedTargetPath));
+    if (response) {
+      // A metadata-only rename must not overwrite local draft changes made
+      // during the request or rehydrate the editor.
+      const localDirty = dirty.value;
+      applyResponse(response);
+      dirty.value = localDirty || response.dirty;
+      syncActiveCapability();
+    }
+    return response;
   }
 
   function markDirty(next = true): void {
@@ -402,5 +424,6 @@ export function useProjectLifecycle(options: {
     save,
     saveAs,
     importLegacy,
+    rename,
   };
 }

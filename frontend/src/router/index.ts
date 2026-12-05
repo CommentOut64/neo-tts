@@ -1,5 +1,7 @@
 import { defineComponent } from 'vue'
 import { createRouter, createWebHistory } from 'vue-router'
+import ProjectsHomeView from '@/views/ProjectsHomeView.vue'
+import TextInputView from '@/views/TextInputView.vue'
 import { resolveAppEntryPath } from './resolveAppEntry'
 
 const AppEntryResolvingView = defineComponent({
@@ -21,9 +23,15 @@ const router = createRouter({
       beforeEnter: async () => ({ path: await resolveAppEntryPath(), replace: true }),
     },
     {
+      path: '/projects',
+      name: 'Projects',
+      component: ProjectsHomeView,
+      meta: { title: '项目', icon: 'FolderOpened' },
+    },
+    {
       path: '/text-input',
       name: 'TextInput',
-      component: () => import('@/views/TextInputView.vue'),
+      component: TextInputView,
       meta: { title: '文本输入', icon: 'EditPen' },
     },
     {

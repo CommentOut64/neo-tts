@@ -1,8 +1,15 @@
 import axios from "./http";
 import type {
+  DiscoverProjectsResponse,
+  PinRecentResponse,
   ProjectActionResponse,
   ProjectCaptureToken,
+  ProjectLibraryConfigResponse,
+  ProjectLibraryConfigUpdateBody,
   ProjectPayload,
+  ProjectRenameRequest,
+  RecentProjectsResponse,
+  RemoveRecentResponse,
 } from "@/types/projects";
 
 export async function createProject(input: {
@@ -15,6 +22,14 @@ export async function createProject(input: {
 
 export async function openProject(path: string): Promise<ProjectActionResponse> {
   const { data } = await axios.post<ProjectActionResponse>("/v1/projects/open", { path });
+  return data;
+}
+
+export async function renameProject(name: string, expectedTargetPath: string): Promise<ProjectActionResponse> {
+  const body: ProjectRenameRequest = {
+    name, expected_target_path: expectedTargetPath,
+  };
+  const { data } = await axios.post<ProjectActionResponse>("/v1/projects/rename", body);
   return data;
 }
 
@@ -40,11 +55,13 @@ export async function saveProjectAs(
   payload: ProjectPayload,
   target: string,
   token?: ProjectCaptureToken,
+  options?: { bindTarget?: boolean },
 ): Promise<ProjectActionResponse> {
   const { data } = await axios.post<ProjectActionResponse>("/v1/projects/save-as", {
     payload,
     target,
     ...(token ? { token } : {}),
+    bind_target: options?.bindTarget ?? true,
   });
   return data;
 }
@@ -62,5 +79,66 @@ export async function importLegacyProject(
 
 export async function getProjectState(): Promise<ProjectActionResponse> {
   const { data } = await axios.get<ProjectActionResponse>("/v1/projects/state");
+  return data;
+}
+
+export async function getRecentProjects(options?: {
+  limit?: number;
+  include_missing?: boolean;
+}): Promise<RecentProjectsResponse> {
+  const { data } = await axios.get<RecentProjectsResponse>("/v1/projects/recent", {
+    params: options,
+  });
+  return data;
+}
+
+export async function removeRecentProject(path: string): Promise<RemoveRecentResponse> {
+  const { data } = await axios.delete<RemoveRecentResponse>("/v1/projects/recent", {
+    data: { path },
+  });
+  return data;
+}
+
+export async function clearMissingRecentProjects(): Promise<RemoveRecentResponse> {
+  const { data } = await axios.delete<RemoveRecentResponse>("/v1/projects/recent", {
+    data: { remove_missing: true },
+  });
+  return data;
+}
+
+export async function pinRecentProject(
+  path: string,
+  pinned: boolean,
+): Promise<PinRecentResponse> {
+  const { data } = await axios.patch<PinRecentResponse>("/v1/projects/recent/pin", {
+    path,
+    pinned,
+  });
+  return data;
+}
+
+export async function discoverProjects(options?: {
+  directory?: string;
+  depth?: number;
+  query?: string;
+}): Promise<DiscoverProjectsResponse> {
+  const { data } = await axios.get<DiscoverProjectsResponse>("/v1/projects/discover", {
+    params: options,
+  });
+  return data;
+}
+
+export async function getProjectLibraryConfig(): Promise<ProjectLibraryConfigResponse> {
+  const { data } = await axios.get<ProjectLibraryConfigResponse>("/v1/projects/library-config");
+  return data;
+}
+
+export async function updateProjectLibraryConfig(
+  body: ProjectLibraryConfigUpdateBody,
+): Promise<ProjectLibraryConfigResponse> {
+  const { data } = await axios.put<ProjectLibraryConfigResponse>(
+    "/v1/projects/library-config",
+    body,
+  );
   return data;
 }

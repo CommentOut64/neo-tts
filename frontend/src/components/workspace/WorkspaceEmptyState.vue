@@ -10,6 +10,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   submit: [];
+  "open-project": [];
+  "go-projects": [];
 }>();
 
 const actionState = computed(() =>
@@ -49,7 +51,7 @@ const actionState = computed(() =>
         {{ text }}
       </div>
 
-      <div class="flex justify-center shrink-0">
+      <div class="flex flex-col items-center gap-2.5 shrink-0">
         <el-button
           type="primary"
           size="large"
@@ -60,6 +62,24 @@ const actionState = computed(() =>
         >
           {{ actionState.label }}
         </el-button>
+        <div class="flex items-center gap-2 text-xs text-muted-fg">
+          <span>或</span>
+          <button
+            type="button"
+            class="text-cta hover:underline underline-offset-4 transition-colors focus-visible:outline-none"
+            @click="emit('open-project')"
+          >
+            打开已有 .neo 工程
+          </button>
+          <span class="opacity-50">·</span>
+          <button
+            type="button"
+            class="text-muted-fg hover:text-foreground hover:underline underline-offset-4 transition-colors focus-visible:outline-none"
+            @click="emit('go-projects')"
+          >
+            项目启动台
+          </button>
+        </div>
       </div>
     </div>
   </div>

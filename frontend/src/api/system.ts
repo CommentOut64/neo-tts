@@ -48,6 +48,25 @@ export async function openFileDialog(
   return data.path;
 }
 
+export async function openSaveFileDialog(options?: {
+  initialDir?: string;
+  suggestedName?: string;
+  accept?: string;
+}): Promise<string | null> {
+  const { data } = await axios.get<FileSelectResponse>(
+    "/v1/system/dialog/save-file",
+    {
+      params: {
+        initial_dir: options?.initialDir,
+        suggested_name: options?.suggestedName,
+        accept: options?.accept ?? ".neo",
+      },
+      timeout: 0,
+    },
+  );
+  return data.path;
+}
+
 export async function prepareExit(): Promise<PrepareExitResponse> {
   const { data } = await axios.post<PrepareExitResponse>("/v1/system/prepare-exit");
   return data;

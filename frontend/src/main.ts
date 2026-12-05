@@ -6,14 +6,14 @@ import './assets/styles.css'
 import App from './App.vue'
 import router from './router'
 
-async function bootstrap() {
+function bootstrap() {
   const app = createApp(App)
   app.use(ElementPlus)
   app.use(router)
   app.use(ui)
 
-  await router.isReady()
+  // 立即挂载外壳，避免首开 `/` 等待异步路由守卫期间整页白屏。
   app.mount('#app')
 }
 
-void bootstrap()
+bootstrap()

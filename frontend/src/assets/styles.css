@@ -98,22 +98,33 @@ html.dark {
 
   /* Element Plus 变量 */
   --el-color-primary: #3B82F6;
+  --el-color-primary-light-3: #2563EB;
+  --el-color-primary-light-5: #1D4ED8;
+  --el-color-primary-light-7: #1E3A8A;
+  --el-color-primary-light-8: #1E2F56;
+  --el-color-primary-light-9: rgba(59, 130, 246, 0.14);
+  --el-color-primary-dark-2: #60A5FA;
   --el-color-success: #22C55E;
   --el-color-warning: #F59E0B;
   --el-color-danger: #EF4444;
   --el-color-info: #94A3B8;
   --el-bg-color: #0F172A;
-  --el-bg-color-overlay: #1B2336;
+  --el-bg-color-overlay: #1E293B;
   --el-bg-color-page: #0F172A;
   --el-text-color-primary: #F8FAFC;
   --el-text-color-regular: #CBD5E1;
   --el-text-color-secondary: #94A3B8;
   --el-text-color-placeholder: #64748B;
+  --el-text-color-disabled: #64748B;
   --el-border-color: #475569;
   --el-border-color-light: #334155;
   --el-border-color-lighter: #272F42;
-  --el-fill-color: #272F42;
-  --el-fill-color-light: #1B2336;
+  --el-border-color-darker: #64748B;
+  --el-fill-color: #334155;
+  --el-fill-color-light: #2B384F;
+  --el-fill-color-lighter: #243047;
+  --el-fill-color-dark: #3D4D66;
+  --el-fill-color-darker: #475569;
   --el-fill-color-blank: #0F172A;
   --el-dialog-bg-color: var(--color-window-bg);
   --el-drawer-bg-color: var(--color-window-bg);
@@ -359,6 +370,84 @@ body .el-popper[data-popper-placement^="left"] > .el-popper__arrow::before {
 body .el-popper[data-popper-placement^="right"] > .el-popper__arrow::before {
   border-top-color: transparent !important;
   border-right-color: transparent !important;
+}
+
+/* 统一 Element Plus 内置 el-scrollbar 及其宿主的主题样式（Dropdown / Select / Table 等） */
+body .el-scrollbar {
+  --el-scrollbar-bg-color: var(--color-border);
+  --el-scrollbar-hover-bg-color: var(--color-muted-fg);
+  --el-scrollbar-opacity: 0.7;
+  --el-scrollbar-hover-opacity: 0.9;
+}
+
+body .el-dropdown__popper {
+  --el-dropdown-menuItem-hover-fill: var(--color-secondary);
+  --el-dropdown-menuItem-hover-color: var(--color-foreground);
+}
+
+body .el-dropdown__popper .el-dropdown-menu {
+  background-color: var(--color-card);
+  padding: 4px 0;
+}
+
+body .el-dropdown__popper .el-dropdown-menu__item {
+  color: var(--color-foreground);
+  font-size: 13px;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+body .el-dropdown__popper .el-dropdown-menu__item:not(.is-disabled):hover,
+body .el-dropdown__popper .el-dropdown-menu__item:not(.is-disabled):focus {
+  background-color: var(--color-secondary);
+  color: var(--color-foreground);
+}
+
+body .el-dropdown__popper .el-dropdown-menu__item.is-disabled {
+  color: var(--color-muted-fg);
+  opacity: 0.5;
+}
+
+body .el-dropdown__popper .el-dropdown-menu__item--divided {
+  border-top-color: color-mix(in srgb, var(--color-border) 65%, transparent);
+}
+
+body .el-select-dropdown {
+  background-color: var(--color-card);
+}
+
+body .el-select-dropdown__item {
+  color: var(--color-foreground);
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+body .el-select-dropdown__item.is-hovering,
+body .el-select-dropdown__item:not(.is-disabled):hover {
+  background-color: var(--color-secondary);
+}
+
+body .el-select-dropdown__item.is-selected {
+  color: var(--color-cta);
+  font-weight: 600;
+}
+
+body .el-select-dropdown__item.is-disabled {
+  color: var(--color-muted-fg);
+  opacity: 0.5;
+}
+
+body .el-select-dropdown__empty,
+body .el-select-dropdown__loading {
+  color: var(--color-muted-fg);
+}
+
+body .el-table {
+  --el-table-bg-color: var(--color-card);
+  --el-table-tr-bg-color: var(--color-card);
+  --el-table-header-bg-color: var(--color-secondary);
+  --el-table-row-hover-bg-color: var(--color-secondary);
+  --el-table-border-color: var(--color-border);
+  --el-table-text-color: var(--color-foreground);
+  --el-table-header-text-color: var(--color-muted-fg);
 }
 
 /* Fall 动画：仅在页面进入时生效，避免局部重渲染导致抖动 */

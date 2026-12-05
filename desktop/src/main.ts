@@ -497,8 +497,9 @@ export async function runMain(options: RunMainOptions): Promise<void> {
 			? path.join(initialDir, suggestedName)
 			: suggestedName ?? initialDir;
 		const result = await dialog.showSaveDialog({
+			title: "保存 .neo 工程",
 			defaultPath,
-			filters: [{ name: "Neo project", extensions: ["neo"] }],
+			filters: [{ name: "NeoTTS 工程文件", extensions: ["neo"] }],
 		});
 		return result.canceled ? null : result.filePath ?? null;
 	});

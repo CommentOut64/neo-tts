@@ -9,6 +9,8 @@ import { useEditSession } from '@/composables/useEditSession'
 import { useWorkspaceDialogState } from '@/composables/useWorkspaceDialogState'
 import { isExportBlockedByRenderJob } from './workspace/sessionHandoff'
 import AboutDialog from './AboutDialog.vue'
+import ProjectDocumentPill from './project/ProjectDocumentPill.vue'
+import ProjectSaveSplitButton from './project/ProjectSaveSplitButton.vue'
 
 defineProps<{
   status: ConnectionStatus
@@ -25,6 +27,7 @@ const { exportDialogVisible, openExportDialog, closeExportDialog } = useWorkspac
 const aboutDialogVisible = ref(false)
 
 const navItems = [
+  { path: '/projects', label: '项目' },
   { path: '/text-input', label: '文本输入' },
   { path: '/workspace', label: '语音合成' },
   { path: '/voices', label: '模型管理' },
@@ -116,7 +119,7 @@ watch(
       </svg>
       <span class="text-xl font-bold text-foreground">Neo TTS</span>
     </div>
-    <div class="relative flex items-center gap-1">
+    <div class="relative flex shrink-0 items-center gap-1">
       <button
         v-for="item in navItems"
         :key="item.path"
@@ -134,7 +137,10 @@ watch(
         :style="indicatorStyle"
       />
     </div>
-    <div class="ml-auto flex items-center gap-1">
+    <div class="flex-1 min-w-0 flex justify-center px-3">
+      <ProjectDocumentPill />
+    </div>
+    <div class="shrink-0 flex items-center gap-1">
       <!-- 预留导出位和运行态提示位 -->
       <div id="runtime-state-placeholder"></div>
       <div id="export-action-placeholder"></div>
@@ -178,10 +184,11 @@ watch(
       </button>
 
       <!-- 垂直分隔线与间距 -->
-      <div class="w-px h-4 bg-border dark:bg-muted-fg/30 mx-3"></div>
+      <div class="w-px h-4 bg-border dark:bg-muted-fg/30 mx-2.5"></div>
 
-      <!-- 导出轮廓按钮 (逻辑保留旧的属性或仅作占位) -->
-      <div class="flex items-center gap-1">
+      <!-- 存工程与导成品动作组 -->
+      <div class="flex items-center gap-2">
+        <ProjectSaveSplitButton />
         <el-button
           plain
           class="!bg-transparent !transition-all !duration-300 !text-sm !font-medium !px-4 !ml-0 !rounded-md"
