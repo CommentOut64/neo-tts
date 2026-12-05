@@ -262,3 +262,190 @@ def test_save_as_overwriting_existing_target_increments_target_revision(test_app
         assert saved_as.status_code == 200
 
     assert ProjectStore(existing).read_save_revision() == 2
+
+
+def test_project_library_endpoints_end_to_end(test_app_settings, tmp_path):
+    application = create_app(settings=test_app_settings)
+    proj_a = test_app_settings.projects_dir / "ep-a.neo"
+    proj_b = tmp_path / "outside" / "ep-b.neo"
+
+    with TestClient(application) as client:
+        # 1. GET /state 返回扩展字段
+        initial_state = client.get("/v1/projects/state")
+        assert initial_state.status_code == 200
+        state_json = initial_state.json()
+        assert state_json["display_name"] is None
+        assert state_json["default_projects_dir"] == str(test_app_settings.projects_dir)
+        assert state_json["show_welcome_on_clean_start"] is True
+
+        # 2. save 与 save-as 自动记入 recent
+        client.post("/v1/projects/new", json={"project_id": "p-a", "workspace_id": "w-a"})
+        saved_a = client.post("/v1/projects/save", json={"payload": _payload("p-a"), "target": str(proj_a)})
+        assert saved_a.status_code == 200
+        assert saved_a.json()["display_name"] == "ep-a"
+
+        saved_as_b = client.post(
+            "/v1/projects/save-as",
+            json={"payload": _payload("p-a"), "target": str(proj_b)},
+        )
+        assert saved_as_b.status_code == 200
+
+        recent_resp = client.get("/v1/projects/recent")
+        assert recent_resp.status_code == 200
+        recent_items = recent_resp.json()["items"]
+        assert len(recent_items) == 2
+        by_name = {item["name"]: item for item in recent_items}
+        assert by_name["ep-a"]["is_active"] is True
+        assert by_name["ep-a"]["source"] == "both"
+        assert by_name["ep-a"]["last_action"] == "save"
+        assert by_name["ep-b"]["is_active"] is False
+        assert by_name["ep-b"]["source"] == "recent"
+        assert by_name["ep-b"]["last_action"] == "save_as"
+
+        # 3. close_project 不删除 recent 记录
+        closed = client.post("/v1/projects/close")
+        assert closed.status_code == 200
+        assert closed.json()["display_name"] is None
+        assert client.get("/v1/projects/recent").json()["total"] == 2
+
+        # 4. open_project 自动刷新 recent 且 is_active 切换
+        opened_b = client.post("/v1/projects/open", json={"path": str(proj_b)})
+        assert opened_b.status_code == 200
+        assert opened_b.json()["display_name"] == "ep-b"
+        after_open = {item["name"]: item for item in client.get("/v1/projects/recent").json()["items"]}
+        assert after_open["ep-b"]["is_active"] is True
+        assert after_open["ep-b"]["last_action"] == "open"
+        assert after_open["ep-a"]["is_active"] is False
+
+        # 5. pin 与 discover 联动
+        pinned = client.patch("/v1/projects/recent/pin", json={"path": str(proj_a), "pinned": True})
+        assert pinned.status_code == 200
+        assert pinned.json()["pinned"] is True
+
+        discovered = client.get("/v1/projects/discover")
+        assert discovered.status_code == 200
+        disc_json = discovered.json()
+        assert disc_json["truncated"] is False
+        assert [item["name"] for item in disc_json["items"]] == ["ep-a"]
+        assert disc_json["items"][0]["pinned"] is True
+        assert disc_json["items"][0]["source"] == "both"
+
+        # 6. PUT /library-config 局部更新并生效
+        extra_dir = tmp_path / "extra-projects"
+        extra_dir.mkdir()
+        updated_cfg = client.put(
+            "/v1/projects/library-config",
+            json={
+                "scan_dirs": [str(extra_dir)],
+                "scan_depth": 2,
+                "show_welcome_on_clean_start": False,
+            },
+        )
+        assert updated_cfg.status_code == 200
+        assert updated_cfg.json()["scan_depth"] == 2
+        assert updated_cfg.json()["show_welcome_on_clean_start"] is False
+        assert str(extra_dir.resolve()) in updated_cfg.json()["scan_dirs"]
+        assert client.get("/v1/projects/state").json()["show_welcome_on_clean_start"] is False
+
+        # 7. DELETE /recent 支持移除单条，且不删磁盘文件
+        removed = client.request("DELETE", "/v1/projects/recent", json={"path": str(proj_a)})
+        assert removed.status_code == 200
+        assert removed.json()["removed_count"] == 1
+        assert proj_a.is_file()
+
+
+def test_project_library_router_errors_and_record_recent_isolation(test_app_settings, tmp_path, monkeypatch):
+    application = create_app(settings=test_app_settings)
+    proj = tmp_path / "isolated.neo"
+    with TestClient(application) as client:
+        # 错误码校验：404 LIBRARY_DIR_NOT_FOUND / 400 LIBRARY_DIR_INVALID / 404 RECENT_ITEM_NOT_FOUND
+        missing_dir = client.get("/v1/projects/discover", params={"directory": str(tmp_path / "nope")})
+        assert missing_dir.status_code == 404
+        assert missing_dir.json()["ok"] is False
+        assert missing_dir.json()["error"]["code"] == "LIBRARY_DIR_NOT_FOUND"
+
+        invalid_depth = client.put("/v1/projects/library-config", json={"scan_depth": 9})
+        assert invalid_depth.status_code == 400
+        assert invalid_depth.json()["error"]["code"] == "LIBRARY_DIR_INVALID"
+
+        missing_recent = client.request("DELETE", "/v1/projects/recent", json={"path": str(tmp_path / "absent.neo")})
+        assert missing_recent.status_code == 404
+        assert missing_recent.json()["error"]["code"] == "RECENT_ITEM_NOT_FOUND"
+
+        # 模拟 record_recent 异常：save 与 open 必须依然成功返回 200 且不回滚
+        def _boom(*args, **kwargs):
+            raise RuntimeError("disk full for recent json")
+
+        monkeypatch.setattr(application.state.project_library_service, "record_recent", _boom)
+
+        saved = client.post("/v1/projects/save", json={"payload": _payload("p-iso"), "target": str(proj)})
+        assert saved.status_code == 200
+        assert ProjectStore(proj).read_save_revision() == 1
+
+        opened = client.post("/v1/projects/open", json={"path": str(proj)})
+        assert opened.status_code == 200
+        assert opened.json()["project_id"] == "p-iso"
+
+
+def test_incremental_save_allows_project_id_transition_with_project_asset_ref(test_app_settings, tmp_path):
+    application = create_app(settings=test_app_settings)
+    proj = tmp_path / "transition.neo"
+    with TestClient(application) as client:
+        first_saved = client.post(
+            "/v1/projects/save",
+            json={"payload": _payload("workspace-temp"), "target": str(proj)},
+        )
+        assert first_saved.status_code == 200
+        assert first_saved.json()["save_revision"] == 1
+
+        next_payload = _payload("a25698ecfc8d49a9bf670533e3a1702c")
+        next_payload["asset_refs"].append(
+            {
+                "owner_type": "project",
+                "owner_id": "a25698ecfc8d49a9bf670533e3a1702c",
+                "asset_id": "a1",
+                "purpose": "timeline",
+            }
+        )
+        second_saved = client.post(
+            "/v1/projects/save",
+            json={"payload": next_payload, "target": str(proj)},
+        )
+        assert second_saved.status_code == 200
+        assert second_saved.json()["save_revision"] == 2
+
+        state = client.get("/v1/projects/state")
+        assert state.status_code == 200
+        assert state.json()["project_id"] == "a25698ecfc8d49a9bf670533e3a1702c"
+        assert ProjectStore(proj).load()["project"]["project_id"] == "a25698ecfc8d49a9bf670533e3a1702c"
+
+
+def test_save_as_bind_target_switches_active_project_in_router(test_app_settings, tmp_path):
+    application = create_app(settings=test_app_settings)
+    alpha = tmp_path / "alpha.neo"
+    beta = tmp_path / "用户命名工程.neo"
+    with TestClient(application) as client:
+        client.post("/v1/projects/new", json={"project_id": "p1", "workspace_id": "w1"})
+        saved = client.post("/v1/projects/save", json={"payload": _payload("p1"), "target": str(alpha)})
+        assert saved.status_code == 200
+        assert saved.json()["display_name"] == "alpha"
+
+        saved_as = client.post(
+            "/v1/projects/save-as",
+            json={"payload": _payload("p1"), "target": str(beta), "bind_target": True},
+        )
+        assert saved_as.status_code == 200
+        assert saved_as.json()["target_path"] == str(beta.resolve())
+        assert saved_as.json()["display_name"] == "用户命名工程"
+        assert saved_as.json()["save_revision"] == 1
+
+        state = client.get("/v1/projects/state")
+        assert state.status_code == 200
+        assert state.json()["display_name"] == "用户命名工程"
+        assert state.json()["target_path"] == str(beta.resolve())
+
+        saved_again = client.post("/v1/projects/save", json={"payload": _payload("p1")})
+        assert saved_again.status_code == 200
+        assert saved_again.json()["save_revision"] == 2
+        assert ProjectStore(alpha).read_save_revision() == 1
+        assert ProjectStore(beta).read_save_revision() == 2

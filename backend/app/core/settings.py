@@ -22,6 +22,7 @@ class AppSettings:
     models_root: Path | None = None
     pretrained_models_root: Path | None = None
     user_data_root: Path | None = None
+    projects_dir: Path | None = None
     logs_dir: Path | None = None
     builtin_voices_config_path: Path | None = None
     user_models_dir: Path | None = None
@@ -105,7 +106,13 @@ class AppSettings:
         object.__setattr__(self, "models_root", models_root)
         object.__setattr__(self, "pretrained_models_root", pretrained_models_root)
         object.__setattr__(self, "resources_root", resources_root)
+        projects_dir = (
+            self.projects_dir.resolve()
+            if self.projects_dir is not None
+            else (user_data_root / "projects").resolve()
+        )
         object.__setattr__(self, "user_data_root", user_data_root)
+        object.__setattr__(self, "projects_dir", projects_dir)
         object.__setattr__(self, "logs_dir", logs_dir)
         object.__setattr__(self, "builtin_voices_config_path", builtin_voices_config_path)
         object.__setattr__(self, "user_models_dir", user_models_dir)
@@ -216,6 +223,7 @@ def get_settings() -> AppSettings:
     models_root_env = os.environ.get("NEO_TTS_MODELS_ROOT")
     pretrained_models_root_env = os.environ.get("NEO_TTS_PRETRAINED_MODELS_ROOT")
     user_data_root_env = os.environ.get("NEO_TTS_USER_DATA_ROOT")
+    projects_dir_env = os.environ.get("NEO_TTS_PROJECTS_DIR")
     exports_root_env = os.environ.get("NEO_TTS_EXPORTS_ROOT")
     logs_root_env = os.environ.get("NEO_TTS_LOGS_ROOT")
     voices_config_env = os.environ.get("GPT_SOVITS_VOICES_CONFIG")
@@ -360,6 +368,7 @@ def get_settings() -> AppSettings:
         models_root=models_root,
         pretrained_models_root=pretrained_models_root,
         user_data_root=user_data_root,
+        projects_dir=_resolve_from_env(projects_dir_env, default=user_data_root / "projects"),
         logs_dir=logs_dir,
         builtin_voices_config_path=builtin_voices_config_path,
         user_models_dir=user_models_dir,

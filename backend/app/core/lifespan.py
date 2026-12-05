@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
+import os
 
 from fastapi import FastAPI
 
@@ -16,8 +17,10 @@ from backend.app.services.export_service import ExportService
 from backend.app.services.inference_params_cache import InferenceParamsCacheStore
 from backend.app.services.inference_runtime import InferenceRuntimeController
 from backend.app.services.synthesis_result_store import SynthesisResultStore
+from backend.app.services.project_library_service import ProjectLibraryService
 from backend.app.services.project_session_service import ProjectSessionService
 from backend.app.services.model_catalog import ModelCatalogService
+from backend.app.services.windows_file_association import ensure_neo_file_icon_registered
 
 lifespan_logger = get_logger("lifespan")
 
@@ -68,12 +71,35 @@ def _preload_configured_voices(app: FastAPI, model_cache) -> None:
             lifespan_logger.warning("启动预加载失败 voice_id={} reason={}", voice_id, exc)
 
 
+def _ensure_windows_neo_file_association(settings) -> None:
+    """在 Windows 启动阶段幂等确保 `.neo` 工程文件绑定到随包图标。"""
+    if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("NEO_TTS_DISABLE_FILE_ASSOC") == "1":
+        return
+    try:
+        result = ensure_neo_file_icon_registered(
+            app_core_root=settings.app_core_root,
+            project_root=settings.project_root,
+            user_data_root=settings.user_data_root,
+        )
+        if result.status == "registered":
+            lifespan_logger.info("已自动绑定 .neo 文件图标 path={}", result.icon_path)
+        else:
+            lifespan_logger.debug(
+                "跳过 .neo 文件图标绑定 status={} detail={}",
+                result.status,
+                result.detail,
+            )
+    except Exception as exc:
+        lifespan_logger.warning("自动绑定 .neo 文件图标失败 reason={}", exc)
+
+
 @asynccontextmanager
 async def app_lifespan(app: FastAPI):
     from backend.app.inference.engine import PyTorchInferenceEngine
     from backend.app.inference.model_cache import PyTorchModelCache, build_model_cache_from_settings
 
     settings = app.state.settings
+    _ensure_windows_neo_file_association(settings)
     model_cache = build_model_cache_from_settings(
         settings=settings,
         model_cache_cls=PyTorchModelCache,
@@ -104,16 +130,22 @@ async def app_lifespan(app: FastAPI):
         staging_ttl_seconds=settings.edit_session_staging_ttl_seconds,
     )
     edit_session_runtime = EditSessionRuntime()
+    project_library_service = ProjectLibraryService(
+        user_data_root=settings.user_data_root,
+        default_projects_dir=settings.projects_dir,
+    )
     project_session_service = ProjectSessionService(
         user_data_root=settings.user_data_root,
         asset_store=edit_asset_store,
         edit_session_repository=edit_session_repository,
         edit_session_runtime=edit_session_runtime,
+        project_library=project_library_service,
     )
     edit_session_export_service = ExportService(
         repository=edit_session_repository,
         asset_store=edit_asset_store,
         asset_pinner=project_session_service.pin_assets,
+        lifecycle_lock=edit_session_runtime.lifecycle_lock,
     )
     try:
         builtin_voices = VoiceRepository(
@@ -126,6 +158,10 @@ async def app_lifespan(app: FastAPI):
     app.state.model_catalog = ModelCatalogService(
         user_data_root=settings.user_data_root,
         builtin_voices=builtin_voices,
+        resolve_path=lambda value: resolve_runtime_path(
+            value, project_root=settings.project_root, user_data_root=settings.user_data_root,
+            resources_root=settings.resources_root, managed_voices_dir=settings.managed_voices_dir,
+        ),
     )
     project_session_service.set_model_catalog(app.state.model_catalog)
     edit_session_maintenance_service = EditSessionMaintenanceService(
@@ -147,6 +183,7 @@ async def app_lifespan(app: FastAPI):
     app.state.edit_session_export_service = edit_session_export_service
     app.state.edit_session_maintenance_service = edit_session_maintenance_service
     app.state.edit_session_cleanup_task = cleanup_task
+    app.state.project_library_service = project_library_service
     app.state.project_session_service = project_session_service
     try:
         yield
