@@ -30,6 +30,10 @@
   #define SetupIconFile ""
 #endif
 
+#ifndef NeoFileIconFile
+  #define NeoFileIconFile ""
+#endif
+
 #ifndef ReleaseId
   #define ReleaseId "v0.0.0"
 #endif
@@ -76,6 +80,10 @@
   #error SetupIconFile define is required.
 #endif
 
+#if NeoFileIconFile == ""
+  #error NeoFileIconFile define is required.
+#endif
+
 [Setup]
 AppId={#AppId}
 AppName={#AppName}
@@ -98,6 +106,7 @@ WizardStyle=modern
 PrivilegesRequired=lowest
 UsePreviousAppDir=yes
 DisableProgramGroupPage=yes
+ChangesAssociations=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -110,6 +119,14 @@ Name: "{app}\{#StateRoot}"
 
 [Files]
 Source: "{#SourceRoot}*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#NeoFileIconFile}"; DestDir: "{app}"; DestName: "neo-file.ico"; Flags: ignoreversion
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\.neo"; ValueType: string; ValueName: ""; ValueData: "NeoTTS.Project"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.neo"; ValueType: string; ValueName: "Content Type"; ValueData: "application/x-neotts-project"; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\NeoTTS.Project"; ValueType: string; ValueName: ""; ValueData: "NeoTTS 语音合成工程"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\NeoTTS.Project\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\neo-file.ico,0"
+Root: HKCU; Subkey: "Software\Classes\NeoTTS.Project\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"

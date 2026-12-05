@@ -773,6 +773,7 @@ $assemblePortableScript = Join-Path $scriptDir "assemble-portable.ps1"
 $buildLayeredReleaseScript = Join-Path $scriptDir "build-layered-release.ps1"
 $innoSetupScript = Join-Path $desktopRoot "packaging\installers\windows-installer.iss"
 $setupIconPath = Join-Path $projectRoot "frontend\public\512.ico"
+$neoFileIconPath = Join-Path $projectRoot "frontend\public\neo-file.ico"
 $tutorialSourcePath = Join-Path $projectRoot "使用教程.txt"
 $buildBootstrapScript = Join-Path $projectRoot "launcher\build-bootstrap.ps1"
 $launcherDistRoot = Join-Path $projectRoot "launcher\dist"
@@ -808,7 +809,7 @@ if ($Distribution -eq "portable") {
     }
 }
 else {
-    foreach ($requiredPath in @($innoSetupScript, $setupIconPath, $InnoSetupCompiler)) {
+    foreach ($requiredPath in @($innoSetupScript, $setupIconPath, $neoFileIconPath, $InnoSetupCompiler)) {
         if (-not (Test-Path -LiteralPath $requiredPath)) {
             throw "Build prerequisite missing: $requiredPath"
         }
@@ -1150,6 +1151,7 @@ else {
             "/DOutputDir=$releaseVersionRoot",
             "/DOutputBaseFilename=$installerBaseName",
             "/DSetupIconFile=$setupIconPath",
+            "/DNeoFileIconFile=$neoFileIconPath",
             $innoSetupScript
         )
 

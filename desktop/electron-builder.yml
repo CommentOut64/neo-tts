@@ -19,3 +19,8 @@ win:
     - target: dir
       arch:
         - x64
+fileAssociations:
+  - ext: neo
+    name: NeoTTS Project
+    description: NeoTTS 语音合成工程
+    icon: ../frontend/public/neo-file.ico
