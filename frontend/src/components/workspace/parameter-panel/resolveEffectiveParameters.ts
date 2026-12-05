@@ -42,6 +42,10 @@ export interface ResolvedParameterPanelValues {
     noise_scale: MaybeMixed<number>;
   };
   voiceBinding: {
+    model_id?: MaybeMixed<string>;
+    model_revision?: MaybeMixed<string>;
+    preset_id?: MaybeMixed<string>;
+    preset_revision?: MaybeMixed<string>;
     voice_id: MaybeMixed<string>;
     model_key: MaybeMixed<string>;
     gpt_path: MaybeMixed<string>;
@@ -192,6 +196,10 @@ export function resolveEffectiveParameters(input: {
         noise_scale: profile?.noise_scale ?? null,
       },
       voiceBinding: {
+        model_id: binding?.model_id ?? null,
+        model_revision: binding?.model_revision ?? null,
+        preset_id: binding?.preset_id ?? null,
+        preset_revision: binding?.preset_revision ?? null,
         voice_id: binding?.voice_id ?? null,
         model_key: binding?.model_key ?? null,
         gpt_path: binding?.gpt_path ?? null,
@@ -264,6 +272,10 @@ export function resolveEffectiveParameters(input: {
     },
     voiceBinding: {
       voice_id: pickMixed(bindings.map((binding) => binding.voice_id)),
+      model_id: pickMixed(bindings.map((binding) => binding.model_id ?? null)),
+      model_revision: pickMixed(bindings.map((binding) => binding.model_revision ?? null)),
+      preset_id: pickMixed(bindings.map((binding) => binding.preset_id ?? null)),
+      preset_revision: pickMixed(bindings.map((binding) => binding.preset_revision ?? null)),
       model_key: pickMixed(bindings.map((binding) => binding.model_key)),
       gpt_path: pickMixed(bindings.map((binding) => binding.gpt_path)),
       sovits_path: pickMixed(bindings.map((binding) => binding.sovits_path)),

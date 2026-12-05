@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { nextTick } from "vue";
+const catalogMock = vi.hoisted(() => ({ getModelCatalogTree: vi.fn() }));
+vi.mock("@/api/modelCatalog", () => catalogMock);
 
 const {
   editSessionMock,
@@ -254,6 +256,74 @@ vi.mock("element-plus", () => ({
 }));
 
 describe("useParameterPanel", () => {
+  it("音色选择提交完整catalog身份并保留自定义参考，失败不改变草稿", async () => {
+    const { useParameterPanel } = await import("../src/composables/useParameterPanel");
+    const { useSegmentSelection } = await import("../src/composables/useSegmentSelection");
+    const panel = useParameterPanel(); panel.setVoices(createVoices());
+    useSegmentSelection().select("seg-1"); await nextTick();
+    catalogMock.getModelCatalogTree.mockResolvedValueOnce([{ model: { model_id: "voice-b", model_revision: "hash-b", gpt_path_hint: "b.ckpt", sovits_path_hint: "b.pth", version_status: "supported" }, presets: [{ model_id: "voice-b", model_revision: "hash-b", preset_id: "voice-b:default", preset_revision: "preset-b" }] }]);
+    await panel.selectVoice("voice-b");
+    expect(panel.draftPatch.value.voiceBinding).toEqual({ voice_id: "voice-b", model_key: "voice-b", model_id: "voice-b", model_revision: "hash-b", preset_id: "voice-b:default", preset_revision: "preset-b", gpt_path: "b.ckpt", sovits_path: "b.pth" });
+    expect(panel.draftPatch.value.renderProfile.reference_override).toMatchObject({ binding_key: "voice-b:voice-b", reference_audio_path: "seg.wav", reference_text: "单段自定义", reference_language: "en" });
+    const draft = JSON.parse(JSON.stringify(panel.draftPatch.value));
+    catalogMock.getModelCatalogTree.mockResolvedValueOnce([]);
+    await expect(panel.selectVoice("missing")).rejects.toThrow("身份不可用");
+    expect(panel.draftPatch.value).toEqual(draft);
+    await panel.submitDraft();
+    expect(apiMock.commitSegmentVoiceBinding).toHaveBeenCalledWith("seg-1", draft.voiceBinding);
+  });
+
+  it("预设音色切换更换参考；取消草稿使延迟catalog响应失效", async () => {
+    const { useParameterPanel } = await import("../src/composables/useParameterPanel");
+    const panel = useParameterPanel(); panel.setVoices(createVoices());
+    catalogMock.getModelCatalogTree.mockResolvedValueOnce([{ model: { model_id: "voice-b", model_revision: "hash-b", gpt_path_hint: "b.ckpt", sovits_path_hint: "b.pth", version_status: "supported" }, presets: [{ model_id: "voice-b", model_revision: "hash-b", preset_id: "voice-b:default", preset_revision: "preset-b" }] }]);
+    await panel.selectVoice("voice-b");
+    expect(panel.displayValues.value.reference).toMatchObject({ source: "preset", reference_audio_path: "voice-b-preset.wav", reference_text: "音色B预设", reference_language: "ja" });
+    panel.discardDraft();
+    let resolve!: (tree: unknown[]) => void;
+    catalogMock.getModelCatalogTree.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    const pending = panel.selectVoice("voice-b"); panel.discardDraft(); resolve([]); await pending;
+    expect(panel.draftPatch.value.voiceBinding).toEqual({});
+  });
+  it("自定义切回预设再换音色不会携带旧custom草稿；放弃恢复原参考", async () => {
+    const { useParameterPanel } = await import("../src/composables/useParameterPanel");
+    const { useSegmentSelection } = await import("../src/composables/useSegmentSelection");
+    const panel = useParameterPanel(); panel.setVoices(createVoices());
+    useSegmentSelection().select("seg-1"); await nextTick();
+    panel.updateReferenceSource("preset");
+    const tree = [{ model: { model_id: "voice-b", model_revision: "hash-b", gpt_path_hint: "b.ckpt", sovits_path_hint: "b.pth", version_status: "supported" }, presets: [{ model_id: "voice-b", model_revision: "hash-b", preset_id: "voice-b:default", preset_revision: "preset-b" }] }];
+    catalogMock.getModelCatalogTree.mockResolvedValueOnce(tree);
+    await panel.selectVoice("voice-b");
+    expect(panel.draftPatch.value.renderProfile.reference_override).toEqual({ binding_key: "voice-b:voice-b", operation: "clear" });
+    expect(panel.displayValues.value.reference).toMatchObject({ source: "preset", reference_audio_path: "voice-b-preset.wav" });
+    panel.discardDraft(); await nextTick();
+    expect(panel.draftPatch.value.voiceBinding).toEqual({});
+    expect(panel.displayValues.value.reference).toMatchObject({ source: "custom", reference_audio_path: "seg.wav" });
+  });
+  it("预设模式切音色清除目标binding遗留的custom参考", async () => {
+    const { useParameterPanel } = await import("../src/composables/useParameterPanel");
+    const panel = useParameterPanel(); panel.setVoices(createVoices());
+    Object.assign(editSessionMock.renderProfiles.value[0].reference_overrides_by_binding, {
+      "voice-b:voice-b": { reference_audio_path: "old-custom.wav", reference_text: "旧参考", reference_language: "zh" },
+    });
+    catalogMock.getModelCatalogTree.mockResolvedValueOnce([{ model: { model_id: "voice-b", model_revision: "hash-b", gpt_path_hint: "b.ckpt", sovits_path_hint: "b.pth", version_status: "supported" }, presets: [{ model_id: "voice-b", model_revision: "hash-b", preset_id: "voice-b:default", preset_revision: "preset-b" }] }]);
+    await panel.selectVoice("voice-b");
+    expect(panel.displayValues.value.reference).toMatchObject({ source: "preset", reference_audio_path: "voice-b-preset.wav", reference_text: "音色B预设" });
+    await panel.submitDraft();
+    expect(apiMock.commitSessionRenderProfile).toHaveBeenCalledWith({ reference_override: { binding_key: "voice-b:voice-b", operation: "clear" } });
+  });
+  it("多选段不同参考切音色时不统一参考值", async () => {
+    const { useParameterPanel } = await import("../src/composables/useParameterPanel");
+    const { useSegmentSelection } = await import("../src/composables/useSegmentSelection");
+    const panel = useParameterPanel(); panel.setVoices(createVoices());
+    editSessionMock.segments.value.push({ ...editSessionMock.segments.value[0], segment_id: "seg-2", render_profile_id: "profile-session", voice_binding_id: "binding-session" });
+    const selection = useSegmentSelection(); selection.select("seg-1"); selection.toggleSelect("seg-2"); await nextTick();
+    expect(panel.displayValues.value.reference.source).toBe("__MIXED__");
+    catalogMock.getModelCatalogTree.mockResolvedValueOnce([{ model: { model_id: "voice-b", model_revision: "hash-b", gpt_path_hint: "b.ckpt", sovits_path_hint: "b.pth", version_status: "supported" }, presets: [{ model_id: "voice-b", model_revision: "hash-b", preset_id: "voice-b:default", preset_revision: "preset-b" }] }]);
+    await panel.selectVoice("voice-b");
+    expect(panel.draftPatch.value.renderProfile.reference_override).toBeUndefined();
+    expect(panel.displayValues.value.reference.source).toBe("__MIXED__");
+  });
   beforeEach(async () => {
     vi.resetModules();
     vi.clearAllMocks();

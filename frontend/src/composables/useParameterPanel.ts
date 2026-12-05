@@ -1,5 +1,6 @@
 import { computed, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
+import { getModelCatalogTree } from "@/api/modelCatalog";
 
 import {
   commitSegmentRenderProfile,
@@ -57,6 +58,7 @@ const draftPatch = ref<{
 });
 const dirtyFieldSet = ref<Set<string>>(new Set());
 const isSubmitting = ref(false);
+const isResolvingVoice = ref(false);
 const pendingScopeContext = ref<ParameterPanelScopeContext | null>(null);
 const pendingSelectionSnapshot = ref<SelectionSnapshot | null>(null);
 const pendingDraftContinuation = ref<(() => void) | null>(null);
@@ -71,6 +73,7 @@ const lastStableScopeKey = ref<string | null>(null);
 const lastStableResolvedValues = ref<ResolvedParameterPanelValues | null>(null);
 const availableVoices = ref<VoiceProfile[]>([]);
 const referenceSourceIntent = ref<"preset" | "custom" | null>(null);
+let voiceSelectionEpoch = 0;
 
 type ParameterPanelResolvedStatus = "ready" | "resolving" | "unresolved";
 type ReferenceFieldKey =
@@ -99,6 +102,8 @@ function isSameScope(
 }
 
 function clearDraftState() {
+  voiceSelectionEpoch += 1;
+  isResolvingVoice.value = false;
   draftPatch.value = {
     renderProfile: {},
     voiceBinding: {},
@@ -433,6 +438,76 @@ export function useParameterPanel() {
       clearDirty(fieldKey);
     } else {
       markDirty(fieldKey);
+    }
+  }
+
+  async function selectVoice(voiceId: string): Promise<void> {
+    const epoch = ++voiceSelectionEpoch;
+    const requestedScope = scopeKey.value;
+    const requestedDocument = editSession.snapshot.value?.document_id;
+    const currentReference = { ...displayValues.value.reference };
+    isResolvingVoice.value = true;
+    let tree;
+    try {
+      tree = await getModelCatalogTree();
+    } finally {
+      if (epoch === voiceSelectionEpoch) isResolvingVoice.value = false;
+    }
+    if (epoch !== voiceSelectionEpoch || requestedScope !== scopeKey.value || requestedDocument !== editSession.snapshot.value?.document_id) return;
+    const item = tree.find((entry) => entry.model.model_id === voiceId);
+    const model = item?.model;
+    const preset = item?.presets.find((entry) => entry.preset_id === `${voiceId}:default`);
+    if (!model || !preset || !["supported", "unverified"].includes(model.version_status) ||
+        !model.model_revision || !preset.preset_revision ||
+        preset.model_id !== model.model_id || preset.model_revision !== model.model_revision) {
+      throw new Error("该音色的模型或默认预设身份不可用，请刷新模型目录后重试");
+    }
+    const identity: VoiceBindingPatch = {
+      voice_id: voiceId, model_key: model.model_id,
+      model_id: model.model_id, model_revision: model.model_revision,
+      preset_id: preset.preset_id, preset_revision: preset.preset_revision,
+      gpt_path: model.gpt_path_hint, sovits_path: model.sovits_path_hint,
+    };
+    const nextBinding: VoiceBindingPatch = {};
+    const nextDirty = new Set([...dirtyFieldSet.value].filter((key) => !key.startsWith("voiceBinding.")));
+    for (const [key, value] of Object.entries(identity)) {
+      if (value !== resolvedValues.value.voiceBinding[key as keyof typeof resolvedValues.value.voiceBinding]) {
+        Object.assign(nextBinding, { [key]: value });
+        nextDirty.add(`voiceBinding.${key}`);
+      }
+    }
+    if (Object.keys(nextBinding).length > 0) {
+      // Identity is one atomic selection, even if one revision happens to
+      // equal the previous binding's value.
+      Object.assign(nextBinding, identity);
+    }
+    draftPatch.value = { ...draftPatch.value, voiceBinding: nextBinding };
+    dirtyFieldSet.value = nextDirty;
+    // Preserve an explicitly selected custom triple when its binding key changes.
+    const mixedReference = [currentReference.source, currentReference.reference_audio_path,
+      currentReference.reference_text, currentReference.reference_language].some(isMixedValue);
+    if (currentReference.source === "custom" && !mixedReference && isConcreteString(currentReference.reference_audio_path)) {
+      replaceReferenceOverride({
+        binding_key: `${voiceId}:${model.model_id}`, operation: "upsert",
+        session_reference_asset_id: normalizeReferenceFieldValue(currentReference.session_reference_asset_id),
+        reference_identity: normalizeReferenceFieldValue(currentReference.reference_identity),
+        reference_audio_fingerprint: normalizeReferenceFieldValue(currentReference.reference_audio_fingerprint),
+        reference_audio_path: currentReference.reference_audio_path,
+        reference_text: normalizeReferenceFieldValue(currentReference.reference_text),
+        reference_text_fingerprint: normalizeReferenceFieldValue(currentReference.reference_text_fingerprint),
+        reference_language: normalizeReferenceFieldValue(currentReference.reference_language),
+      });
+      referenceSourceIntent.value = "custom";
+      markDirty("reference.source");
+    } else if (mixedReference) {
+      // Preserve each selected segment's custom triple in the backend.
+      referenceSourceIntent.value = null;
+    } else {
+      if (Object.keys(nextBinding).length > 0 || resolvedValues.value.reference.source === "custom" || draftPatch.value.renderProfile.reference_override) {
+        replaceReferenceOverride({ binding_key: `${voiceId}:${model.model_id}`, operation: "clear" });
+        markDirty("reference.source");
+      }
+      referenceSourceIntent.value = "preset";
     }
   }
 
@@ -814,6 +889,7 @@ export function useParameterPanel() {
   }
 
   async function submitDraft() {
+    if (isResolvingVoice.value) throw new Error("正在读取目标音色身份，请稍后提交");
     if (!hasDirty.value) {
       return;
     }
@@ -916,6 +992,7 @@ export function useParameterPanel() {
     dirtyEdgeIds,
     hasDirty,
     isSubmitting,
+    isResolvingVoice,
     confirmVisible,
     flashPulse: computed(() => flashPulse.value),
     pendingScopeContext: computed(() =>
@@ -926,6 +1003,7 @@ export function useParameterPanel() {
     setVoices,
     updateRenderProfileField,
     updateVoiceBindingField,
+    selectVoice,
     updateReferenceSource,
     updateReferenceField,
     applyUploadedReferenceAudio,
@@ -999,6 +1077,12 @@ function buildDisplayReference(input: {
     }),
   );
   const resolved = pickDisplayReferenceState(resolvedStates);
+
+  const mixedReference = [input.base.reference.source, input.base.reference.reference_audio_path,
+    input.base.reference.reference_text, input.base.reference.reference_language].some(isMixedValue);
+  if (mixedReference && referenceSourceIntent.value === null && !input.draftReferenceOverride) {
+    return input.base.reference;
+  }
 
   if (referenceSourceIntent.value === "custom" && resolved.source === "preset") {
     return {

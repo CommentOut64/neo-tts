@@ -14,12 +14,8 @@ const sharedParameterScopePanelSource = readFileSync(
 );
 
 describe("shared parameter scope panel", () => {
-  it("切换目标音色时不应把 model_key 写成 voiceId", () => {
-    expect(sharedParameterScopePanelSource).not.toContain(
-      'panel.updateVoiceBindingField("model_key", voiceId);',
-    );
-    expect(sharedParameterScopePanelSource).toContain(
-      "DEFAULT_REFERENCE_BINDING_MODEL_KEY",
-    );
+  it("现有选择器委托完整catalog身份选择，不再局部拼接legacy模型标识", () => {
+    expect(sharedParameterScopePanelSource).toContain("await panel.selectVoice(voiceId)");
+    expect(sharedParameterScopePanelSource).not.toContain("DEFAULT_REFERENCE_BINDING_MODEL_KEY");
   });
 });

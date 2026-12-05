@@ -12,6 +12,7 @@ const props = withDefaults(
 );
 
 const statusLabel = computed(() => {
+  if (props.diagnostics?.code === "MODEL_IDENTITY_UNVERIFIED") return "历史模型身份无法验证（只读，可播放、导出和另存归档副本）";
   if (props.status === "incompatible") return "工程版本/模型不兼容";
   if (props.status === "read_only_degraded") return "只读降级（仅保留可读能力）";
   return "模型匹配正常";
