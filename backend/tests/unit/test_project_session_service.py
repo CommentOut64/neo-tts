@@ -165,7 +165,11 @@ def test_existing_target_save_uses_incremental_sqlite_path(tmp_path, monkeypatch
     service.save(payload())
     target = root / "p1.neo"
     original_replace = __import__("os").replace
-    monkeypatch.setattr("backend.app.services.project_session_service.os.replace", lambda *_: (_ for _ in ()).throw(AssertionError("ordinary save must not replace target")))
+    def protect_target(source, destination):
+        assert Path(destination) != target, "ordinary save must not replace target"
+        return original_replace(source, destination)
+
+    monkeypatch.setattr("backend.app.services.project_session_service.os.replace", protect_target)
     token = service.capture_token({"project": {"project_id": "p1", "save_revision": 1}})
     assert service.save(payload(), token) == 2
     assert target.is_file()
@@ -245,6 +249,27 @@ def test_save_after_save_as_continues_writing_active_source(tmp_path):
     assert service.save(payload()) == 3
     assert ProjectStore(root / "p1.neo").load()["project"]["save_revision"] == 3
     assert ProjectStore(target).load()["project"]["save_revision"] == 1
+
+
+def test_save_as_with_bind_target_switches_active_project_and_continues_saving_new_target(tmp_path):
+    service = ProjectSessionService(user_data_root=tmp_path)
+    root = service.create_workspace(project_id="p1", workspace_id="w1")
+    first_target = tmp_path / "alpha.neo"
+    second_target = tmp_path / "beta.neo"
+
+    assert service.save(payload(), target=first_target) == 1
+    assert service.save(payload(), target=first_target) == 2
+
+    returned = service.save(payload(), target=second_target, force_partial=True, bind_target=True)
+
+    assert returned == 1
+    assert service.target_path == second_target.resolve()
+    metadata = json.loads((root / "workspace.json").read_text(encoding="utf-8"))
+    assert metadata["target_path"] == str(second_target.resolve())
+    assert metadata["last_save_revision"] == 1
+    assert service.save(payload()) == 2
+    assert ProjectStore(first_target).load()["project"]["save_revision"] == 2
+    assert ProjectStore(second_target).load()["project"]["save_revision"] == 2
 
 
 def test_save_pins_captured_assets_for_the_entire_writer_lifecycle(tmp_path, monkeypatch):
@@ -338,7 +363,7 @@ def test_open_project_uses_s2_catalog_resolver_without_rebinding_assets(tmp_path
     assert restored["project"]["capability"]["edit"] is True
 
 
-def test_open_project_keeps_legacy_gpt_sovits_runtime_editable(tmp_path):
+def test_open_project_keeps_unverified_legacy_audio_read_only(tmp_path):
     source = ProjectSessionService(user_data_root=tmp_path / "source")
     source_root = source.create_workspace(project_id="p1", workspace_id="w1")
     legacy = payload()
@@ -357,9 +382,12 @@ def test_open_project_keeps_legacy_gpt_sovits_runtime_editable(tmp_path):
     target = ProjectSessionService(user_data_root=tmp_path / "target", model_catalog=Catalog())
     restored = target.open_project(source_root / "p1.neo")
 
-    assert restored["project"]["model_resolution_status"] == "exact"
-    assert restored["project"]["diagnostics_json"]["code"] == "MODEL_LEGACY_RUNTIME"
-    assert restored["project"]["capability"]["edit"] is True
+    assert restored["project"]["model_resolution_status"] == "read_only_degraded"
+    assert restored["project"]["diagnostics_json"]["code"] == "MODEL_IDENTITY_UNVERIFIED"
+    assert restored["project"]["capability"]["edit"] is False
+    assert restored["project"]["capability"]["play"] is True
+    assert restored["project"]["capability"]["export"] is True
+    assert ProjectStore(source_root / "p1.neo").load()["blobs"][0]["data"] == b"formal-audio"
 
 
 def test_open_project_missing_catalog_model_becomes_read_only_degraded(tmp_path):
@@ -694,12 +722,13 @@ def test_import_legacy_session_converts_snapshot_tables(tmp_path):
         conn.execute("INSERT INTO snapshots VALUES ('s1','doc1',1,'2026-01-01T00:00:00Z',?)", (json.dumps({"snapshot_kind": "head"}),))
         conn.execute("INSERT INTO segments VALUES ('s1','seg1','doc1',0,?)", (json.dumps({"segment_id": "seg1", "text": {"value": "hello"}}),))
         conn.commit()
-    service = ProjectSessionService(user_data_root=tmp_path / "imported")
+    repository = EditSessionRepository(db_file=tmp_path / "active-edit.db")
+    repository.initialize_schema()
+    service = ProjectSessionService(user_data_root=tmp_path / "imported", edit_session_repository=repository)
     root = service.import_legacy_session(source)
-    restored = ProjectStore(root / "session.db").load()
-    assert restored["project"]["head_snapshot_id"] == "s1"
-    imported = next(item for item in restored["snapshots"] if item["snapshot_id"] == "s1")
-    assert imported["segments"][0]["segment_id"] == "seg1"
+    assert not (root / "session.db").exists()
+    assert repository.get_active_session().head_snapshot_id == "s1"
+    assert repository.get_snapshot("s1").segments[0].segment_id == "seg1"
 
 
 def test_import_legacy_formal_roles_map_to_v1_asset_kinds(tmp_path):
@@ -734,12 +763,17 @@ def test_import_legacy_formal_roles_map_to_v1_asset_kinds(tmp_path):
     (assets_root / "compositions" / "composition-1").mkdir(parents=True)
     (assets_root / "timelines" / "timeline-1").mkdir(parents=True)
     (assets_root / "blocks" / "block-1" / "audio.wav").write_bytes(b"block")
-    (assets_root / "compositions" / "composition-1" / "metadata.json").write_bytes(b"composition")
-    (assets_root / "timelines" / "timeline-1" / "manifest.json").write_bytes(b"timeline")
+    (assets_root / "compositions" / "composition-1" / "metadata.json").write_text('{"composition_manifest_id":"composition-1"}')
+    (assets_root / "timelines" / "timeline-1" / "manifest.json").write_text('{"timeline_manifest_id":"timeline-1","block_entries":[]}')
 
-    service = ProjectSessionService(user_data_root=tmp_path / "imported-with-assets")
+    repository = EditSessionRepository(db_file=tmp_path / "active-edit.db")
+    repository.initialize_schema()
+    service = ProjectSessionService(user_data_root=tmp_path / "imported-with-assets", edit_session_repository=repository)
     root = service.import_legacy_session(source)
-    restored = ProjectStore(root / "session.db").load()
+    assert not (root / "session.db").exists()
+    assert repository.get_active_session().head_snapshot_id == "s1"
+    assert repository.get_snapshot("s1").block_ids == ["block-1"]
+    restored = service._read_legacy_payload(source, project_id=None)
     by_id = {item["asset_id"]: item for item in restored["assets"]}
 
     assert by_id["block-1"]["kind"] == "formal"
@@ -747,3 +781,82 @@ def test_import_legacy_formal_roles_map_to_v1_asset_kinds(tmp_path):
     assert by_id["composition-1"]["kind"] == "formal"
     assert by_id["composition-1"]["role"] == "composition"
     assert by_id["timeline-1"]["kind"] == "timeline"
+
+
+def test_hydrate_incremental_keeps_prior_metadata_over_format_version_stub_and_materialize_preserves_local_metadata(
+    tmp_path,
+):
+    store = EditAssetStore(
+        project_root=tmp_path,
+        assets_dir=tmp_path / "assets",
+        export_root=tmp_path / "exports",
+        staging_ttl_seconds=60,
+    )
+    seg_dir = store.segment_asset_path("seg-asset-1")
+    seg_dir.mkdir(parents=True)
+    audio_bytes = b"RIFFfakewavbytes"
+    (seg_dir / "audio.wav").write_bytes(audio_bytes)
+    service = ProjectSessionService(user_data_root=tmp_path / "user_data", asset_store=store)
+
+    hydrated = service._hydrate_payload_assets(
+        {
+            "assets": [
+                {
+                    "asset_id": "seg-asset-1",
+                    "kind": "formal",
+                    "role": "segment",
+                    "ready": 0,
+                    "metadata": {"format_version": 1},
+                }
+            ],
+            "blobs": [],
+            "references": [],
+        },
+        existing_blob_digests={"digest-1"},
+        existing_assets={
+            "seg-asset-1": {
+                "asset_id": "seg-asset-1",
+                "blob_sha256": "digest-1",
+                "byte_count": len(audio_bytes),
+                "media_type": "audio/wav",
+                "codec": "pcm_s16le",
+                "duration_ms": 100,
+                "sample_rate": 24000,
+                "channels": 1,
+                "ready": 1,
+                "metadata_json": {
+                    "render_asset_id": "seg-asset-1",
+                    "left_margin_sample_count": 128,
+                    "core_sample_count": 1024,
+                    "right_margin_sample_count": 128,
+                },
+            }
+        },
+    )
+    assert hydrated["assets"][0]["metadata"]["left_margin_sample_count"] == 128
+
+    local_metadata = {
+        "render_asset_id": "seg-asset-1",
+        "left_margin_sample_count": 128,
+        "core_sample_count": 1024,
+        "right_margin_sample_count": 128,
+    }
+    (seg_dir / "metadata.json").write_text(json.dumps(local_metadata), encoding="utf-8")
+    service._materialize_assets(
+        {
+            "blobs": [{"sha256": "digest-1", "data": audio_bytes}],
+            "assets": [
+                {
+                    "asset_id": "seg-asset-1",
+                    "kind": "formal",
+                    "role": "segment",
+                    "blob_sha256": "digest-1",
+                    "ready": 1,
+                    "metadata_json": {"format_version": 1},
+                }
+            ],
+        },
+        tmp_path / "user_data",
+    )
+    persisted_local = json.loads((seg_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert persisted_local["left_margin_sample_count"] == 128

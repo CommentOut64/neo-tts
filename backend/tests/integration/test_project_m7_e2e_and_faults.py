@@ -105,7 +105,7 @@ def _rich_payload(project_id: str = "p-m7", *, include_blobs: bool = False) -> t
             "baseline_snapshot_id": None,
             "timeline_manifest_id": "tl-m7-1",
             "draft_payload": draft_payload,
-            "model_identity": {"model_id": "gpt-sovits-v2", "model_revision": ""},
+            "model_identity": {"model_id": "m-gsv", "model_revision": "r1", "preset_id": "m-gsv:default", "preset_revision": "pr1"},
             "model_resolution_status": "exact",
         },
         "snapshots": [
@@ -119,7 +119,7 @@ def _rich_payload(project_id: str = "p-m7", *, include_blobs: bool = False) -> t
                     "timeline_manifest_id": "tl-m7-1",
                     "block_ids": ["block-m7-1"],
                     "render_profiles": [{"render_profile_id": "rp-1", "scope": "session", "name": "default"}],
-                    "voice_bindings": [{"voice_binding_id": "vb-1", "scope": "session", "voice_id": "v1", "model_key": "gpt-sovits-v2"}],
+                    "voice_bindings": [{"voice_binding_id": "vb-1", "scope": "session", "voice_id": "v1", "model_key": "m-gsv", "model_id": "m-gsv", "model_revision": "r1", "preset_id": "m-gsv:default", "preset_revision": "pr1"}],
                     "groups": [{"group_id": "g-1", "name": "default", "render_profile_id": "rp-1", "voice_binding_id": "vb-1"}],
                 },
                 "segments": [
@@ -128,7 +128,7 @@ def _rich_payload(project_id: str = "p-m7", *, include_blobs: bool = False) -> t
                         "position": 0,
                         "group_id": "g-1",
                         "text": {"stem": "第一句", "terminal_raw": "。", "terminal_closer_suffix": "", "terminal_source": "original", "text_language": "zh"},
-                        "binding": {"render_profile_id": "rp-1", "voice_binding_id": "vb-1"},
+                        "binding": {"render_profile_id": "rp-1", "voice_binding_id": "vb-1", "model_id": "m-gsv", "model_revision": "r1", "preset_id": "m-gsv:default", "preset_revision": "pr1"},
                         "parameters": {},
                         "status": {"render_status": "ready", "render_version": 1, "segment_revision": 1},
                         "formal_asset_id": "seg-audio-1",
@@ -138,7 +138,7 @@ def _rich_payload(project_id: str = "p-m7", *, include_blobs: bool = False) -> t
                         "position": 1,
                         "group_id": "g-1",
                         "text": {"stem": "第二句", "terminal_raw": "。", "terminal_closer_suffix": "", "terminal_source": "original", "text_language": "zh"},
-                        "binding": {"render_profile_id": "rp-1", "voice_binding_id": "vb-1"},
+                        "binding": {"render_profile_id": "rp-1", "voice_binding_id": "vb-1", "model_id": "m-gsv", "model_revision": "r1", "preset_id": "m-gsv:default", "preset_revision": "pr1"},
                         "parameters": {},
                         "status": {"render_status": "ready", "render_version": 1, "segment_revision": 1},
                         "formal_asset_id": "seg-audio-2",
@@ -190,6 +190,11 @@ def test_m7_full_lifecycle_e2e_cross_dir_gc_and_resave(test_app_settings, tmp_pa
 
     application = create_app(settings=test_app_settings)
     with TestClient(application) as client:
+        class AvailableCatalog:
+            def resolve(self, **kwargs):
+                assert kwargs["model_id"] == "m-gsv"
+                return SimpleNamespace(model_id="m-gsv", model_revision="r1"), SimpleNamespace(preset_id="m-gsv:default", preset_revision="pr1")
+        application.state.model_catalog = AvailableCatalog()
         created = client.post("/v1/projects/new", json={"project_id": "p-m7"})
         assert created.status_code == 201
         _seed_store_assets(application.state.edit_asset_store, wav, "p-model-m7")
@@ -256,11 +261,13 @@ def test_m7_model_resolution_degraded_relocated_and_incompatible(test_app_settin
     disk_payload, wav = _rich_payload("p-model-m7", include_blobs=True)
     disk_payload["project"]["model_identity"] = {
         "model_id": "m-gsv",
-        "model_revision": "r1",
+        "model_revision": f"{gpt_hash}:{sovits_hash}",
         "preset_id": "m-gsv:default",
+        "preset_revision": "pr1",
         "gpt_content_sha256": gpt_hash,
         "sovits_content_sha256": sovits_hash,
     }
+    disk_payload["snapshots"][0]["config"]["voice_bindings"][0].update(disk_payload["project"]["model_identity"])
     ProjectStore(model_neo).save(disk_payload)
     http_payload, _ = _rich_payload("p-model-m7", include_blobs=False)
 
@@ -279,7 +286,7 @@ def test_m7_model_resolution_degraded_relocated_and_incompatible(test_app_settin
                 SimpleNamespace(
                     model=SimpleNamespace(
                         model_id="m-moved",
-                        model_revision="r2",
+                        model_revision=f"{gpt_hash}:{sovits_hash}",
                         version_status="active",
                         gpt_content_sha256=gpt_hash,
                         sovits_content_sha256=sovits_hash,
@@ -287,7 +294,7 @@ def test_m7_model_resolution_degraded_relocated_and_incompatible(test_app_settin
                         sovits_path_hint=str(sovits_file),
                         capabilities=("cpu",),
                     ),
-                    presets=[SimpleNamespace(preset_id="m-moved:default", preset_revision="pr2")],
+                    presets=[SimpleNamespace(preset_id="m-gsv:default", preset_revision="pr1", model_revision=f"{gpt_hash}:{sovits_hash}")],
                 )
             ]
 

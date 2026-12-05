@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import threading
 import time
+import wave
 from typing import Callable, Iterable
 from uuid import uuid4
 
@@ -202,6 +203,9 @@ class RenderJobService:
         checkpoint_service: CheckpointService | None = None,
         asset_pinner: Callable[[Iterable[str]], object] | None = None,
         model_catalog: ModelCatalogService | None = None,
+        initialize_identity_resolver: Callable[[InitializeEditSessionRequest], InitializeEditSessionRequest] | None = None,
+        voice_binding_identity_resolver: Callable[[VoiceBinding, VoiceBindingPatchRequest], VoiceBindingPatchRequest] | None = None,
+        stored_voice_binding_validator: Callable[[VoiceBinding], None] | None = None,
         capability_provider: Callable[[], dict[str, bool]] | None = None,
         run_jobs_in_background: bool = True,
         preview_ttl_seconds: int = 600,
@@ -221,8 +225,10 @@ class RenderJobService:
             repository=repository,
             edge_service=self._edge_service,
         )
-        self._segment_group_service = segment_group_service or SegmentGroupService()
+        self._segment_group_service = segment_group_service or SegmentGroupService(binding_identity_resolver=voice_binding_identity_resolver)
         self._model_catalog = model_catalog
+        self._initialize_identity_resolver = initialize_identity_resolver
+        self._stored_voice_binding_validator = stored_voice_binding_validator
         self._capability_provider = capability_provider
         self._render_planner = render_planner or RenderPlanner(block_planner=self._block_planner)
         self._render_config_resolver = RenderConfigResolver(voice_service=session_service, model_catalog=model_catalog)
@@ -250,6 +256,10 @@ class RenderJobService:
             raise ActiveRenderJobConflictError(str(exc)) from exc
 
     def create_initialize_job(self, request: InitializeEditSessionRequest) -> RenderJobAcceptedResponse:
+        with self._runtime.lifecycle_lock:
+            return self._create_initialize_job_locked(request)
+
+    def _create_initialize_job_locked(self, request: InitializeEditSessionRequest) -> RenderJobAcceptedResponse:
         self._assert_can_commit_configuration()
         try:
             self._runtime.assert_can_start()
@@ -257,6 +267,8 @@ class RenderJobService:
             raise ActiveRenderJobConflictError(str(exc)) from exc
 
         prepared_request = self._session_service.prepare_initialize_request(request)
+        if self._initialize_identity_resolver is not None:
+            prepared_request = self._initialize_identity_resolver(prepared_request)
         render_job_logger.info(
             "initialize request prepared voice_id={} model_id={} text_language={} segment_boundary_mode={} reference_audio_path={} reference_language={} reference_text_preview={}",
             prepared_request.voice_id,
@@ -372,6 +384,7 @@ class RenderJobService:
             ).snapshot
         else:
             mutation_snapshot = mutation.snapshot
+        self._preserve_custom_reference_bindings(before_snapshot, mutation_snapshot)
         rerender_existing_segment_ids = existing_group_segment_ids if group_config_changed else set()
         marked_snapshot = self._mark_segments_for_rerender(
             snapshot=mutation_snapshot,
@@ -1069,17 +1082,83 @@ class RenderJobService:
         return accepted
 
     def create_resume_job(self, job_id: str) -> RenderJobAcceptedResponse:
+        with self._runtime.lifecycle_lock:
+            return self._create_resume_job_locked(job_id)
+
+    def _create_resume_job_locked(self, job_id: str) -> RenderJobAcceptedResponse:
         self._assert_can_commit_configuration()
-        job = self.get_job(job_id)
-        if job is None:
-            raise EditSessionNotFoundError(f"Render job '{job_id}' not found.")
         active_session = self._session_service.require_active_session()
         checkpoint = self._checkpoint_service.get_current_checkpoint(active_session.document_id)
         if checkpoint is None or checkpoint.job_id != job_id or checkpoint.status not in {"paused", "resumable"}:
             raise EditSessionNotFoundError(f"Resumable checkpoint for job '{job_id}' not found.")
+        # A portable project persists checkpoint roots, not the old runtime's
+        # job history.  The current document/checkpoint is the recovery authority.
+        if active_session.head_snapshot_id != checkpoint.head_snapshot_id:
+            raise SnapshotStateError("Checkpoint no longer matches the current document head.")
+        head_snapshot = self._repository.get_snapshot(checkpoint.head_snapshot_id)
         working_snapshot = self._repository.get_snapshot(checkpoint.working_snapshot_id)
         if working_snapshot is None:
             raise EditSessionNotFoundError(f"Checkpoint working snapshot for job '{job_id}' not found.")
+        if (
+            head_snapshot is None
+            or head_snapshot.document_id != active_session.document_id
+            or working_snapshot.document_id != active_session.document_id
+            or head_snapshot.document_version != checkpoint.document_version
+            or working_snapshot.document_version != checkpoint.document_version
+            or head_snapshot.timeline_manifest_id != checkpoint.timeline_manifest_id
+        ):
+            raise SnapshotStateError("Checkpoint snapshots do not match the current recovery state.")
+        ordered_segments = sorted(working_snapshot.segments, key=lambda item: item.order_key)
+        ordered_ids = [segment.segment_id for segment in ordered_segments]
+        completed = checkpoint.completed_segment_ids
+        remaining = checkpoint.remaining_segment_ids
+        cursor = checkpoint.next_segment_cursor
+        if (
+            len(set(ordered_ids)) != len(ordered_ids)
+            or not remaining
+            or cursor != len(completed)
+            or not 0 <= cursor <= len(ordered_ids)
+            or ordered_ids[:cursor] != completed
+            or ordered_ids[cursor:] != remaining
+            or [segment.segment_id for segment in sorted(head_snapshot.segments, key=lambda item: item.order_key)] != completed
+        ):
+            raise SnapshotStateError("Checkpoint segment partition is invalid.")
+        head_by_id = {segment.segment_id: segment for segment in head_snapshot.segments}
+        for segment in ordered_segments[:cursor]:
+            committed = head_by_id[segment.segment_id]
+            if (
+                segment.render_status != "ready"
+                or not segment.render_asset_id
+                or committed.render_asset_id != segment.render_asset_id
+                or committed.render_version != segment.render_version
+            ):
+                raise SnapshotStateError("Checkpoint completed segment is not committed.")
+            try:
+                asset = self._asset_store.load_segment_asset(segment.render_asset_id)
+            except (OSError, ValueError, KeyError, TypeError, EOFError, wave.Error) as exc:
+                raise SnapshotStateError("Checkpoint completed segment material is unavailable.") from exc
+            if (
+                asset.render_asset_id != segment.render_asset_id
+                or asset.segment_id != segment.segment_id
+                or asset.render_version != segment.render_version
+            ):
+                raise SnapshotStateError("Checkpoint completed segment material does not match its identity.")
+        try:
+            timeline = self._asset_store.load_timeline_manifest(checkpoint.timeline_manifest_id)
+            if timeline.document_id != active_session.document_id or timeline.document_version != checkpoint.document_version:
+                raise SnapshotStateError("Checkpoint timeline does not match its document.")
+            for block in timeline.block_entries:
+                material = self._asset_store.load_block_asset(block.block_asset_id)
+                if (
+                    material.block_asset_id != block.block_asset_id
+                    or material.segment_ids != block.segment_ids
+                    or material.sample_rate != timeline.sample_rate
+                    or material.audio_sample_count != material.audio.size
+                    or material.audio_sample_count != block.audio_sample_count
+                ):
+                    raise SnapshotStateError("Checkpoint playback material does not match its timeline.")
+        except (OSError, ValueError, KeyError, TypeError, EOFError, wave.Error) as exc:
+            raise SnapshotStateError("Checkpoint playback material is unavailable.") from exc
         resumed_snapshot = working_snapshot.model_copy(
             deep=True,
             update={"document_version": checkpoint.document_version + 1},
@@ -2832,6 +2911,22 @@ class RenderJobService:
         skip_render: bool = False,
         skip_compose: bool = False,
     ) -> RenderJobAcceptedResponse:
+        with self._runtime.lifecycle_lock:
+            return self._enqueue_edit_job_locked(
+                job_kind=job_kind, message=message, snapshot=snapshot, impact=impact,
+                skip_render=skip_render, skip_compose=skip_compose,
+            )
+
+    def _enqueue_edit_job_locked(
+        self,
+        *,
+        job_kind: str,
+        message: str,
+        snapshot: DocumentSnapshot,
+        impact: TargetedRenderPlan,
+        skip_render: bool = False,
+        skip_compose: bool = False,
+    ) -> RenderJobAcceptedResponse:
         if self._capability_provider is not None and not self._capability_provider().get("edit", True):
             raise ProjectReadOnlyError("Project is read-only degraded; editing is unavailable.")
         try:
@@ -2840,6 +2935,15 @@ class RenderJobService:
             raise ActiveRenderJobConflictError(str(exc)) from exc
 
         active_session = self._session_service.require_active_session()
+        if snapshot.document_id != active_session.document_id:
+            raise SnapshotStateError("The active document changed while the edit was being planned.")
+        current_head = self._session_service.get_head_snapshot()
+        if snapshot.document_version != current_head.document_version + 1:
+            raise SnapshotStateError("The document head changed while the edit was being planned.")
+        if self._stored_voice_binding_validator is not None:
+            for segment in snapshot.segments:
+                binding = self._render_config_resolver._resolve_voice_binding(snapshot=snapshot, segment=segment)
+                self._stored_voice_binding_validator(binding)
         request = self._require_initialize_request(active_session)
         now = datetime.now(timezone.utc)
         job = RenderJobResponse(
@@ -2942,6 +3046,7 @@ class RenderJobService:
         before_snapshot: DocumentSnapshot,
         after_snapshot: DocumentSnapshot,
     ) -> set[str]:
+        self._preserve_custom_reference_bindings(before_snapshot, after_snapshot)
         before_segments = {segment.segment_id for segment in before_snapshot.segments}
         changed_segment_ids: set[str] = set()
         for segment in after_snapshot.segments:
@@ -2962,6 +3067,57 @@ class RenderJobService:
             if before_resolved.model_cache_key != after_resolved.model_cache_key:
                 changed_segment_ids.add(segment.segment_id)
         return changed_segment_ids
+
+    def _preserve_custom_reference_bindings(self, before: DocumentSnapshot, after: DocumentSnapshot) -> None:
+        """Give changed segments an isolated profile when their custom binding key moves."""
+        old_segments = {segment.segment_id: segment for segment in before.segments}
+        before_groups = {group.group_id for group in before.groups}
+        profiles = list(after.render_profiles)
+        migrated: dict[tuple[str, str, str], RenderProfile] = {}
+        segments = []
+        for segment in after.segments:
+            previous = old_segments.get(segment.segment_id)
+            if previous is None:
+                previous = segment.model_copy(update={
+                    "group_id": segment.group_id if segment.group_id in before_groups else None,
+                    "voice_binding_id": None, "render_profile_id": None,
+                })
+            old_binding = self._render_config_resolver._resolve_voice_binding(snapshot=before, segment=previous)
+            new_binding = self._render_config_resolver._resolve_voice_binding(snapshot=after, segment=segment)
+            old_key = build_binding_key(voice_id=old_binding.voice_id, model_key=old_binding.model_id or old_binding.model_key)
+            new_key = build_binding_key(voice_id=new_binding.voice_id, model_key=new_binding.model_id or new_binding.model_key)
+            if old_key == new_key:
+                segments.append(segment)
+                continue
+            old_profile = self._render_config_resolver._resolve_render_profile(snapshot=before, segment=previous)
+            override = old_profile.reference_overrides_by_binding.get(old_key)
+            if override is None:
+                override = self._render_config_resolver._resolve_legacy_binding_fallback(old_profile)
+            profile = self._render_config_resolver._resolve_render_profile(snapshot=after, segment=segment)
+            if (override is None and new_key not in profile.reference_overrides_by_binding) or (
+                override is not None and profile.reference_overrides_by_binding.get(new_key) == override
+            ):
+                segments.append(segment)
+                continue
+            key = (profile.render_profile_id, old_key, new_key)
+            clone = migrated.get(key)
+            if clone is None:
+                overrides = dict(profile.reference_overrides_by_binding)
+                if override is None:
+                    # Preset is the current selection; historical custom values
+                    # for the destination voice must not become active again.
+                    overrides.pop(new_key, None)
+                else:
+                    overrides[new_key] = override.model_copy(deep=True)
+                clone = profile.model_copy(deep=True, update={
+                    "render_profile_id": f"profile-segment-{uuid4().hex}", "scope": "segment",
+                    "reference_overrides_by_binding": overrides,
+                })
+                migrated[key] = clone
+                profiles.append(clone)
+            segments.append(segment.model_copy(update={"render_profile_id": clone.render_profile_id}))
+        after.render_profiles = profiles
+        after.segments = segments
 
     @staticmethod
     def _mark_segments_for_rerender(*, snapshot: DocumentSnapshot, segment_ids: set[str]) -> DocumentSnapshot:
@@ -3034,7 +3190,7 @@ class RenderJobService:
             model_key=request.model_id,
             model_id=request.model_id,
             model_revision=request.model_revision,
-            preset_id=request.voice_id,
+            preset_id=request.preset_id or request.voice_id,
             preset_revision=request.preset_revision,
         )
         reference_overrides_by_binding: dict[str, ReferenceBindingOverride] = {}
@@ -3190,7 +3346,7 @@ class RenderJobService:
             model_key=request.model_id,
             model_id=request.model_id,
             model_revision=request.model_revision,
-            preset_id=request.voice_id,
+            preset_id=request.preset_id or request.voice_id,
             preset_revision=request.preset_revision,
             reference_audio_path=request.reference_audio_path or "",
             reference_text=request.reference_text or "",
@@ -3215,7 +3371,7 @@ class RenderJobService:
                 model_key=request.model_id,
                 model_id=request.model_id,
                 model_revision=request.model_revision,
-                preset_id=request.voice_id,
+                preset_id=request.preset_id or request.voice_id,
                 preset_revision=request.preset_revision,
             ),
             render_profile_id="profile-session-default",

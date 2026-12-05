@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from pathlib import Path
 import json
 import sqlite3
 import threading
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 
 from backend.app.inference.editable_types import build_boundary_asset_id
-from backend.app.services.reference_binding import build_binding_key, migrate_legacy_render_profile_payload
 from backend.app.schemas.edit_session import (
     ActiveDocumentState,
     CheckpointState,
@@ -18,8 +18,11 @@ from backend.app.schemas.edit_session import (
     ExportJobRecord,
     RenderJobRecord,
 )
+from backend.app.services.reference_binding import (
+    build_binding_key,
+    migrate_legacy_render_profile_payload,
+)
 from backend.app.text.terminal_capsule import parse_terminal_capsule
-
 
 TERMINAL_JOB_STATUSES = {"paused", "cancelled_partial", "completed", "failed"}
 TERMINAL_EXPORT_JOB_STATUSES = {"completed", "failed"}
@@ -56,7 +59,8 @@ class EditSessionRepository:
     def __init__(self, *, db_file: Path, project_root: Path | None = None) -> None:
         self._project_root = project_root or Path.cwd()
         self._db_file = self._resolve_path(db_file)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._transaction_state = threading.local()
 
     def initialize_schema(self) -> None:
         self._db_file.parent.mkdir(parents=True, exist_ok=True)
@@ -66,6 +70,11 @@ class EditSessionRepository:
                 CREATE TABLE IF NOT EXISTS active_session (
                     singleton_key TEXT PRIMARY KEY CHECK (singleton_key = 'active'),
                     payload TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS project_install_marker (
+                    singleton_key TEXT PRIMARY KEY CHECK (singleton_key = 'active'),
+                    operation_token TEXT NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS snapshots (
@@ -584,10 +593,54 @@ class EditSessionRepository:
             connection.execute("DELETE FROM checkpoints")
             connection.execute("DELETE FROM export_jobs")
 
-    def _connect(self) -> sqlite3.Connection:
+    def record_project_install(self, operation_token: str) -> None:
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                "INSERT OR REPLACE INTO project_install_marker VALUES ('active', ?)",
+                (operation_token,),
+            )
+
+    def project_install_committed(self, operation_token: str) -> bool:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT operation_token FROM project_install_marker WHERE singleton_key='active'",
+            ).fetchone()
+            return row is not None and row[0] == operation_token
+
+    @contextmanager
+    def transaction(self):
+        """Install a session bundle using one connection and one rollback boundary."""
+        with self._lock:
+            if getattr(self._transaction_state, "connection", None) is not None:
+                yield
+                return
+            connection = sqlite3.connect(self._db_file)
+            connection.row_factory = sqlite3.Row
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                self._transaction_state.connection = connection
+                yield
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+            finally:
+                self._transaction_state.connection = None
+                connection.close()
+
+    @contextmanager
+    def _connect(self):
+        current = getattr(self._transaction_state, "connection", None)
+        if current is not None:
+            yield current
+            return
         connection = sqlite3.connect(self._db_file)
         connection.row_factory = sqlite3.Row
-        return connection
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
 
     def _migrate_legacy_snapshot_tables(self, connection: sqlite3.Connection) -> None:
         self._migrate_legacy_snapshot_table(

@@ -42,12 +42,14 @@ class ExportService:
         subtitle_export_service: SubtitleExportService | None = None,
         asset_pinner: Callable[[Iterable[str]], object] | None = None,
         run_jobs_in_background: bool = True,
+        lifecycle_lock: object | None = None,
     ) -> None:
         self._repository = repository
         self._asset_store = asset_store
         self._subtitle_export_service = subtitle_export_service or SubtitleExportService()
         self._asset_pinner = asset_pinner
         self._run_jobs_in_background = run_jobs_in_background
+        self._lifecycle_lock = lifecycle_lock
         self._composition_builder = CompositionBuilder()
         self._lock = threading.Lock()
         self._jobs: dict[str, ExportJobResponse] = {}
@@ -195,6 +197,13 @@ class ExportService:
         return self._asset_pinner(asset_ids)
 
     def _create_export_job(
+        self,
+        **kwargs,
+    ) -> ExportJobAcceptedResponse:
+        with self._lifecycle_lock if self._lifecycle_lock is not None else nullcontext():
+            return self._create_export_job_locked(**kwargs)
+
+    def _create_export_job_locked(
         self,
         *,
         export_kind: str,

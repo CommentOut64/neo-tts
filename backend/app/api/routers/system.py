@@ -113,6 +113,17 @@ elif mode == "file":
     kwargs["title"] = "请选择文件"
     kwargs["filetypes"] = [tuple(pair) for pair in params.get("filetypes", [("所有文件", "*.*")])]
     selected = filedialog.askopenfilename(**kwargs)
+elif mode == "save_file":
+    kwargs["title"] = params.get("title") or "保存 .neo 工程"
+    kwargs["filetypes"] = [tuple(pair) for pair in params.get("filetypes", [("NeoTTS 工程文件", "*.neo"), ("所有文件", "*.*")])]
+    kwargs["confirmoverwrite"] = True
+    default_ext = params.get("default_extension")
+    if isinstance(default_ext, str) and default_ext:
+        kwargs["defaultextension"] = default_ext
+    initial_file = params.get("initial_file")
+    if isinstance(initial_file, str) and initial_file:
+        kwargs["initialfile"] = initial_file
+    selected = filedialog.asksaveasfilename(**kwargs)
 else:
     raise ValueError(f"unsupported dialog mode: {mode}")
 root.destroy()
@@ -183,6 +194,58 @@ def _open_file_dialog(initial_dir: str | None = None, accept: str | None = None)
     )
 
 
+def _build_save_file_dialog_params(
+    initial_dir: str | None = None,
+    suggested_name: str | None = None,
+    accept: str | None = ".neo",
+) -> dict:
+    extensions: list[str] = []
+    if accept:
+        for raw_item in accept.split(","):
+            normalized = raw_item.strip().lower()
+            if not normalized:
+                continue
+            if not normalized.startswith("."):
+                normalized = f".{normalized}"
+            extensions.append(normalized)
+
+    if extensions == [".neo"]:
+        filetypes = [("NeoTTS 工程文件", "*.neo"), ("所有文件", "*.*")]
+        default_extension = ".neo"
+    else:
+        filetypes = _build_file_dialog_filetypes(accept)
+        default_extension = extensions[0] if extensions else ""
+
+    initial_file = None
+    if isinstance(suggested_name, str) and suggested_name.strip():
+        candidate = suggested_name.strip().replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if candidate:
+            initial_file = candidate
+
+    return {
+        "title": "保存 .neo 工程",
+        "initial_dir": initial_dir,
+        "initial_file": initial_file,
+        "default_extension": default_extension,
+        "filetypes": filetypes,
+    }
+
+
+def _open_save_file_dialog(
+    initial_dir: str | None = None,
+    suggested_name: str | None = None,
+    accept: str | None = ".neo",
+) -> str | None:
+    return _run_tk_dialog_subprocess(
+        "save_file",
+        _build_save_file_dialog_params(
+            initial_dir=initial_dir,
+            suggested_name=suggested_name,
+            accept=accept,
+        ),
+    )
+
+
 @router.get("/dialog/folder", response_model=FolderSelectResponse)
 def open_folder_dialog(initial_dir: str | None = None):
     return FolderSelectResponse(path=_open_folder_dialog(initial_dir))
@@ -193,6 +256,25 @@ def open_file_dialog(initial_dir: str | None = None, accept: str | None = None):
     selected = _open_file_dialog(initial_dir, accept)
     system_logger.info(
         "file dialog completed accept={} selected={}",
+        accept,
+        bool(selected),
+    )
+    return FileSelectResponse(path=selected)
+
+
+@router.get("/dialog/save-file", response_model=FileSelectResponse)
+def open_save_file_dialog(
+    initial_dir: str | None = None,
+    suggested_name: str | None = None,
+    accept: str | None = ".neo",
+):
+    selected = _open_save_file_dialog(
+        initial_dir=initial_dir,
+        suggested_name=suggested_name,
+        accept=accept,
+    )
+    system_logger.info(
+        "save file dialog completed accept={} selected={}",
         accept,
         bool(selected),
     )

@@ -47,6 +47,10 @@ class NeoWriteBusyError(NeoError):
     code = "NEO_WRITE_BUSY"
 
 
+class NeoStorageError(NeoError):
+    code = "NEO_STORAGE_ERROR"
+
+
 class NeoTargetBusyError(NeoError):
     code = "NEO_TARGET_BUSY"
 
@@ -59,12 +63,104 @@ class ProjectActiveJobError(NeoError):
     code = "ACTIVE_JOB_CONFLICT"
 
 
+class ProjectRenameConflictError(NeoError):
+    code = "PROJECT_RENAME_CONFLICT"
+
+
+class ProjectNotSavedError(NeoError):
+    code = "PROJECT_NOT_SAVED"
+
+
+class ProjectTargetChangedError(NeoError):
+    code = "PROJECT_TARGET_CHANGED"
+
+
+class ProjectInvalidNameError(NeoError):
+    code = "PROJECT_INVALID_NAME"
+
+
 class WorkspaceCreateError(NeoError):
     code = "WORKSPACE_CREATE_FAILED"
 
 
 class DraftFlushError(NeoError):
     code = "DRAFT_FLUSH_FAILED"
+
+
+class ProjectLibraryDirNotFoundError(NeoError):
+    code = "LIBRARY_DIR_NOT_FOUND"
+
+
+class ProjectLibraryDirInvalidError(NeoError):
+    code = "LIBRARY_DIR_INVALID"
+
+
+class RecentProjectNotFoundError(NeoError):
+    code = "RECENT_ITEM_NOT_FOUND"
+
+
+def _escape_sqlite_uri_path(path: Path) -> str:
+    return path.as_posix().replace("%", "%25").replace("?", "%3F").replace("#", "%23")
+
+
+def _raise_sqlite_error(exc: sqlite3.DatabaseError) -> None:
+    code = getattr(exc, "sqlite_errorcode", 0) or 0
+    if code & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+        raise NeoWriteBusyError("Project database is busy") from exc
+    if (code & 0xFF) in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}:
+        raise NeoCorruptError("Project database is invalid") from exc
+    raise NeoStorageError("Project database could not be accessed") from exc
+
+
+def _extract_segment_preview_text(raw_text_json: Any) -> str:
+    data: Any = raw_text_json
+    if isinstance(raw_text_json, str):
+        try:
+            data = json.loads(raw_text_json)
+        except json.JSONDecodeError:
+            return ""
+    if not isinstance(data, dict):
+        return ""
+    stem = data.get("stem")
+    if isinstance(stem, str):
+        terminal_raw = data.get("terminal_raw") if isinstance(data.get("terminal_raw"), str) else ""
+        closer = (
+            data.get("terminal_closer_suffix")
+            if isinstance(data.get("terminal_closer_suffix"), str)
+            else ""
+        )
+        return " ".join(f"{stem}{terminal_raw}{closer}".split())
+    for key in ("display_text", "raw_text", "text", "value"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            return " ".join(val.split())
+    return ""
+
+
+def _join_segment_preview_texts(raw_segments: list[Any]) -> str | None:
+    pieces = [piece for item in raw_segments if (piece := _extract_segment_preview_text(item))]
+    if not pieces:
+        return None
+    combined = " ".join(" ".join(pieces).split())
+    return combined or None
+
+
+def _build_text_preview(raw_segments: list[Any], *, max_chars: int = 60) -> str | None:
+    combined = _join_segment_preview_texts(raw_segments)
+    if not combined:
+        return None
+    if len(combined) <= max_chars:
+        return combined
+    return combined[:max_chars] + "…"
+
+
+def _build_search_text(raw_segments: list[Any], *, max_chars: int = 20000) -> str | None:
+    combined = _join_segment_preview_texts(raw_segments)
+    if not combined:
+        return None
+    if len(combined) <= max_chars:
+        return combined
+    return combined[:max_chars]
 
 
 def utc_now() -> str:
@@ -155,17 +251,23 @@ class ProjectStore:
 
     @contextmanager
     def connect(self, *, readonly: bool = False) -> Iterator[sqlite3.Connection]:
-        uri = f"file:{self.path.as_posix()}?mode=ro" if readonly else str(self.path)
-        conn = sqlite3.connect(uri, uri=readonly, timeout=self.busy_timeout_ms / 1000)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)}")
-        if not readonly:
-            conn.execute("PRAGMA journal_mode=DELETE")
+        uri = f"file:{_escape_sqlite_uri_path(self.path)}?mode=ro" if readonly else str(self.path)
+        conn: sqlite3.Connection | None = None
         try:
+            conn = sqlite3.connect(uri, uri=readonly, timeout=self.busy_timeout_ms / 1000)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)}")
+            if not readonly:
+                conn.execute("PRAGMA journal_mode=DELETE")
             yield conn
+        except sqlite3.IntegrityError as exc:
+            raise NeoClosureError(str(exc)) from exc
+        except sqlite3.DatabaseError as exc:
+            _raise_sqlite_error(exc)
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
     def initialize(
         self,
@@ -273,7 +375,7 @@ class ProjectStore:
         except NeoError:
             raise
         except sqlite3.DatabaseError as exc:
-            raise NeoCorruptError(str(exc)) from exc
+            _raise_sqlite_error(exc)
         except Exception as exc:
             raise NeoCorruptError(str(exc)) from exc
 
@@ -564,9 +666,11 @@ class ProjectStore:
                             ref["purpose"],
                         ),
                     )
+                # 增量保存时同步更新 project_id，避免从占位 ID 切换为正式会话 ID 后 project 级资产引用闭包断裂
                 conn.execute(
-                    "UPDATE project SET save_revision=?,updated_at=?,head_snapshot_id=?,baseline_snapshot_id=?,timeline_manifest_id=?,checkpoint_partial_id=?,checkpoint_working_id=?,draft_revision=?,draft_payload=?,model_identity_json=?,model_resolution_status=?,workspace_id=?,diagnostics_json=?",
+                    "UPDATE project SET project_id=?,save_revision=?,updated_at=?,head_snapshot_id=?,baseline_snapshot_id=?,timeline_manifest_id=?,checkpoint_partial_id=?,checkpoint_working_id=?,draft_revision=?,draft_payload=?,model_identity_json=?,model_resolution_status=?,workspace_id=?,diagnostics_json=?",
                     (
+                        str(project["project_id"]).strip(),
                         next_revision,
                         utc_now(),
                         project.get("head_snapshot_id"),
@@ -602,9 +706,7 @@ class ProjectStore:
         except sqlite3.IntegrityError as exc:
             raise NeoClosureError(str(exc)) from exc
         except sqlite3.OperationalError as exc:
-            if "locked" in str(exc).lower() or "busy" in str(exc).lower():
-                raise NeoWriteBusyError(str(exc)) from exc
-            raise
+            _raise_sqlite_error(exc)
 
     def _validate_closure(
         self,
@@ -757,6 +859,223 @@ class ProjectStore:
         with self.connect(readonly=True) as conn:
             row = conn.execute("SELECT save_revision FROM project LIMIT 1").fetchone()
         return int(row[0]) if row is not None else 0
+
+    @classmethod
+    def inspect_summary(
+        cls,
+        path: str | Path,
+        *,
+        busy_timeout_ms: int = 100,
+    ) -> dict[str, Any]:
+        """在不读取 BLOB 与全库校验的前提下提取 `.neo` 轻量摘要。"""
+        raw_path = Path(path)
+        try:
+            resolved_str = str(raw_path.resolve())
+        except OSError:
+            resolved_str = str(raw_path)
+        file_name = raw_path.name
+        display_name = raw_path.stem if raw_path.suffix.lower() == ".neo" else raw_path.name
+
+        def _base_summary(
+            *,
+            exists: bool,
+            health: str,
+            health_message: str | None,
+            file_size_bytes: int | None = None,
+            file_modified_at: str | None = None,
+        ) -> dict[str, Any]:
+            return {
+                "path": resolved_str,
+                "name": display_name,
+                "file_name": file_name,
+                "project_id": None,
+                "exists": exists,
+                "health": health,
+                "health_message": health_message,
+                "save_revision": None,
+                "segment_count": None,
+                "text_preview": None,
+                "search_text": None,
+                "model_id": None,
+                "preset_id": None,
+                "model_resolution_status": None,
+                "file_size_bytes": file_size_bytes,
+                "file_modified_at": file_modified_at,
+            }
+
+        try:
+            if raw_path.is_symlink():
+                return _base_summary(
+                    exists=raw_path.exists(),
+                    health="invalid",
+                    health_message="不支持符号链接项目文件",
+                )
+            if not raw_path.exists():
+                return _base_summary(
+                    exists=False,
+                    health="missing",
+                    health_message="文件已移动或缺失",
+                )
+            resolved = raw_path.resolve()
+            resolved_str = str(resolved)
+            file_name = resolved.name
+            display_name = resolved.stem if resolved.suffix.lower() == ".neo" else resolved.name
+            if not resolved.is_file() or resolved.suffix.lower() != ".neo":
+                return _base_summary(
+                    exists=True,
+                    health="invalid",
+                    health_message="不是有效的 .neo 工程文件",
+                )
+            st = resolved.stat()
+            file_size_bytes = int(st.st_size)
+            file_modified_at = (
+                datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+            if file_size_bytes == 0:
+                return _base_summary(
+                    exists=True,
+                    health="corrupt",
+                    health_message="工程文件为空或已损坏",
+                    file_size_bytes=0,
+                    file_modified_at=file_modified_at,
+                )
+        except OSError:
+            return _base_summary(
+                exists=False,
+                health="invalid",
+                health_message="无法访问工程文件",
+            )
+
+        uri = f"file:{_escape_sqlite_uri_path(resolved)}?mode=ro"
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=busy_timeout_ms / 1000)
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+            conn.execute("PRAGMA query_only=ON")
+
+            app_id = int(conn.execute("PRAGMA application_id").fetchone()[0])
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if app_id != APPLICATION_ID:
+                return _base_summary(
+                    exists=True,
+                    health="corrupt",
+                    health_message="不是有效的 Neo TTS 工程文件",
+                    file_size_bytes=file_size_bytes,
+                    file_modified_at=file_modified_at,
+                )
+            if version < 1 or version > SCHEMA_VERSION:
+                return _base_summary(
+                    exists=True,
+                    health="unsupported_version",
+                    health_message=f"不支持的工程格式版本 (v{version})",
+                    file_size_bytes=file_size_bytes,
+                    file_modified_at=file_modified_at,
+                )
+
+            row = conn.execute(
+                "SELECT project_id, save_revision, updated_at, head_snapshot_id, "
+                "model_identity_json, model_resolution_status FROM project LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return _base_summary(
+                    exists=True,
+                    health="corrupt",
+                    health_message="工程元数据缺失",
+                    file_size_bytes=file_size_bytes,
+                    file_modified_at=file_modified_at,
+                )
+
+            raw_identity = row["model_identity_json"]
+            identity = (
+                json.loads(raw_identity)
+                if isinstance(raw_identity, str) and raw_identity
+                else {}
+            )
+            if not isinstance(identity, dict):
+                identity = {}
+            raw_model_id = identity.get("model_id")
+            raw_preset_id = identity.get("preset_id")
+            model_id = raw_model_id if isinstance(raw_model_id, str) and raw_model_id else None
+            preset_id = raw_preset_id if isinstance(raw_preset_id, str) and raw_preset_id else None
+
+            head_snapshot_id = row["head_snapshot_id"]
+            segment_count = 0
+            text_preview: str | None = None
+            search_text: str | None = None
+            if isinstance(head_snapshot_id, str) and head_snapshot_id:
+                count_row = conn.execute(
+                    "SELECT COUNT(*) FROM segments WHERE snapshot_id=?",
+                    (head_snapshot_id,),
+                ).fetchone()
+                segment_count = int(count_row[0]) if count_row is not None else 0
+                seg_rows = conn.execute(
+                    "SELECT text_json FROM segments WHERE snapshot_id=? ORDER BY position",
+                    (head_snapshot_id,),
+                ).fetchall()
+                raw_texts = [item[0] for item in seg_rows]
+                text_preview = _build_text_preview(raw_texts[:2])
+                search_text = _build_search_text(raw_texts)
+
+            raw_status = row["model_resolution_status"]
+            resolution_status = str(raw_status) if raw_status is not None else "exact"
+
+            return {
+                "path": resolved_str,
+                "name": display_name,
+                "file_name": file_name,
+                "project_id": str(row["project_id"]),
+                "exists": True,
+                "health": "ok",
+                "health_message": None,
+                "save_revision": int(row["save_revision"]),
+                "segment_count": segment_count,
+                "text_preview": text_preview,
+                "search_text": search_text,
+                "model_id": model_id,
+                "preset_id": preset_id,
+                "model_resolution_status": resolution_status,
+                "file_size_bytes": file_size_bytes,
+                "file_modified_at": file_modified_at,
+            }
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            if "locked" in message or "busy" in message:
+                return _base_summary(
+                    exists=True,
+                    health="locked",
+                    health_message="工程文件正被占用",
+                    file_size_bytes=file_size_bytes,
+                    file_modified_at=file_modified_at,
+                )
+            return _base_summary(
+                exists=True,
+                health="corrupt",
+                health_message="工程文件已损坏或结构异常",
+                file_size_bytes=file_size_bytes,
+                file_modified_at=file_modified_at,
+            )
+        except (sqlite3.DatabaseError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            return _base_summary(
+                exists=True,
+                health="corrupt",
+                health_message="工程文件已损坏或结构异常",
+                file_size_bytes=file_size_bytes,
+                file_modified_at=file_modified_at,
+            )
+        except OSError:
+            return _base_summary(
+                exists=True,
+                health="invalid",
+                health_message="无法访问工程文件",
+                file_size_bytes=file_size_bytes,
+                file_modified_at=file_modified_at,
+            )
+        finally:
+            if conn is not None:
+                conn.close()
 
     def load_metadata(self) -> dict[str, Any]:
         """Validate integrity/closure and load all metadata tables without retaining BLOB bytes."""

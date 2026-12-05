@@ -22,6 +22,7 @@ class EditSessionRuntime:
     TERMINAL_STATUSES = {"paused", "cancelled_partial", "completed", "failed"}
 
     def __init__(self) -> None:
+        self.lifecycle_lock = threading.RLock()
         self._lock = threading.Lock()
         self._jobs: dict[str, RenderJobResponse] = {}
         self._active_job_id: str | None = None

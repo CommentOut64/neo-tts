@@ -130,3 +130,19 @@ def test_configure_logging_force_reconfiguration_creates_new_session_log_file_af
     assert second_files[0].name != second_files[1].name
     assert "第一次启动日志" in first_files[0].read_text(encoding="utf-8")
     assert "第二次启动日志" in second_files[-1].read_text(encoding="utf-8")
+
+
+def test_configure_logging_suppresses_torio_ffmpeg_debug_tracebacks(tmp_path: Path):
+    configure_logging(project_root=tmp_path, force=True)
+
+    try:
+        raise FileNotFoundError("libtorio_ffmpeg6.pyd")
+    except FileNotFoundError:
+        logging.getLogger("torio._extension.utils").debug(
+            "Failed to load FFmpeg6 extension.",
+            exc_info=True,
+        )
+
+    content = _read_latest_log_file(tmp_path / "logs")
+    assert "Failed to load FFmpeg6 extension." not in content
+    assert "libtorio_ffmpeg6.pyd" not in content

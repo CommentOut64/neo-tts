@@ -135,7 +135,7 @@ def configure_logging(project_root: Path | None = None, *, force: bool = False) 
         std_logger.handlers = [intercept_handler]
         std_logger.propagate = False
 
-    for noisy_name in ("numba", "matplotlib", "httpx"):
+    for noisy_name in ("numba", "matplotlib", "httpx", "torio"):
         logging.getLogger(noisy_name).setLevel(logging.WARNING)
 
     _configured_log_dir = log_dir

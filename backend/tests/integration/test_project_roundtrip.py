@@ -347,7 +347,7 @@ def test_model_resolution_incompatible_and_same_hash_relocation(tmp_path):
 
     incompat_neo = tmp_path / "v4.neo"
     incompat_payload = payload("p-v4")
-    incompat_payload["project"]["model_identity"] = {"model_id": "m-v4", "model_revision": "r1"}
+    incompat_payload["project"]["model_identity"] = {"model_id": "m-v4", "model_revision": "r1", "preset_id": "p", "preset_revision": "pr1"}
     ProjectStore(incompat_neo).save(incompat_payload)
 
     class IncompatibleCatalog:
@@ -368,11 +368,14 @@ def test_model_resolution_incompatible_and_same_hash_relocation(tmp_path):
     reloc_payload = payload("p-reloc")
     reloc_payload["project"]["model_identity"] = {
         "model_id": "m-old",
-        "model_revision": "r1",
+        "model_revision": f"{gpt_hash}:{sovits_hash}",
         "preset_id": "m-old:default",
+        "preset_revision": "pr2",
         "gpt_content_sha256": gpt_hash,
         "sovits_content_sha256": sovits_hash,
     }
+    reloc_payload["snapshots"][0]["config"]["voice_bindings"][0].update(reloc_payload["project"]["model_identity"])
+    reloc_payload["snapshots"][0]["segments"][0]["binding"].update(reloc_payload["project"]["model_identity"])
     ProjectStore(reloc_neo).save(reloc_payload)
 
     class RelocatedCatalog:
@@ -385,7 +388,7 @@ def test_model_resolution_incompatible_and_same_hash_relocation(tmp_path):
                 SimpleNamespace(
                     model=SimpleNamespace(
                         model_id="m-moved",
-                        model_revision="r2",
+                        model_revision=f"{gpt_hash}:{sovits_hash}",
                         version_status="active",
                         gpt_content_sha256=gpt_hash,
                         sovits_content_sha256=sovits_hash,
@@ -393,7 +396,7 @@ def test_model_resolution_incompatible_and_same_hash_relocation(tmp_path):
                         sovits_path_hint=str(sovits_file),
                         capabilities=("cpu",),
                     ),
-                    presets=[SimpleNamespace(preset_id="m-moved:default", preset_revision="pr2")],
+                    presets=[SimpleNamespace(preset_id="m-old:default", preset_revision="pr2", model_revision=f"{gpt_hash}:{sovits_hash}")],
                 )
             ]
 
@@ -511,3 +514,159 @@ def test_open_initial_only_project_keeps_edit_session_empty(tmp_path):
     service = ProjectSessionService(user_data_root=tmp_path, edit_session_repository=repo)
     service.open_project(neo_path)
     assert repo.get_active_session() is None
+
+
+def test_incremental_save_preserves_segment_boundary_and_block_metadata_for_reload(tmp_path, monkeypatch):
+    src_store = EditAssetStore(
+        project_root=tmp_path / "src",
+        assets_dir=tmp_path / "src" / "assets",
+        export_root=tmp_path / "src" / "exports",
+        staging_ttl_seconds=60,
+    )
+    wav_bytes = _make_pcm16_wav(sample_rate=24000, channels=1, frames=2400)
+
+    seg_dir = src_store.segment_asset_path("seg-asset-1")
+    seg_dir.mkdir(parents=True)
+    seg_wav = seg_dir / "audio.wav"
+    seg_wav.write_bytes(wav_bytes)
+    (seg_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "render_asset_id": "seg-asset-1",
+                "segment_id": "seg1",
+                "render_version": 1,
+                "semantic_tokens": [1, 2, 3],
+                "phone_ids": [4, 5],
+                "decoder_frame_count": 12,
+                "audio_sample_count": 2400,
+                "left_margin_sample_count": 200,
+                "core_sample_count": 2000,
+                "right_margin_sample_count": 200,
+                "trace": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    bnd_dir = src_store.boundary_asset_path("bnd-1")
+    bnd_dir.mkdir(parents=True)
+    bnd_wav = bnd_dir / "audio.wav"
+    bnd_wav.write_bytes(wav_bytes)
+    (bnd_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "boundary_asset_id": "bnd-1",
+                "left_segment_id": "seg1",
+                "left_render_version": 1,
+                "right_segment_id": "seg2",
+                "right_render_version": 1,
+                "edge_version": 1,
+                "boundary_strategy": "crossfade_only",
+                "boundary_sample_count": 2400,
+                "trace": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    blk_dir = src_store.block_asset_path("blk-1")
+    blk_dir.mkdir(parents=True)
+    blk_wav = blk_dir / "audio.wav"
+    blk_wav.write_bytes(wav_bytes)
+    (blk_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "block_asset_id": "blk-1",
+                "block_id": "block-1",
+                "segment_ids": ["seg1"],
+                "sample_rate": 24000,
+                "audio_sample_count": 2400,
+                "segment_entries": [
+                    {
+                        "segment_id": "seg1",
+                        "audio_sample_span": [0, 2400],
+                        "order_key": 0,
+                        "render_asset_id": "seg-asset-1",
+                    }
+                ],
+                "edge_entries": [],
+                "marker_entries": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _build_stub_payload():
+        data = payload("p1")
+        data["blobs"] = []
+        data["assets"] = [
+            {
+                "asset_id": "seg-asset-1",
+                "kind": "formal",
+                "role": "segment",
+                "ready": 0,
+                "metadata": {"format_version": 1},
+            },
+            {
+                "asset_id": "bnd-1",
+                "kind": "boundary",
+                "role": "boundary",
+                "ready": 0,
+                "metadata": {"format_version": 1},
+            },
+            {
+                "asset_id": "blk-1",
+                "kind": "formal",
+                "role": "block",
+                "ready": 0,
+                "metadata": {"format_version": 1},
+            },
+        ]
+        data["asset_refs"] = [
+            {"owner_type": "snapshot", "owner_id": "s1", "asset_id": "seg-asset-1", "purpose": "formal"},
+            {"owner_type": "snapshot", "owner_id": "s1", "asset_id": "bnd-1", "purpose": "boundary"},
+            {"owner_type": "snapshot", "owner_id": "s1", "asset_id": "blk-1", "purpose": "block"},
+        ]
+        return data
+
+    service = ProjectSessionService(user_data_root=tmp_path / "src_data", asset_store=src_store)
+    neo_path = tmp_path / "metadata-roundtrip.neo"
+    assert service.save(_build_stub_payload(), target=neo_path) == 1
+
+    tracked_wavs = {seg_wav, bnd_wav, blk_wav}
+    wav_read_calls: list[Path] = []
+    original_read_bytes = Path.read_bytes
+
+    def spy_read_bytes(self: Path) -> bytes:
+        if self in tracked_wavs:
+            wav_read_calls.append(self)
+        return original_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", spy_read_bytes)
+
+    token = service.capture_token({"project": {"project_id": "p1", "save_revision": 1}})
+    assert service.save(_build_stub_payload(), token) == 2
+    assert wav_read_calls == []
+
+    dst_store = EditAssetStore(
+        project_root=tmp_path / "dst",
+        assets_dir=tmp_path / "dst" / "assets",
+        export_root=tmp_path / "dst" / "exports",
+        staging_ttl_seconds=60,
+    )
+    dst_service = ProjectSessionService(user_data_root=tmp_path / "dst_data", asset_store=dst_store)
+    dst_service.open_project(neo_path)
+
+    seg = dst_store.load_segment_asset("seg-asset-1")
+    assert seg.left_margin_sample_count == 200
+    assert seg.core_sample_count == 2000
+    assert seg.right_margin_sample_count == 200
+    assert seg.semantic_tokens == [1, 2, 3]
+    assert seg.phone_ids == [4, 5]
+
+    bnd = dst_store.load_boundary_asset("bnd-1")
+    assert bnd.boundary_sample_count == 2400
+
+    blk = dst_store.load_block_asset("blk-1")
+    assert blk.block_id == "block-1"
+    assert blk.audio_sample_count == 2400

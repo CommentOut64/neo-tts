@@ -84,3 +84,44 @@ def test_folder_dialog_runs_tk_in_isolated_subprocess(test_app_settings, monkeyp
     assert response.json() == {"path": "F:/projects"}
     assert captured["cmd"][1] == "-c"
     assert captured["cmd"][3] == "folder"
+
+
+def test_save_file_dialog_runs_tk_in_isolated_subprocess_with_neo_params(
+    test_app_settings,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    captured: dict = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return type(
+            "Completed",
+            (),
+            {"returncode": 0, "stdout": '{"path": "F:/projects/新工程.neo"}\n', "stderr": ""},
+        )()
+
+    monkeypatch.setattr(system_router.subprocess, "run", fake_run)
+    app = create_app(settings=test_app_settings)
+
+    with TestClient(app) as client:
+        response = client.get(
+            "/v1/system/dialog/save-file",
+            params={
+                "initial_dir": "F:/projects",
+                "suggested_name": "folder/新工程.neo",
+                "accept": ".neo",
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"path": "F:/projects/新工程.neo"}
+    assert captured["cmd"][3] == "save_file"
+    import json
+
+    params = json.loads(captured["cmd"][4])
+    assert params["initial_dir"] == "F:/projects"
+    assert params["initial_file"] == "新工程.neo"
+    assert params["default_extension"] == ".neo"
+    assert params["filetypes"][0] == ["NeoTTS 工程文件", "*.neo"]
+    assert "confirmoverwrite" in captured["cmd"][2]
