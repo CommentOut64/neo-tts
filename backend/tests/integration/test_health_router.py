@@ -1,23 +1,25 @@
-from dataclasses import replace
 import json
+from dataclasses import replace
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
 from backend.app.core.settings import AppSettings
-from backend.app.main import app, create_app
+from backend.app.main import create_app
 
 
-def test_health_endpoint_returns_ok():
-    with TestClient(app) as client:
+def test_health_endpoint_returns_ok(test_app_settings):
+    application = create_app(settings=test_app_settings)
+    with TestClient(application) as client:
         response = client.get("/health")
 
         assert response.status_code == 200
         assert response.json() == {"status": "ok"}
 
 
-def test_app_lifespan_initializes_inference_dependencies():
-    with TestClient(app) as client:
+def test_app_lifespan_initializes_inference_dependencies(test_app_settings):
+    application = create_app(settings=test_app_settings)
+    with TestClient(application) as client:
         assert hasattr(client.app.state, "model_cache")
         assert hasattr(client.app.state, "inference_engine")
 
@@ -129,8 +131,8 @@ def test_app_lifespan_preloads_managed_voice_relative_to_user_data_root_on_start
         ]
 
 
-def test_create_app_exposes_health_route():
-    application = create_app()
+def test_create_app_exposes_health_route(test_app_settings):
+    application = create_app(settings=test_app_settings)
 
     with TestClient(application) as client:
         response = client.get("/health")
@@ -221,6 +223,12 @@ def test_app_lifespan_offloads_idle_models_under_gpu_pressure_before_loading_new
     monkeypatch.setattr(
         "backend.app.inference.model_cache.PyTorchModelCache._default_cuda_mem_get_info",
         staticmethod(lambda: fake_mem_get_info),
+    )
+    # This test uses text files as checkpoint stand-ins and exercises residency,
+    # not checkpoint decoding. Path resolution now correctly discovers them.
+    monkeypatch.setattr(
+        "backend.app.services.model_catalog.ModelCatalogService._static_validate",
+        staticmethod(lambda *_paths: ()),
     )
     application = create_app(settings=settings)
 

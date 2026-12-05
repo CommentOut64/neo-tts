@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile, status
 
+from backend.app.core.path_resolution import resolve_runtime_path
 from backend.app.schemas.model_catalog import ExternalModelImportRequest, PresetCreateRequest, PresetPatchRequest
 from backend.app.services.model_catalog import ModelCatalogService
 from backend.app.repositories.voice_repository import VoiceRepository
@@ -18,14 +19,25 @@ def _service(request: Request) -> ModelCatalogService:
         legacy = VoiceRepository(config_path=settings.voices_config_path, settings=settings).list_voices()
     except Exception:
         legacy = []
-    catalog = ModelCatalogService(user_data_root=settings.user_data_root, builtin_voices=legacy)
+    catalog = ModelCatalogService(
+        user_data_root=settings.user_data_root,
+        builtin_voices=legacy,
+        resolve_path=lambda value: resolve_runtime_path(
+            value, project_root=settings.project_root, user_data_root=settings.user_data_root,
+            resources_root=settings.resources_root, managed_voices_dir=settings.managed_voices_dir,
+        ),
+    )
     request.app.state.model_catalog = catalog
     return catalog
 
 
 @router.get("/model-catalog/tree")
 def model_catalog_tree(request: Request):
-    return _service(request).list_tree()
+    catalog = _service(request)
+    settings = request.app.state.settings
+    voices = VoiceRepository(config_path=settings.voices_config_path, settings=settings).list_voices()
+    catalog.sync_legacy_voices(voices)
+    return catalog.list_tree()
 
 
 @router.get("/models/{model_id}")

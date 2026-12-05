@@ -448,6 +448,19 @@ def test_upload_reference_audio_rejects_unsupported_extension(test_app_settings)
 
 
 def test_initialize_route_does_not_construct_real_backend_before_accepted_response(test_app_settings, monkeypatch):
+    from backend.app.services.model_catalog import ModelCatalogService
+
+    # Keep real identity freezing and lazy gateway construction active. Only
+    # static checkpoint structure validation is outside this route test's scope.
+    config_path = test_app_settings.voices_config_path
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    for field, contents in (("gpt_path", b"gpt weights"), ("sovits_path", b"sovits weights")):
+        weight = test_app_settings.project_root / config["demo"][field]
+        weight.parent.mkdir(parents=True, exist_ok=True)
+        weight.write_bytes(contents)
+        config["demo"][field] = str(weight)
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setattr(ModelCatalogService, "_static_validate", staticmethod(lambda *_: ()))
     constructed: list[tuple[str, str, str, str]] = []
     runtime_module = importlib.import_module("backend.app.inference.gsv_runtime_adapter")
 

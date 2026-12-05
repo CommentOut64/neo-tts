@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
@@ -19,6 +19,18 @@ from backend.app.schemas.edit_session import (
 from backend.app.services.reference_binding import build_binding_key, merge_reference_override
 from backend.app.services.session_reference_asset_service import SessionReferenceAsset
 from backend.app.services.model_catalog import ModelCatalogService
+
+
+def effective_voice_binding_id(snapshot: DocumentSnapshot, segment: EditableSegment) -> str | None:
+    """Resolve inheritance without loading models or changing the saved configuration."""
+    binding_id = snapshot.default_voice_binding_id
+    if segment.group_id is not None:
+        group = next((item for item in snapshot.groups if item.group_id == segment.group_id), None)
+        if group is None:
+            raise EditSessionNotFoundError(f"Segment group '{segment.group_id}' not found.")
+        if group.voice_binding_id is not None:
+            binding_id = group.voice_binding_id
+    return segment.voice_binding_id if segment.voice_binding_id is not None else binding_id
 
 
 @dataclass(frozen=True)
@@ -129,12 +141,12 @@ class RenderConfigResolver:
             model_id=binding.model_id, model_revision=binding.model_revision,
             preset_id=binding.preset_id, preset_revision=binding.preset_revision,
         )
-        return replace(
-            binding, model_key=model.model_id, model_id=model.model_id,
-            model_revision=model.model_revision, preset_id=preset.preset_id,
-            preset_revision=preset.preset_revision, gpt_path=model.gpt_path_hint,
-            sovits_path=model.sovits_path_hint,
-        )
+        return binding.model_copy(update={
+            "model_key": model.model_id, "model_id": model.model_id,
+            "model_revision": model.model_revision, "preset_id": preset.preset_id,
+            "preset_revision": preset.preset_revision, "gpt_path": model.gpt_path_hint,
+            "sovits_path": model.sovits_path_hint,
+        })
 
     def resolve_edge(self, *, snapshot: DocumentSnapshot, edge_id: str) -> ResolvedEdgeConfig:
         edge = next((item for item in snapshot.edges if item.edge_id == edge_id), None)
@@ -169,15 +181,7 @@ class RenderConfigResolver:
         return self._get_render_profile(snapshot=snapshot, render_profile_id=profile_id)
 
     def _resolve_voice_binding(self, *, snapshot: DocumentSnapshot, segment: EditableSegment) -> VoiceBinding:
-        binding_id = snapshot.default_voice_binding_id
-        if segment.group_id is not None:
-            group = next((item for item in snapshot.groups if item.group_id == segment.group_id), None)
-            if group is None:
-                raise EditSessionNotFoundError(f"Segment group '{segment.group_id}' not found.")
-            if group.voice_binding_id is not None:
-                binding_id = group.voice_binding_id
-        if segment.voice_binding_id is not None:
-            binding_id = segment.voice_binding_id
+        binding_id = effective_voice_binding_id(snapshot, segment)
         if binding_id is None:
             raise EditSessionNotFoundError("Default voice binding not found.")
         return self._get_voice_binding(snapshot=snapshot, voice_binding_id=binding_id)

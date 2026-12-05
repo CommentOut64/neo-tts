@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import json
+import queue
 from contextlib import nullcontext
 from pathlib import Path
-import queue
 
 from fastapi import APIRouter, File, Query, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
@@ -11,8 +11,9 @@ from fastapi.responses import Response, StreamingResponse
 from backend.app.api.reference_audio_upload import (
     validate_reference_audio_filename,
 )
-from backend.app.core.path_resolution import resolve_runtime_path
 from backend.app.core.exceptions import AssetNotFoundError, EditSessionNotFoundError
+from backend.app.core.path_resolution import resolve_runtime_path
+from backend.app.inference.asset_fingerprint import cached_content_sha256
 from backend.app.inference.editable_gateway import (
     CacheBackedEditableInferenceBackend,
     EditableInferenceGateway,
@@ -31,9 +32,9 @@ from backend.app.schemas.edit_session import (
     CurrentCheckpointResponse,
     EdgeListResponse,
     EditSessionSnapshotResponse,
-    ExportRequest,
     ExportJobAcceptedResponse,
     ExportJobResponse,
+    ExportRequest,
     GroupListResponse,
     InitializeEditSessionRequest,
     MergeSegmentsRequest,
@@ -41,16 +42,16 @@ from backend.app.schemas.edit_session import (
     PlaybackMapResponse,
     PreviewRequest,
     PreviewResponse,
-    ReorderSegmentsRequest,
     ReferenceAudioUploadResponse,
-    RenderProfilePatchRequest,
-    RenderProfileListResponse,
     RenderJobAcceptedResponse,
     RenderJobResponse,
-    SegmentExportRequest,
+    RenderProfileListResponse,
+    RenderProfilePatchRequest,
+    ReorderSegmentsRequest,
     SegmentAssetResponse,
     SegmentBatchRenderProfilePatchRequest,
     SegmentBatchVoiceBindingPatchRequest,
+    SegmentExportRequest,
     SegmentListResponse,
     SplitSegmentRequest,
     StandardizationPreviewRequest,
@@ -62,13 +63,14 @@ from backend.app.schemas.edit_session import (
     VoiceBindingListResponse,
     VoiceBindingPatchRequest,
 )
+from backend.app.schemas.voice import VoiceDefaults
 from backend.app.services.audio_delivery_service import AudioDeliveryService
 from backend.app.services.edit_session_service import EditSessionService
 from backend.app.services.export_service import ExportService
+from backend.app.services.model_catalog import ModelCatalogService
+from backend.app.services.voice_binding_identity import VoiceBindingIdentityResolver
 from backend.app.services.render_job_service import RenderJobService
 from backend.app.services.voice_service import VoiceService
-from backend.app.services.model_catalog import ModelCatalogService
-
 
 router = APIRouter(prefix="/v1/edit-session", tags=["edit-session"])
 
@@ -136,7 +138,10 @@ def _build_editable_gateway(
     settings = request.app.state.settings
     model_cache = getattr(request.app.state, "model_cache", None)
     if model_cache is None:
-        from backend.app.inference.model_cache import PyTorchModelCache, build_model_cache_from_settings
+        from backend.app.inference.model_cache import (
+            PyTorchModelCache,
+            build_model_cache_from_settings,
+        )
 
         model_cache = build_model_cache_from_settings(
             settings=settings,
@@ -209,8 +214,49 @@ def _build_render_job_service(
         if active_session is None or active_session.initialize_request is None:
             raise EditSessionNotFoundError("Active edit session not found.")
         voice_id = active_session.initialize_request.voice_id
-        model_id = active_session.initialize_request.model_id
-    use_catalog = model_id is not None and model_id != "gpt-sovits-v2"
+    catalog = _build_model_catalog(request)
+
+    def freeze_identity(body: InitializeEditSessionRequest) -> InitializeEditSessionRequest:
+        if body.model_id != "gpt-sovits-v2":
+            model, preset = catalog.resolve(model_id=body.model_id, model_revision=body.model_revision,
+                                            preset_id=body.preset_id, preset_revision=body.preset_revision)
+        else:
+            voice = _build_voice_service(request).get_voice(body.voice_id)
+            model, preset = catalog.resolve(model_id=voice.name, preset_id=f"{voice.name}:default")
+            current_reference = (
+                _resolve_runtime_model_path(request, voice.ref_audio), voice.ref_text, voice.ref_lang,
+            )
+            registered_reference = (
+                _resolve_runtime_model_path(request, preset.speaker_reference_audio_path),
+                preset.speaker_reference_text, preset.speaker_reference_language,
+            )
+            if current_reference != registered_reference or voice.defaults != VoiceDefaults.model_validate(preset.defaults):
+                raise ValueError("Voice defaults changed; update its catalog preset before generating")
+            actual_voice_hashes = (
+                cached_content_sha256(_resolve_runtime_model_path(request, voice.gpt_path)),
+                cached_content_sha256(_resolve_runtime_model_path(request, voice.sovits_path)),
+            )
+            if actual_voice_hashes != (model.gpt_content_sha256, model.sovits_content_sha256):
+                raise ValueError("Voice weights changed; register their current model revision before generating")
+        actual_model_hashes = (
+            cached_content_sha256(_resolve_runtime_model_path(request, model.gpt_path_hint)),
+            cached_content_sha256(_resolve_runtime_model_path(request, model.sovits_path_hint)),
+        )
+        if actual_model_hashes != (model.gpt_content_sha256, model.sovits_content_sha256):
+            raise ValueError("Model weights changed; register their current model revision before generating")
+        identity = {"model_id": model.model_id, "model_revision": model.model_revision,
+                    "preset_id": preset.preset_id, "preset_revision": preset.preset_revision}
+        if body.reference_source == "preset":
+            # The prepared request may contain the legacy voice's reference. The
+            # catalog preset is authoritative once the model identity is frozen.
+            identity.update(reference_audio_path=preset.speaker_reference_audio_path,
+                            reference_text=preset.speaker_reference_text,
+                            reference_language=preset.speaker_reference_language)
+        return body.model_copy(update=identity)
+    binding_identity_resolver = VoiceBindingIdentityResolver(
+        catalog=catalog, voice_service=_build_edit_session_service(request),
+        resolve_path=lambda path: _resolve_runtime_model_path(request, path),
+    ) if getattr(request.app.state, "editable_inference_gateway", None) is None else None
     return RenderJobService(
         repository=request.app.state.edit_session_repository,
         asset_store=request.app.state.edit_asset_store,
@@ -221,7 +267,10 @@ def _build_render_job_service(
         audio_delivery_service=AudioDeliveryService(),
         asset_pinner=getattr(getattr(request.app.state, "project_session_service", None), "pin_assets", None),
         capability_provider=lambda: getattr(getattr(request.app.state, "project_session_service", None), "current_capability", {"edit": True}),
-        model_catalog=_build_model_catalog(request) if use_catalog else None,
+        model_catalog=catalog,
+        initialize_identity_resolver=freeze_identity if getattr(request.app.state, "editable_inference_gateway", None) is None else None,
+        voice_binding_identity_resolver=binding_identity_resolver,
+        stored_voice_binding_validator=binding_identity_resolver.validate_stored if binding_identity_resolver is not None else None,
     )
 
 

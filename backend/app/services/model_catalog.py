@@ -7,6 +7,7 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
+from typing import Callable
 from uuid import uuid4
 
 from backend.app.schemas.model_catalog import (
@@ -36,13 +37,19 @@ class ModelCatalogService:
 
     SCHEMA_VERSION = 1
 
-    def __init__(self, *, user_data_root: Path, builtin_voices: list[dict] | None = None) -> None:
+    def __init__(self, *, user_data_root: Path, builtin_voices: list[dict] | None = None, resolve_path: Callable[[str], Path] | None = None) -> None:
         self._root = user_data_root.resolve() / "models"
         self._manifest = self._root / "catalog.json"
         self._lock = RLock()
+        self._resolve_path = resolve_path or (lambda value: Path(value).resolve())
         self._ensure_manifest()
         if builtin_voices:
-            self._project_legacy_voices(builtin_voices)
+            self.sync_legacy_voices(builtin_voices)
+
+    def sync_legacy_voices(self, voices: list[dict]) -> None:
+        """Add newly discovered voices without changing any existing identity."""
+        with self._lock:
+            self._project_legacy_voices(voices)
 
     def list_tree(self) -> list[CatalogTreeItem]:
         with self._lock:
@@ -288,10 +295,10 @@ class ModelCatalogService:
             except LookupError:
                 pass
             try:
-                self._register_model(model_id, "builtin", Path(voice["gpt_path"]).resolve(), Path(voice["sovits_path"]).resolve(), ())
+                self._register_model(model_id, "builtin", self._resolve_path(voice["gpt_path"]), self._resolve_path(voice["sovits_path"]), ())
                 self.create_preset(model_id, PresetCreateRequest(
                     preset_id=f"{model_id}:default",
-                    speaker_reference_audio_path=str(voice.get("ref_audio", "")),
+                    speaker_reference_audio_path=str(self._resolve_path(voice["ref_audio"])),
                     speaker_reference_text=str(voice.get("ref_text", "")),
                     speaker_reference_language=str(voice.get("ref_lang", "zh")),
                     defaults=voice.get("defaults", {}), name="default",
