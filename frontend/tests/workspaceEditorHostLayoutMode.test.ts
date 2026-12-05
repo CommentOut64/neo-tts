@@ -579,4 +579,86 @@ describe("workspace editor host layout mode helpers", () => {
     expect(workspaceEditorHostSource).not.toContain("border-left-color:");
   });
 
+  it("结构编辑守卫在单段时允许插入/拆分但禁止删段，且草稿未落盘时阻断", () => {
+    const fn = (
+      workspaceEditorHostModel as typeof workspaceEditorHostModel & {
+        resolveSegmentStructuralMutationGuard?: (input: {
+          segmentCount: number;
+          requireMultipleSegments?: boolean;
+          canMutate: boolean;
+          isInteractionLocked: boolean;
+          hasTextDraft: boolean;
+          hasParameterDraft: boolean;
+          hasPendingRerender: boolean;
+          hasReorderDraft: boolean;
+        }) => unknown;
+      }
+    ).resolveSegmentStructuralMutationGuard;
+
+    expect(
+      fn?.({
+        segmentCount: 1,
+        requireMultipleSegments: false,
+        canMutate: true,
+        isInteractionLocked: false,
+        hasTextDraft: false,
+        hasParameterDraft: false,
+        hasPendingRerender: false,
+        hasReorderDraft: false,
+      }),
+    ).toEqual({ allowed: true, reason: null });
+
+    expect(
+      fn?.({
+        segmentCount: 1,
+        requireMultipleSegments: true,
+        canMutate: true,
+        isInteractionLocked: false,
+        hasTextDraft: false,
+        hasParameterDraft: false,
+        hasPendingRerender: false,
+        hasReorderDraft: false,
+      }),
+    ).toEqual({ allowed: false, reason: "至少保留一段" });
+  });
+
+  it("suggestSplitSegmentTexts 优先按中点附近标点拆分，无标点时居中拆分", () => {
+    const fn = (
+      workspaceEditorHostModel as typeof workspaceEditorHostModel & {
+        suggestSplitSegmentTexts?: (text: string) => [string, string];
+      }
+    ).suggestSplitSegmentTexts;
+
+    expect(fn?.("第一句来了，第二句继续。")).toEqual(["第一句来了，", "第二句继续。"]);
+    expect(fn?.("春风吹拂山野")).toEqual(["春风吹", "拂山野"]);
+  });
+
+  it("右键菜单与拖拽手柄具备插入/拆分/合并入口与可见悬停提示", () => {
+    const contextMenuSource = readFileSync(
+      resolve(
+        dirname(fileURLToPath(import.meta.url)),
+        "../src/components/workspace/SegmentContextMenu.vue",
+      ),
+      "utf8",
+    );
+    const nodeViewSource = readFileSync(
+      resolve(
+        dirname(fileURLToPath(import.meta.url)),
+        "../src/components/workspace/workspace-editor/list/SegmentBlockNodeView.vue",
+      ),
+      "utf8",
+    );
+
+    expect(contextMenuSource).toContain("在上方插入段");
+    expect(contextMenuSource).toContain("在下方插入段");
+    expect(contextMenuSource).toContain("拆分此段");
+    expect(contextMenuSource).toContain("与上一段合并");
+    expect(contextMenuSource).toContain("与下一段合并");
+    expect(contextMenuSource).toContain("删除此段");
+    expect(nodeViewSource).toContain("拖拽调整段顺序");
+    expect(workspaceEditorHostSource).toContain(
+      ".segment-block:hover .segment-reorder-handle[data-visible=\"true\"] .segment-reorder-grip",
+    );
+  });
+
 });

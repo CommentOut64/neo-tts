@@ -18,6 +18,9 @@ import type {
   VoiceBindingListResponse,
   VoiceBindingPatch,
   SegmentTextPatch,
+  CreateSegmentBody,
+  SplitSegmentBody,
+  MergeSegmentsBody,
   SegmentBatchRenderProfilePatchBody,
   SegmentBatchVoiceBindingPatchBody,
   EdgeUpdateBody,
@@ -25,6 +28,7 @@ import type {
   ExportRequestBody,
   ExportJobResponse,
   ExportJobAcceptedResponse,
+  CheckpointState,
 } from "@/types/editSession";
 import {
   unwrapAcceptedRenderJob,
@@ -35,6 +39,13 @@ import { resolveBackendUrl } from '@/platform/runtimeConfig'
 export async function getSnapshot(): Promise<EditSessionSnapshot> {
   const { data } = await axios.get<EditSessionSnapshot>('/v1/edit-session/snapshot')
   return data
+}
+
+export async function getCurrentCheckpoint(): Promise<CheckpointState | null> {
+  const { data } = await axios.get<{ checkpoint: CheckpointState | null }>(
+    '/v1/edit-session/checkpoints/current',
+  )
+  return data.checkpoint
 }
 
 export async function initializeSession(params: InitializeRequest): Promise<RenderJobResponse> {
@@ -156,6 +167,30 @@ export async function rerenderSegment(id: string): Promise<RenderJobResponse> {
 export async function deleteSegment(segmentId: string): Promise<RenderJobResponse> {
   const { data } = await axios.delete<RenderJobAcceptedResponse>(
     `/v1/edit-session/segments/${segmentId}`,
+  );
+  return unwrapAcceptedRenderJob(data);
+}
+
+export async function createSegment(body: CreateSegmentBody): Promise<RenderJobResponse> {
+  const { data } = await axios.post<RenderJobAcceptedResponse>(
+    "/v1/edit-session/segments",
+    body,
+  );
+  return unwrapAcceptedRenderJob(data);
+}
+
+export async function splitSegment(body: SplitSegmentBody): Promise<RenderJobResponse> {
+  const { data } = await axios.post<RenderJobAcceptedResponse>(
+    "/v1/edit-session/segments/split",
+    body,
+  );
+  return unwrapAcceptedRenderJob(data);
+}
+
+export async function mergeSegments(body: MergeSegmentsBody): Promise<RenderJobResponse> {
+  const { data } = await axios.post<RenderJobAcceptedResponse>(
+    "/v1/edit-session/segments/merge",
+    body,
   );
   return unwrapAcceptedRenderJob(data);
 }

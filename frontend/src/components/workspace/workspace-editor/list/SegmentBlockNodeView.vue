@@ -55,6 +55,8 @@ const showReorderHandle = computed(() => {
         data-segment-block-handle=""
         :data-segment-id="segmentId"
         :data-visible="showReorderHandle ? 'true' : 'false'"
+        :title="showReorderHandle ? '拖拽调整段顺序' : undefined"
+        aria-label="拖拽调整段顺序"
       >
         <span class="segment-reorder-line-number">{{ lineNumberLabel }}</span>
         <span

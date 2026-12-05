@@ -229,8 +229,10 @@ export function shouldPreserveLocalTextDraftsOnVersionChange(input: {
   });
 }
 
-export function resolveSegmentDeletionGuard(input: {
+export function resolveSegmentStructuralMutationGuard(input: {
   segmentCount: number;
+  requireMultipleSegments?: boolean;
+  lockedReason?: string;
   canMutate: boolean;
   isInteractionLocked: boolean;
   hasTextDraft: boolean;
@@ -241,7 +243,7 @@ export function resolveSegmentDeletionGuard(input: {
   allowed: boolean;
   reason: string | null;
 } {
-  if (input.segmentCount <= 1) {
+  if (input.requireMultipleSegments && input.segmentCount <= 1) {
     return {
       allowed: false,
       reason: "至少保留一段",
@@ -279,7 +281,7 @@ export function resolveSegmentDeletionGuard(input: {
   if (!input.canMutate || input.isInteractionLocked) {
     return {
       allowed: false,
-      reason: "当前正在处理正式结果，暂时不能删除段",
+      reason: input.lockedReason ?? "当前正在处理正式结果，暂时不能调整段落",
     };
   }
 
@@ -287,6 +289,82 @@ export function resolveSegmentDeletionGuard(input: {
     allowed: true,
     reason: null,
   };
+}
+
+export function resolveSegmentDeletionGuard(input: {
+  segmentCount: number;
+  canMutate: boolean;
+  isInteractionLocked: boolean;
+  hasTextDraft: boolean;
+  hasParameterDraft: boolean;
+  hasPendingRerender: boolean;
+  hasReorderDraft: boolean;
+}): {
+  allowed: boolean;
+  reason: string | null;
+} {
+  return resolveSegmentStructuralMutationGuard({
+    ...input,
+    requireMultipleSegments: true,
+    lockedReason: "当前正在处理正式结果，暂时不能删除段",
+  });
+}
+
+const SPLIT_PUNCTUATION_CHARS = new Set([
+  "，",
+  "、",
+  "；",
+  "：",
+  "。",
+  "！",
+  "？",
+  ",",
+  ";",
+  ":",
+  ".",
+  "!",
+  "?",
+  " ",
+]);
+
+export function suggestSplitSegmentTexts(displayText: string): [string, string] {
+  const chars = Array.from(displayText.trim());
+  if (chars.length < 2) {
+    return [displayText.trim(), ""];
+  }
+
+  const targetMid = chars.length / 2;
+  let bestBoundaryIndex: number | null = null;
+  let bestDistance = Number.POSITIVE_INFINITY;
+
+  for (let i = 0; i < chars.length - 1; i += 1) {
+    if (!SPLIT_PUNCTUATION_CHARS.has(chars[i])) {
+      continue;
+    }
+    const leftCandidate = chars.slice(0, i + 1).join("").trim();
+    const rightCandidate = chars.slice(i + 1).join("").trim();
+    if (!leftCandidate || !rightCandidate) {
+      continue;
+    }
+    const distance = Math.abs(i + 1 - targetMid);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      bestBoundaryIndex = i + 1;
+    }
+  }
+
+  const splitAt = bestBoundaryIndex ?? Math.ceil(chars.length / 2);
+  const left = chars.slice(0, splitAt).join("").trim();
+  const right = chars.slice(splitAt).join("").trim();
+  if (left && right) {
+    return [left, right];
+  }
+
+  const fallbackMid = Math.floor(chars.length / 2);
+  return [
+    chars.slice(0, fallbackMid).join("").trim(),
+    chars.slice(fallbackMid).join("").trim(),
+  ];
 }
 
 export function collectPauseBoundaryAttrPatches(input: {

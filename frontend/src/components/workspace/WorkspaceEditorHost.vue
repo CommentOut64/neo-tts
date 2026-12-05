@@ -1,9 +1,15 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import type { JSONContent } from "@tiptap/vue-3";
 
-import { reorderSegments, deleteSegment } from "@/api/editSession";
+import {
+  createSegment,
+  deleteSegment,
+  mergeSegments,
+  reorderSegments,
+  splitSegment,
+} from "@/api/editSession";
 import { useEditSession } from "@/composables/useEditSession";
 import { usePlayback } from "@/composables/usePlayback";
 import { useRuntimeState } from "@/composables/useRuntimeState";
@@ -17,7 +23,7 @@ import { useParameterPanel } from "@/composables/useParameterPanel";
 import { useProjectCapability } from "@/composables/useProjectLifecycle";
 import { useWorkspaceListReorder } from "@/composables/useWorkspaceListReorder";
 import { useWorkspaceReorderDraft } from "@/composables/useWorkspaceReorderDraft";
-import type { EditableEdge, EditableSegment } from "@/types/editSession";
+import type { EditableEdge, EditableSegment, RenderJobResponse } from "@/types/editSession";
 import { buildSegmentDisplayText } from "@/utils/segmentTextDisplay";
 import { extractWorkspaceEffectiveText } from "@/utils/workspaceEffectiveText";
 import {
@@ -76,10 +82,12 @@ import {
   findReorderHandleTarget,
   haveSameEdgeTopology,
   resolveSegmentDeletionGuard,
+  resolveSegmentStructuralMutationGuard,
   resolveWorkspaceSessionItems,
   requestLayoutMode,
   shouldBlockEdgeEditing,
   shouldPreserveLocalTextDraftsOnVersionChange,
+  suggestSplitSegmentTexts,
 } from "./workspace-editor/workspaceEditorHostModel";
 
 const WORKSPACE_DRAFT_SAVE_DEBOUNCE_MS = 200;
@@ -554,6 +562,48 @@ const segmentDeletionGuard = computed(() =>
   }),
 );
 
+const segmentStructuralGuard = computed(() =>
+  resolveSegmentStructuralMutationGuard({
+    segmentCount: sortedReadySegments.value.length,
+    requireMultipleSegments: false,
+    canMutate: runtimeState.canMutate.value,
+    isInteractionLocked: isInteractionLocked.value,
+    hasTextDraft: lightEdit.dirtyCount.value > 0,
+    hasParameterDraft: parameterPanel.hasDirty.value,
+    hasPendingRerender: pendingRerenderTargets.value.count > 0,
+    hasReorderDraft: hasReorderDraft.value,
+  }),
+);
+
+const contextMenuSegmentIndex = computed(() => {
+  if (!contextMenu.value.segmentId) {
+    return -1;
+  }
+  return sortedReadySegments.value.findIndex(
+    (segment) => segment.segment_id === contextMenu.value.segmentId,
+  );
+});
+
+const canInsertFromMenu = computed(() => segmentStructuralGuard.value.allowed);
+const canSplitFromMenu = computed(() => {
+  if (!segmentStructuralGuard.value.allowed || !contextMenu.value.segmentId) {
+    return false;
+  }
+  const segment = getSessionSegmentById(contextMenu.value.segmentId);
+  if (!segment) {
+    return false;
+  }
+  return Array.from(buildSegmentDisplayText(segment).trim()).length >= 2;
+});
+const canMergePrevFromMenu = computed(
+  () => segmentStructuralGuard.value.allowed && contextMenuSegmentIndex.value > 0,
+);
+const canMergeNextFromMenu = computed(
+  () =>
+    segmentStructuralGuard.value.allowed &&
+    contextMenuSegmentIndex.value >= 0 &&
+    contextMenuSegmentIndex.value < sortedReadySegments.value.length - 1,
+);
 const canDeleteFromMenu = computed(() => segmentDeletionGuard.value.allowed);
 const unregisterWorkspaceExitHandlers = registerWorkspaceExitHandlers({
   hasPendingTextChanges: () => lightEdit.dirtyCount.value > 0,
@@ -1499,7 +1549,7 @@ function activateEdgeSelection(edgeId: string | null) {
   segmentSelection.selectEdge(edgeId);
 }
 
-// ── 右键菜单与删段 ──
+// ── 右键菜单与段级结构编辑（插入 / 拆分 / 合并 / 删除） ──
 
 function onCanvasContextMenu(event: MouseEvent) {
   if (isEditing.value) {
@@ -1516,9 +1566,9 @@ function onCanvasContextMenu(event: MouseEvent) {
 
   event.preventDefault();
   segmentSelection.select(target.segmentId);
-  if (!segmentDeletionGuard.value.allowed) {
-    if (segmentDeletionGuard.value.reason) {
-      ElMessage.warning(segmentDeletionGuard.value.reason);
+  if (!segmentStructuralGuard.value.allowed) {
+    if (segmentStructuralGuard.value.reason) {
+      ElMessage.warning(segmentStructuralGuard.value.reason);
     }
     closeContextMenu();
     return;
@@ -1538,6 +1588,237 @@ function closeContextMenu() {
     y: 0,
     segmentId: null,
   };
+}
+
+async function runStructuralSegmentJob(
+  startJob: () => Promise<RenderJobResponse>,
+  actionLabel: string,
+  successMessage: string,
+  clearedSegmentIds: string[] = [],
+) {
+  try {
+    const job = await startJob();
+    runtimeState.trackJob(job, { refreshSessionOnTerminal: false });
+    const terminalStatus = await runtimeState.waitForJobTerminal(job.job_id);
+    if (terminalStatus !== "completed") {
+      throw new Error(`${actionLabel}_failed:${terminalStatus}`);
+    }
+    await editSession.refreshFormalSessionState();
+    segmentSelection.clearSelection();
+    for (const id of clearedSegmentIds) {
+      lightEdit.clearDraft(id);
+    }
+    ElMessage.success(successMessage);
+  } catch (err) {
+    ElMessage.error(`${actionLabel}失败: ${(err as Error).message}`);
+  }
+}
+
+async function executeInsertSegment(segmentId: string, direction: "before" | "after") {
+  closeContextMenu();
+  if (!segmentStructuralGuard.value.allowed) {
+    if (segmentStructuralGuard.value.reason) {
+      ElMessage.warning(segmentStructuralGuard.value.reason);
+    }
+    return;
+  }
+
+  const index = sortedReadySegments.value.findIndex((item) => item.segment_id === segmentId);
+  if (index < 0) {
+    return;
+  }
+  const anchorSegment = sortedReadySegments.value[index];
+  const afterSegmentId =
+    direction === "after"
+      ? segmentId
+      : index > 0
+        ? sortedReadySegments.value[index - 1].segment_id
+        : null;
+
+  let rawText = "";
+  try {
+    const promptResult = await ElMessageBox.prompt(
+      direction === "before"
+        ? `将在第 ${index + 1} 段上方插入新段`
+        : `将在第 ${index + 1} 段下方插入新段`,
+      direction === "before" ? "在上方插入段" : "在下方插入段",
+      {
+        confirmButtonText: "插入并合成",
+        cancelButtonText: "取消",
+        inputPlaceholder: "请输入新段正文...",
+        closeOnClickModal: false,
+        lockScroll: false,
+        inputValidator: (value: string) =>
+          value && value.trim().length > 0 ? true : "新段正文不能为空",
+      },
+    );
+    rawText = promptResult.value.trim();
+  } catch (error) {
+    if (error === "cancel" || error === "close") {
+      return;
+    }
+    ElMessage.error(error instanceof Error ? error.message : "插入段落输入框打开失败");
+    return;
+  }
+
+  await runStructuralSegmentJob(
+    () =>
+      createSegment({
+        after_segment_id: afterSegmentId,
+        raw_text: rawText,
+        text_language: anchorSegment.text_language || "auto",
+      }),
+    "插入段",
+    "新段已插入",
+  );
+}
+
+async function executeSplitSegment(segmentId: string) {
+  closeContextMenu();
+  if (!segmentStructuralGuard.value.allowed) {
+    if (segmentStructuralGuard.value.reason) {
+      ElMessage.warning(segmentStructuralGuard.value.reason);
+    }
+    return;
+  }
+
+  const segment = getSessionSegmentById(segmentId);
+  if (!segment) {
+    return;
+  }
+  const displayText = buildSegmentDisplayText(segment);
+  if (Array.from(displayText.trim()).length < 2) {
+    ElMessage.warning("当前段内容过短，无法拆分");
+    return;
+  }
+
+  const [initialLeft, initialRight] = suggestSplitSegmentTexts(displayText);
+  const leftText = ref(initialLeft);
+  const rightText = ref(initialRight);
+
+  const textareaStyle =
+    "width: 100%; min-height: 64px; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--el-border-color); background: var(--el-fill-color-blank); color: var(--el-text-color-primary); font-size: 13px; line-height: 1.5; resize: vertical; box-sizing: border-box;";
+
+  try {
+    await ElMessageBox({
+      title: "拆分段落",
+      message: () =>
+        h("div", { style: "display: flex; flex-direction: column; gap: 10px;" }, [
+          h(
+            "p",
+            { style: "font-size: 12px; color: var(--el-text-color-secondary); margin: 0;" },
+            "请确认或微调拆分后的左右两段正文，系统将分别合成并替换原段：",
+          ),
+          h("div", { style: "display: flex; flex-direction: column; gap: 4px;" }, [
+            h("label", { style: "font-size: 12px; font-weight: 600;" }, "前半段"),
+            h("textarea", {
+              value: leftText.value,
+              style: textareaStyle,
+              onInput: (e: Event) => {
+                leftText.value = (e.target as HTMLTextAreaElement).value;
+              },
+            }),
+          ]),
+          h("div", { style: "display: flex; flex-direction: column; gap: 4px;" }, [
+            h("label", { style: "font-size: 12px; font-weight: 600;" }, "后半段"),
+            h("textarea", {
+              value: rightText.value,
+              style: textareaStyle,
+              onInput: (e: Event) => {
+                rightText.value = (e.target as HTMLTextAreaElement).value;
+              },
+            }),
+          ]),
+        ]),
+      confirmButtonText: "确认拆分",
+      cancelButtonText: "取消",
+      showCancelButton: true,
+      closeOnClickModal: false,
+      lockScroll: false,
+      beforeClose: (action, _instance, done) => {
+        if (action === "confirm") {
+          if (!leftText.value.trim() || !rightText.value.trim()) {
+            ElMessage.warning("拆分后的前后两段都不能为空");
+            return;
+          }
+        }
+        done();
+      },
+    });
+  } catch (error) {
+    if (error === "cancel" || error === "close") {
+      return;
+    }
+    ElMessage.error(error instanceof Error ? error.message : "拆分段落确认框打开失败");
+    return;
+  }
+
+  await runStructuralSegmentJob(
+    () =>
+      splitSegment({
+        segment_id: segmentId,
+        left_text: leftText.value.trim(),
+        right_text: rightText.value.trim(),
+        text_language: segment.text_language || null,
+      }),
+    "拆分段",
+    "段已拆分",
+    [segmentId],
+  );
+}
+
+async function executeMergeSegments(segmentId: string, direction: "prev" | "next") {
+  closeContextMenu();
+  if (!segmentStructuralGuard.value.allowed) {
+    if (segmentStructuralGuard.value.reason) {
+      ElMessage.warning(segmentStructuralGuard.value.reason);
+    }
+    return;
+  }
+
+  const index = sortedReadySegments.value.findIndex((item) => item.segment_id === segmentId);
+  if (index < 0) {
+    return;
+  }
+  const leftIndex = direction === "prev" ? index - 1 : index;
+  const rightIndex = direction === "prev" ? index : index + 1;
+  if (leftIndex < 0 || rightIndex >= sortedReadySegments.value.length) {
+    return;
+  }
+
+  const leftSegment = sortedReadySegments.value[leftIndex];
+  const rightSegment = sortedReadySegments.value[rightIndex];
+  const previewText = `${buildSegmentDisplayText(leftSegment)} ${buildSegmentDisplayText(rightSegment)}`.trim();
+
+  try {
+    await ElMessageBox.confirm(
+      `将把第 ${leftIndex + 1} 段与第 ${rightIndex + 1} 段合并为一段并重新合成：\n「${previewText}」`,
+      "合并相邻段",
+      {
+        confirmButtonText: "确认合并",
+        cancelButtonText: "取消",
+        type: "warning",
+        lockScroll: false,
+      },
+    );
+  } catch (error) {
+    if (error === "cancel" || error === "close") {
+      return;
+    }
+    ElMessage.error(error instanceof Error ? error.message : "合并确认框打开失败");
+    return;
+  }
+
+  await runStructuralSegmentJob(
+    () =>
+      mergeSegments({
+        left_segment_id: leftSegment.segment_id,
+        right_segment_id: rightSegment.segment_id,
+      }),
+    "合并段",
+    "相邻段已合并",
+    [leftSegment.segment_id, rightSegment.segment_id],
+  );
 }
 
 async function executeDeleteSegment(segmentId: string) {
@@ -1570,16 +1851,12 @@ async function executeDeleteSegment(segmentId: string) {
     return;
   }
 
-  try {
-    await waitForDeleteJobCompletion(segmentId);
-    await editSession.refreshFormalSessionState();
-
-    segmentSelection.clearSelection();
-    lightEdit.clearDraft(segmentId);
-    ElMessage.success("段已删除");
-  } catch (err) {
-    ElMessage.error(`删除失败: ${(err as Error).message}`);
-  }
+  await runStructuralSegmentJob(
+    () => deleteSegment(segmentId),
+    "删除段",
+    "段已删除",
+    [segmentId],
+  );
 }
 
 watch(
@@ -1988,8 +2265,17 @@ watch(isEditing, (editing) => {
       :x="contextMenu.x"
       :y="contextMenu.y"
       :segment-id="contextMenu.segmentId"
+      :can-insert="canInsertFromMenu"
+      :can-split="canSplitFromMenu"
+      :can-merge-prev="canMergePrevFromMenu"
+      :can-merge-next="canMergeNextFromMenu"
       :can-delete="canDeleteFromMenu"
       @close="closeContextMenu"
+      @insert-before="(id) => executeInsertSegment(id, 'before')"
+      @insert-after="(id) => executeInsertSegment(id, 'after')"
+      @split="executeSplitSegment"
+      @merge-prev="(id) => executeMergeSegments(id, 'prev')"
+      @merge-next="(id) => executeMergeSegments(id, 'next')"
       @delete="executeDeleteSegment"
     />
   </section>
@@ -2199,8 +2485,21 @@ html.dark :deep(.ProseMirror .segment-block .segment-reorder-handle:hover) {
   background: rgba(148, 163, 184, 0.18);
 }
 
+:deep(.ProseMirror .segment-block .segment-reorder-handle[data-visible="true"]) {
+  cursor: grab;
+}
+
+:deep(.ProseMirror .segment-block.segment-line-reorder-source .segment-reorder-handle[data-visible="true"]) {
+  cursor: grabbing;
+}
+
+:deep(.ProseMirror .segment-block:hover .segment-reorder-handle[data-visible="true"] .segment-reorder-line-number),
 :deep(.ProseMirror .segment-block .segment-reorder-handle:hover .segment-reorder-line-number) {
   opacity: 0;
+}
+
+:deep(.ProseMirror .segment-block:hover .segment-reorder-handle[data-visible="true"] .segment-reorder-grip) {
+  opacity: 0.72;
 }
 
 :deep(.ProseMirror .segment-block .segment-reorder-handle:hover .segment-reorder-grip) {

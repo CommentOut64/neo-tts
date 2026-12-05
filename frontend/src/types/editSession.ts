@@ -80,6 +80,25 @@ export interface SegmentTextPatch {
   terminal_source?: 'original' | 'synthetic' | null
 }
 
+export interface CreateSegmentBody {
+  after_segment_id: string | null
+  raw_text: string
+  text_language?: string
+  inference_override?: Record<string, unknown>
+}
+
+export interface SplitSegmentBody {
+  segment_id: string
+  left_text: string
+  right_text: string
+  text_language?: string | null
+}
+
+export interface MergeSegmentsBody {
+  left_segment_id: string
+  right_segment_id: string
+}
+
 export interface EditableEdge {
   edge_id: string
   document_id: string
@@ -275,6 +294,10 @@ export interface RenderProfilePatch {
 }
 
 export interface VoiceBindingPatch {
+  model_id?: string | null
+  model_revision?: string | null
+  preset_id?: string | null
+  preset_revision?: string | null
   voice_id?: string | null
   model_key?: string | null
   sovits_path?: string | null
@@ -326,6 +349,22 @@ export interface RenderJobResponse {
 
 export interface RenderJobAcceptedResponse {
   job: RenderJobResponse
+}
+
+export interface CheckpointState {
+  checkpoint_id: string
+  document_id: string
+  job_id: string
+  document_version: number
+  head_snapshot_id: string
+  timeline_manifest_id: string
+  working_snapshot_id: string
+  next_segment_cursor: number
+  completed_segment_ids: string[]
+  remaining_segment_ids: string[]
+  status: 'paused' | 'cancelled_partial' | 'resumable'
+  resume_token: string | null
+  updated_at: string
 }
 
 export interface TimelineBlockEntry {
