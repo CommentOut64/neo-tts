@@ -22,6 +22,7 @@ from backend.app.inference.audio_processing import build_wav_bytes, float_audio_
 from backend.app.inference.types import InferenceCancelledError
 from backend.app.inference.runtime_errors import map_runtime_error, record_cancellation, record_runtime_failure
 from runtime.gsv import RuntimeFailure
+from runtime.gsv.errors import error_info
 
 if TYPE_CHECKING:
     from backend.app.inference.engine import PyTorchInferenceEngine
@@ -377,7 +378,13 @@ async def text_to_speech(request: Request) -> Response:
                 tts_logger.error("TTS Runtime stream failed task_id={} code={} checkpoint={}", task_id, exc.info.error_code, exc.info.checkpoint)
                 raise
             except Exception as exc:
-                runtime.mark_failed(task_id=task_id, message=f"流式推理异常: {exc}")
+                wrapped = RuntimeFailure(
+                    error_info("UNEXPECTED_RUNTIME_ERROR", checkpoint="tts.stream", message="Streaming inference failed unexpectedly."),
+                    exc,
+                )
+                record_runtime_failure(wrapped, request_id=task_id)
+                _, error_payload = map_runtime_error(wrapped.info, request_id=task_id)
+                runtime.mark_failed(task_id=task_id, message=error_payload["error"]["message"], runtime_error=error_payload["error"])
                 tts_logger.exception("TTS 流式推理异常 task_id={}", task_id)
                 raise
             finally:
@@ -426,10 +433,16 @@ async def text_to_speech(request: Request) -> Response:
     except HTTPException:
         raise
     except Exception as exc:
+        wrapped = RuntimeFailure(
+            error_info("UNEXPECTED_RUNTIME_ERROR", checkpoint="tts.synthesize", message="Inference initialization failed unexpectedly."),
+            exc,
+        )
+        record_runtime_failure(wrapped, request_id=task_id)
+        status, error_payload = map_runtime_error(wrapped.info, request_id=task_id)
         if task_id is not None:
-            runtime.mark_failed(task_id=task_id, message=f"Inference initialization failed: {exc}")
+            runtime.mark_failed(task_id=task_id, message=error_payload["error"]["message"], runtime_error=error_payload["error"])
         tts_logger.exception("TTS 初始化失败 voice={} task_id={}", payload.voice, task_id)
-        raise HTTPException(status_code=500, detail=f"Inference initialization failed: {exc}") from exc
+        return JSONResponse(status_code=status, content=error_payload, headers={"X-Inference-Task-Id": error_payload["error"]["request_id"]})
     finally:
         if cleanup_after_return:
             _cleanup_temporary_files(temporary_files)

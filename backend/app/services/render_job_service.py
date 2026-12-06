@@ -35,7 +35,7 @@ from backend.app.inference.editable_types import (
 from backend.app.inference.types import InferenceCancelledError
 from backend.app.inference.runtime_errors import map_runtime_error, record_cancellation, runtime_job_diagnostics
 from runtime.gsv.diagnostics import cleanup_operation
-from runtime.gsv.errors import report_failure
+from runtime.gsv.errors import error_info, report_failure
 from runtime.gsv import RuntimeFailure
 from backend.app.inference.text_processing import split_text_segments_zh_period
 from backend.app.repositories.edit_session_repository import EditSessionRepository
@@ -969,8 +969,7 @@ class RenderJobService:
                     phase="run_initialize_job",
                     exc=exc,
                 )
-                self._rollback_uncommitted_assets(job_id)
-                self._mark_terminal(job_id, status="failed", message=str(exc))
+                self._handle_unexpected_failure(plan, "run_initialize_job", exc)
                 self._mark_session_failed(job.document_id)
         except RuntimeFailure as exc:
             self._handle_runtime_failure(plan, exc)
@@ -983,8 +982,7 @@ class RenderJobService:
                 phase="run_initialize_job",
                 exc=exc,
             )
-            self._rollback_uncommitted_assets(job_id)
-            self._mark_terminal(job_id, status="failed", message=str(exc))
+            self._handle_unexpected_failure(plan, "run_initialize_job", exc)
             self._mark_session_failed(job.document_id)
         finally:
             self._queued_requests.pop(job_id, None)
@@ -1052,8 +1050,7 @@ class RenderJobService:
                     phase="run_edit_job",
                     exc=exc,
                 )
-                self._rollback_uncommitted_assets(job_id)
-                self._mark_terminal(job_id, status="failed", message=str(exc))
+                self._handle_unexpected_failure(plan, "run_edit_job", exc)
         except RuntimeFailure as exc:
             self._handle_runtime_failure(plan, exc)
         except Exception as exc:
@@ -1064,8 +1061,7 @@ class RenderJobService:
                 phase="run_edit_job",
                 exc=exc,
             )
-            self._rollback_uncommitted_assets(job_id)
-            self._mark_terminal(job_id, status="failed", message=str(exc))
+            self._handle_unexpected_failure(plan, "run_edit_job", exc)
         finally:
             self._queued_edit_jobs.pop(job_id, None)
 
@@ -2852,8 +2848,29 @@ class RenderJobService:
             self._inference_runtime.mark_failed(task_id=plan.inference_task_id, message=error["message"], runtime_error=error)
         self._runtime.update_job(plan.job_id, error_code=error["code"], runtime_error=error)
         self._runtime.emit_event(plan.job_id, "runtime_error", error)
-        self._runtime.emit_event(plan.job_id, "job_failed", {"job_id": plan.job_id, "error_code": error["code"], "message": error["message"]})
+        self._runtime.emit_event(
+            plan.job_id,
+            "job_failed",
+            {
+                "job_id": plan.job_id,
+                "error_code": error["code"],
+                "message": error["message"],
+                "runtime_error": error,
+            },
+        )
         self._mark_terminal(plan.job_id, status="failed", message=error["message"])
+
+    def _handle_unexpected_failure(self, plan: RenderPlan, phase: str, exc: Exception) -> None:
+        """S4-A3: 将后台作业中未分类 Exception 统一包装为 UNEXPECTED_RUNTIME_ERROR envelope。"""
+        wrapped = RuntimeFailure(
+            error_info(
+                "UNEXPECTED_RUNTIME_ERROR",
+                checkpoint=f"render_job.{phase}",
+                message="Background render job failed unexpectedly.",
+            ),
+            exc,
+        )
+        self._handle_runtime_failure(plan, wrapped)
 
     @staticmethod
     def _log_background_job_failure(
