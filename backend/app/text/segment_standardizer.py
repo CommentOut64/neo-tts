@@ -414,9 +414,11 @@ def _resolve_document_language(detected_languages: list[ResolvedLanguage]) -> Re
 
 
 def _profile_language(text_language: str) -> ResolvedLanguage:
-    language = text_language.lower()
+    language = (text_language or "").lower()
     if language in _SUPPORTED_LANGUAGES:
         return language
+    if language in {"mixed", "auto"}:
+        return "mixed"
     return "unknown"
 
 

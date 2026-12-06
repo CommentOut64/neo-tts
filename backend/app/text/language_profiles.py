@@ -45,6 +45,15 @@ _LANGUAGE_PROFILES: dict[ResolvedLanguage, LanguageProfile] = {
         "default_render_ellipsis": "...",
         "preserve_combo_by_default": False,
     },
+    "mixed": {
+        "language": "mixed",
+        "default_display_period": "。",
+        "default_render_period": "。",
+        "default_render_question": "？",
+        "default_render_exclamation": "！",
+        "default_render_ellipsis": "…",
+        "preserve_combo_by_default": True,
+    },
     "unknown": {
         "language": "unknown",
         "default_display_period": "。",

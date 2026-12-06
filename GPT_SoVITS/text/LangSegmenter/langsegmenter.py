@@ -97,7 +97,7 @@ class LangSegmenter():
         "yue": "zh",  # 粤语
         "wuu": "zh",  # 吴语
         "zh-cn": "zh",
-        "zh-tw": "x", # 繁体设置为x
+        "zh-tw": "zh",  # S4-A2: 繁体统一归为 zh，不再映为 x
         "ko": "ko",
         "ja": "ja",
         "en": "en",
