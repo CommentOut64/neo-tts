@@ -16,6 +16,7 @@ Credits
     This code is modified from https://github.com/GitYCC/g2pW
 """
 
+import logging
 from typing import Dict
 from typing import List
 from typing import Tuple
@@ -24,10 +25,11 @@ import numpy as np
 
 from .utils import tokenize_and_map
 
+logger = logging.getLogger(__name__)
 ANCHOR_CHAR = "▁"
 
 
-def prepare_onnx_input(
+def prepare_g2pw_input(
     tokenizer,
     labels: List[str],
     char2phonemes: Dict[str, List[int]],
@@ -37,7 +39,7 @@ def prepare_onnx_input(
     use_mask: bool = False,
     window_size: int = None,
     max_len: int = 512,
-) -> Dict[str, np.array]:
+) -> Dict[str, np.ndarray]:
     if window_size is not None:
         truncated_texts, truncated_query_ids = _truncate_texts(
             window_size=window_size, texts=texts, query_ids=query_ids
@@ -56,7 +58,7 @@ def prepare_onnx_input(
         try:
             tokens, text2token, token2text = tokenize_and_map(tokenizer=tokenizer, text=text)
         except Exception:
-            print(f'warning: text "{text}" is invalid')
+            logger.warning("G2PW input text could not be tokenized")
             return {}
 
         text, query_id, tokens, text2token, token2text = _truncate(
@@ -92,6 +94,10 @@ def prepare_onnx_input(
         "position_ids": np.array(position_ids).astype(np.int64),
     }
     return outputs
+
+
+# 兼容历史调用方的别名
+prepare_onnx_input = prepare_g2pw_input
 
 
 def _truncate_texts(window_size: int, texts: List[str], query_ids: List[int]) -> Tuple[List[str], List[int]]:

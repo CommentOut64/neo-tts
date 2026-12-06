@@ -30,10 +30,7 @@ def _resolve_g2pw_enabled():
     raw_override = os.environ.get("is_g2pw")
     if raw_override is not None and raw_override.strip() != "":
         return raw_override.strip().lower() in {"1", "true", "yes", "on"}
-
-    distribution_kind = os.environ.get("NEO_TTS_DISTRIBUTION_KIND", "").strip().lower()
-    if distribution_kind in {"portable", "installed"}:
-        return False
+    # S4-A2.5：PyTorch 原生 G2PW 已在全环境（开发/portable/installed）默认恢复启用
     return True
 
 

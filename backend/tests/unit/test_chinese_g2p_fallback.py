@@ -37,12 +37,19 @@ def test_clean_text_falls_back_to_pypinyin_when_g2pw_init_fails(monkeypatch):
     assert len(norm_text) == len(word2ph)
 
 
-def test_clean_text_skips_g2pw_import_in_packaged_runtime(monkeypatch):
+def test_clean_text_enables_g2pw_in_packaged_runtime_and_allows_explicit_disable(monkeypatch):
     project_root = Path(__file__).resolve().parents[3]
     gpt_sovits_root = str(project_root / "GPT_SoVITS")
     monkeypatch.syspath_prepend(gpt_sovits_root)
     monkeypatch.setenv("NEO_TTS_DISTRIBUTION_KIND", "portable")
+    monkeypatch.delenv("is_g2pw", raising=False)
 
+    monkeypatch.delitem(sys.modules, "text.chinese2", raising=False)
+    chinese2 = importlib.import_module("text.chinese2")
+    assert chinese2.is_g2pw is True
+
+    # 显式 is_g2pw=false 仍可作为紧急降级开关回退 pypinyin
+    monkeypatch.setenv("is_g2pw", "false")
     monkeypatch.delitem(sys.modules, "text.chinese2", raising=False)
     monkeypatch.delitem(sys.modules, "text.g2pw", raising=False)
 

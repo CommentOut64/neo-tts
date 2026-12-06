@@ -8,7 +8,7 @@ from pypinyin.core import Pinyin, Style
 from pypinyin.seg.simpleseg import simple_seg
 from pypinyin.converter import UltimateConverter
 from pypinyin.contrib.tone_convert import to_tone
-from .onnx_api import G2PWOnnxConverter
+from .torch_model import G2PWTorchConverter
 
 current_file_path = os.path.dirname(__file__)
 CACHE_PATH = os.path.join(current_file_path, "polyphonic.pickle")
@@ -26,14 +26,20 @@ class G2PWPinyin(Pinyin):
         neutral_tone_with_five=False,
         tone_sandhi=False,
         providers=None,
-        local_files_only=False,
+        local_files_only=True,
+        device=None,
+        dtype=None,
+        batch_chunk_size=32,
         **kwargs,
     ):
-        self._g2pw = G2PWOnnxConverter(
+        self._g2pw = G2PWTorchConverter(
             model_dir=model_dir,
             style="pinyin",
             model_source=model_source,
             enable_non_tradional_chinese=enable_non_tradional_chinese,
+            device=device,
+            dtype=dtype,
+            batch_chunk_size=batch_chunk_size,
             providers=providers,
             local_files_only=local_files_only,
         )
@@ -43,6 +49,17 @@ class G2PWPinyin(Pinyin):
             neutral_tone_with_five=neutral_tone_with_five,
             tone_sandhi=tone_sandhi,
         )
+
+    @property
+    def device(self):
+        return self._g2pw.device
+
+    @property
+    def dtype(self):
+        return self._g2pw.dtype
+
+    def close(self):
+        self._g2pw.close()
 
     def get_seg(self, **kwargs):
         return simple_seg
