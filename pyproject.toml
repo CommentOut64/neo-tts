@@ -8,13 +8,6 @@ dependencies = [
     "torch==2.7.1",
     "torchaudio==2.7.1",
 
-    # === 推理加速（迁移期 legacy baseline，后续下线）===
-    "onnx",
-    "onnxruntime-gpu; platform_machine == 'x86_64' or platform_machine == 'AMD64'",
-    "onnxruntime; platform_machine == 'aarch64' or platform_machine == 'arm64'",
-    "onnxsim==0.4.28",
-    "onnxconverter-common",
-
     # === 音频处理 ===
     "librosa==0.10.2",
     "soundfile",
