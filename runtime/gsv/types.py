@@ -250,9 +250,6 @@ class SegmentRequest:
     text: str
     language: str = "auto"
     render_version: int = 1
-    terminal_raw: str = ""
-    terminal_closer_suffix: str = ""
-    terminal_source: str = "synthetic"
     language_resolution: LanguageResolution | None = None
 
 

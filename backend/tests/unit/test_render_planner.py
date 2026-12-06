@@ -85,8 +85,7 @@ def test_for_segment_update_targets_changed_segment_neighbor_edges_and_blocks():
     planner = _planner()
     before_segments = [_segment("seg-1", 1), _segment("seg-2", 2), _segment("seg-3", 3)]
     after_segments = [segment.model_copy(deep=True) for segment in before_segments]
-    after_segments[1].stem = "第二句已修改"
-    after_segments[1].terminal_raw = "。"
+    after_segments[1].text = "第二句已修改。"
     after_segments[1].render_version = 2
     after_segments[1].render_asset_id = None
     after_segments[1].assembled_audio_span = None
@@ -110,8 +109,7 @@ def test_for_segment_update_with_small_blocks_targets_only_affected_block_ids():
     planner = _planner_with_two_segment_blocks()
     before_segments = [_segment("seg-1", 1), _segment("seg-2", 2), _segment("seg-3", 3)]
     after_segments = [segment.model_copy(deep=True) for segment in before_segments]
-    after_segments[0].stem = "第一句已修改"
-    after_segments[0].terminal_raw = "。"
+    after_segments[0].text = "第一句已修改。"
     after_segments[0].render_version = 2
     after_segments[0].render_asset_id = None
     after_segments[0].assembled_audio_span = None

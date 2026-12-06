@@ -222,7 +222,7 @@ def test_segment_and_edge_response_types_reuse_domain_fields():
         segment_id="seg-1",
         document_id="doc-1",
         order_key=1,
-        stem="你好",
+        text="你好",
         text_language="zh",
     )
     edge = EditableEdgeResponse(
@@ -233,10 +233,8 @@ def test_segment_and_edge_response_types_reuse_domain_fields():
     )
 
     assert segment.segment_kind == "speech"
-    assert segment.display_text == "你好。"
-    assert segment.terminal_raw == ""
-    assert segment.terminal_closer_suffix == ""
-    assert segment.terminal_source == "synthetic"
+    assert segment.text == "你好"
+    assert segment.display_text == "你好"
     assert segment.detected_language == "unknown"
     assert segment.inference_exclusion_reason == "language_unresolved"
     assert edge.pause_duration_seconds == 0.3
@@ -244,7 +242,7 @@ def test_segment_and_edge_response_types_reuse_domain_fields():
     assert edge.boundary_strategy_locked is False
 
 
-def test_segment_and_snapshot_schema_only_accept_structured_text_fields():
+def test_segment_and_snapshot_schema_upgrades_legacy_fields_to_text():
     segment = EditableSegmentResponse(
         segment_id="seg-1",
         document_id="doc-1",
@@ -264,8 +262,10 @@ def test_segment_and_snapshot_schema_only_accept_structured_text_fields():
         edges=[],
     )
 
-    assert segment.stem == "你好"
+    assert segment.text == '你好？！」'
     assert segment.display_text == '你好？！」'
+    assert "stem" not in segment.model_dump()
+    assert "terminal_raw" not in segment.model_dump()
     assert "raw_text" not in segment.model_dump()
     assert "normalized_text" not in segment.model_dump()
     assert "raw_text" not in snapshot.model_dump()

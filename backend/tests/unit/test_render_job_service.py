@@ -547,7 +547,7 @@ def test_run_initialize_job_supports_english_period_in_zh_period_segment_boundar
     assert snapshot.total_edge_count == 1
 
 
-def test_run_initialize_job_segments_initialized_event_includes_terminal_capsule_fields(tmp_path):
+def test_run_initialize_job_segments_initialized_event_includes_flattened_text_fields(tmp_path):
     service = _build_service(tmp_path)
     accepted = service.create_initialize_job(
         InitializeEditSessionRequest(
@@ -564,12 +564,9 @@ def test_run_initialize_job_segments_initialized_event_includes_terminal_capsule
         {
             "segment_id": payload["segments"][0]["segment_id"],
             "order_key": 1,
-            "stem": "第一句",
+            "text": "第一句？！",
             "display_text": "第一句？！",
             "text_language": "auto",
-            "terminal_raw": "？！",
-            "terminal_closer_suffix": "",
-            "terminal_source": "original",
             "detected_language": "zh",
             "inference_exclusion_reason": "none",
             "render_status": "pending",
@@ -577,12 +574,9 @@ def test_run_initialize_job_segments_initialized_event_includes_terminal_capsule
         {
             "segment_id": payload["segments"][1]["segment_id"],
             "order_key": 2,
-            "stem": "第二句",
-            "display_text": '第二句。”',
+            "text": '第二句”',
+            "display_text": '第二句”',
             "text_language": "auto",
-            "terminal_raw": "",
-            "terminal_closer_suffix": "”",
-            "terminal_source": "synthetic",
             "detected_language": "zh",
             "inference_exclusion_reason": "none",
             "render_status": "pending",
@@ -590,7 +584,7 @@ def test_run_initialize_job_segments_initialized_event_includes_terminal_capsule
     ]
 
 
-def test_get_standardization_preview_response_paginates_and_returns_structured_preview_fields(tmp_path):
+def test_get_standardization_preview_response_paginates_and_returns_flattened_preview_fields(tmp_path):
     service = _build_service(tmp_path)
 
     response = service.get_standardization_preview_response(
@@ -607,19 +601,16 @@ def test_get_standardization_preview_response_paginates_and_returns_structured_p
     assert response.resolved_document_language == "mixed"
     assert response.language_detection_source == "auto"
     assert [segment.order_key for segment in response.segments] == [1, 2]
-    assert response.segments[0].stem == "第一句"
-    assert response.segments[0].display_text == "第一句？！"
-    assert response.segments[0].terminal_raw == "？！"
+    assert response.segments[0].text == "第一句？！"
     assert response.segments[0].detected_language == "zh"
     assert response.segments[0].inference_exclusion_reason == "none"
-    assert response.segments[1].stem == "Second sentence"
-    assert response.segments[1].display_text == "Second sentence!"
+    assert response.segments[1].text == "Second sentence!"
     assert response.segments[1].detected_language == "en"
     assert response.segments[1].inference_exclusion_reason == "none"
     assert not hasattr(response.segments[0], "canonical_text")
 
 
-def test_get_standardization_preview_response_light_stage_keeps_display_text_without_language_meta(tmp_path):
+def test_get_standardization_preview_response_light_stage_keeps_text_without_language_meta(tmp_path):
     service = _build_service(tmp_path)
 
     response = service.get_standardization_preview_response(
@@ -631,14 +622,10 @@ def test_get_standardization_preview_response_light_stage_keeps_display_text_wit
     )
 
     assert response.analysis_stage == "light"
-    assert response.segments[0].stem == "第一句"
-    assert response.segments[0].display_text == "第一句？！"
-    assert response.segments[0].terminal_raw == "？！"
+    assert response.segments[0].text == "第一句？！"
     assert response.segments[0].detected_language is None
     assert response.segments[0].inference_exclusion_reason is None
-    assert response.segments[1].stem == "第三句"
-    assert response.segments[1].display_text == "第三句。”"
-    assert response.segments[1].terminal_closer_suffix == "”"
+    assert response.segments[1].text == '第三句”'
 
 
 def test_run_initialize_job_marks_job_failed_when_render_raises(tmp_path):
@@ -1338,7 +1325,7 @@ def test_create_update_segment_job_preserves_planner_metadata_for_queued_edit_jo
     assert queued_job.change_reason == "segment_update"
 
 
-def test_run_initialize_job_persists_structured_segment_text_fields_without_legacy_raw_or_normalized_text(tmp_path):
+def test_run_initialize_job_persists_flattened_segment_text_without_legacy_raw_or_normalized_text(tmp_path):
     service = _build_service(tmp_path)
     accepted = service.create_initialize_job(
         InitializeEditSessionRequest(
@@ -1350,8 +1337,8 @@ def test_run_initialize_job_persists_structured_segment_text_fields_without_lega
     service.run_initialize_job(accepted.job.job_id)
     snapshot = service.get_head_snapshot()
 
-    assert [segment.stem for segment in snapshot.segments] == ["第一句", "第二句"]
-    assert [segment.display_text for segment in snapshot.segments] == ['第一句？！', '第二句。”']
+    assert [segment.text for segment in snapshot.segments] == ["第一句？！", "第二句”"]
+    assert [segment.display_text for segment in snapshot.segments] == ["第一句？！", "第二句”"]
     assert not hasattr(snapshot.segments[0], "raw_text")
     assert not hasattr(snapshot.segments[0], "normalized_text")
 

@@ -17,12 +17,8 @@ from backend.app.inference.editable_types import (
     fingerprint_inference_config,
 )
 from backend.app.inference.progress_policy import build_segment_progress
-from backend.app.inference.text_processing import (
-    ensure_sentence_end,
-    split_text_segments_official,
-)
 from backend.app.inference.types import InferenceCancelledError
-from backend.app.text.segment_standardizer import build_segment_render_text
+from backend.app.text.text_pipeline import prepare_render_text, split_text
 from runtime.gsv import (
     BoundaryRequest,
     Control,
@@ -180,18 +176,9 @@ class GSVRuntimeEngineAdapter:
             text_language = "auto"
         request = SegmentRequest(
             segment_id=segment.segment_id,
-            text=build_segment_render_text(
-                stem=segment.stem,
-                text_language=text_language,
-                terminal_raw=segment.terminal_raw,
-                terminal_closer_suffix=segment.terminal_closer_suffix,
-                terminal_source=segment.terminal_source,
-            ),
+            text=prepare_render_text(segment.text, text_language),
             language=text_language,
             render_version=segment.render_version,
-            terminal_raw=segment.terminal_raw,
-            terminal_closer_suffix=segment.terminal_closer_suffix,
-            terminal_source=segment.terminal_source,
             language_resolution=getattr(segment, "language_resolution", None),
         )
         result = self._runtime_call(
@@ -273,7 +260,7 @@ class GSVRuntimeEngineAdapter:
         observer = _RuntimeObserver()
         try:
             check_cancelled(control, "synthesis.start")
-            segments = split_text_segments_official(text, text_split_method=text_split_method)
+            segments = split_text(text)
             if not segments:
                 return
             known_extra = {k: v for k, v in kwargs.items() if k not in {"style_ref_audio", "style_ref_text", "style_ref_lang"}}
@@ -308,7 +295,7 @@ class GSVRuntimeEngineAdapter:
                 check_cancelled(control, "semantic.start")
                 if callable(progress_callback):
                     progress_callback({"status": "inferencing", "progress": build_segment_progress(completed_segments=index, total_segments=len(segments)), "current_segment": index, "total_segments": len(segments), "message": f"Processing segment {index + 1}/{len(segments)}."})
-                result = self._runtime.render_segment(self._lease, SegmentRequest(f"synthesis-{index}", ensure_sentence_end(segment, text_lang), text_lang), reference, config, control, observer)
+                result = self._runtime.render_segment(self._lease, SegmentRequest(f"synthesis-{index}", prepare_render_text(segment, text_lang), text_lang), reference, config, control, observer)
                 chunks.append(np.asarray(result.audio, dtype=np.float32))
                 if pause_length > 0:
                     chunks.append(np.zeros(int(result.sample_rate * pause_length), dtype=np.float32))
@@ -378,7 +365,7 @@ class GSVRuntimeEngineAdapter:
         speaker_path = self._reference_path_resolver(context.reference_audio_path)
         speaker = ReferenceRequest(
             speaker_path,
-            ensure_sentence_end(context.reference_text, context.reference_language),
+            prepare_render_text(context.reference_text, context.reference_language),
             context.reference_language,
             identity=context.reference_identity,
             content_revision=content_sha256(speaker_path),

@@ -456,7 +456,7 @@ def test_open_project_installs_formal_state_into_active_edit_repository(tmp_path
     assert active is not None
     assert active.document_id == "p1"
     assert active.initialize_request is not None
-    assert active.initialize_request.raw_text == "hello。"
+    assert active.initialize_request.raw_text == "hello"
     installed = repository.get_snapshot(active.head_snapshot_id or "")
     assert installed is not None
     assert installed.segments[0].segment_id == "seg1"

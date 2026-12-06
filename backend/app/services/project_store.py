@@ -121,6 +121,9 @@ def _extract_segment_preview_text(raw_text_json: Any) -> str:
             return ""
     if not isinstance(data, dict):
         return ""
+    text = data.get("text")
+    if isinstance(text, str) and text.strip():
+        return " ".join(text.split())
     stem = data.get("stem")
     if isinstance(stem, str):
         terminal_raw = data.get("terminal_raw") if isinstance(data.get("terminal_raw"), str) else ""
@@ -130,7 +133,7 @@ def _extract_segment_preview_text(raw_text_json: Any) -> str:
             else ""
         )
         return " ".join(f"{stem}{terminal_raw}{closer}".split())
-    for key in ("display_text", "raw_text", "text", "value"):
+    for key in ("display_text", "raw_text", "value"):
         val = data.get(key)
         if isinstance(val, str) and val.strip():
             return " ".join(val.split())

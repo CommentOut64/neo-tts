@@ -5,7 +5,6 @@ from pathlib import Path
 
 from backend.app.repositories.edit_session_repository import EditSessionRepository
 from backend.app.schemas.edit_session import ActiveDocumentState, DocumentSnapshot, EditableEdge, EditableSegment, RenderJobRecord
-from backend.app.text.terminal_capsule import parse_terminal_capsule
 
 
 def _build_repository(db_file: Path) -> EditSessionRepository:
@@ -24,18 +23,14 @@ def _segment(
     render_asset_id: str | None = None,
     render_version: int = 0,
 ) -> EditableSegment:
-    state = parse_terminal_capsule(raw_text)
     return EditableSegment(
         segment_id=segment_id,
         document_id="doc-1",
         order_key=order_key,
         previous_segment_id=previous_segment_id,
         next_segment_id=next_segment_id,
-        stem=state.stem,
+        text=raw_text,
         text_language="zh",
-        terminal_raw=state.terminal_raw,
-        terminal_closer_suffix=state.terminal_closer_suffix,
-        terminal_source=state.terminal_source,
         render_asset_id=render_asset_id,
         render_version=render_version,
     )
@@ -136,11 +131,8 @@ def test_repository_saves_snapshot_and_lists_segments_and_edges_with_cursor(tmp_
 
     assert loaded_snapshot is not None
     assert loaded_snapshot.snapshot_id == "snap-1"
-    assert loaded_snapshot.segments[0].stem == "甲"
+    assert loaded_snapshot.segments[0].text == "甲？」"
     assert loaded_snapshot.segments[0].display_text == "甲？」"
-    assert loaded_snapshot.segments[0].terminal_raw == "？"
-    assert loaded_snapshot.segments[0].terminal_closer_suffix == "」"
-    assert loaded_snapshot.segments[0].terminal_source == "original"
     assert not hasattr(loaded_snapshot, "raw_text")
     assert not hasattr(loaded_snapshot, "normalized_text")
     assert [segment.segment_id for segment in first_page_segments] == ["seg-1", "seg-2"]
@@ -588,7 +580,7 @@ def test_repository_upgrades_legacy_render_profile_reference_fields_on_read(tmp_
     loaded = repository.get_snapshot("snap-legacy")
 
     assert loaded is not None
-    assert loaded.segments[0].stem == "第一句"
+    assert loaded.segments[0].text == "第一句。"
     assert loaded.segments[0].display_text == "第一句。"
     assert not hasattr(loaded, "raw_text")
     assert not hasattr(loaded, "normalized_text")

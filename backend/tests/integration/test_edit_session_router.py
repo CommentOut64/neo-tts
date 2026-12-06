@@ -33,7 +33,6 @@ from backend.app.schemas.edit_session import (
 )
 from backend.app.services.edit_asset_store import EditAssetStore
 from backend.app.services import render_job_service as render_job_service_module
-from backend.app.text.segment_standardizer import build_segment_display_text
 
 
 class FakeEditableInferenceBackend:
@@ -146,13 +145,7 @@ def _export_composition_for_current_snapshot(client: TestClient, *, target_dir: 
 
 
 def _segment_display_text(segment_payload: dict) -> str:
-    return build_segment_display_text(
-        stem=segment_payload["stem"],
-        text_language=segment_payload["text_language"],
-        terminal_raw=segment_payload.get("terminal_raw", ""),
-        terminal_closer_suffix=segment_payload.get("terminal_closer_suffix", ""),
-        terminal_source=segment_payload.get("terminal_source", "synthetic"),
-    )
+    return str(segment_payload.get("text", segment_payload.get("display_text", "")))
 
 
 def _seed_ready_session(app, *, segment_count: int) -> tuple[str, str]:
@@ -813,14 +806,7 @@ def test_edit_session_segment_edge_preview_and_restore_baseline(test_app_setting
 
         patch_segment = client.patch(
             f"/v1/edit-session/segments/{segment_id}",
-            json={
-                "text_patch": {
-                    "stem": "第一句已修改",
-                    "terminal_raw": "。",
-                    "terminal_closer_suffix": "",
-                    "terminal_source": "original",
-                }
-            },
+            json={"text": "第一句已修改。"},
         )
         assert patch_segment.status_code == 202
         _wait_until(lambda: client.get("/v1/edit-session/snapshot").json()["document_version"] == 2)
@@ -878,7 +864,7 @@ def test_edit_session_segment_edge_preview_and_restore_baseline(test_app_setting
         assert restored_snapshot["edges"][0]["pause_duration_seconds"] == 0.3
 
 
-def test_standardization_preview_route_returns_capsules_and_language_summary(test_app_settings):
+def test_standardization_preview_route_returns_text_and_language_summary(test_app_settings):
     app = create_app(settings=test_app_settings)
 
     with TestClient(app) as client:
@@ -898,12 +884,9 @@ def test_standardization_preview_route_returns_capsules_and_language_summary(tes
         assert payload["next_cursor"] == 2
         assert payload["resolved_document_language"] == "mixed"
         assert payload["language_detection_source"] == "auto"
-        assert payload["segments"][0]["stem"] == "第一句"
-        assert payload["segments"][0]["display_text"] == "第一句？！"
-        assert payload["segments"][0]["terminal_raw"] == "？！"
+        assert payload["segments"][0]["text"] == "第一句？！"
         assert payload["segments"][0]["detected_language"] == "zh"
-        assert payload["segments"][1]["stem"] == "Second sentence"
-        assert payload["segments"][1]["display_text"] == "Second sentence!"
+        assert payload["segments"][1]["text"] == "Second sentence!"
         assert payload["segments"][1]["detected_language"] == "en"
         assert payload["segments"][1]["inference_exclusion_reason"] == "none"
         assert "canonical_text" not in payload["segments"][0]

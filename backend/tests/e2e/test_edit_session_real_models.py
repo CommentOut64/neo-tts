@@ -11,30 +11,11 @@ from fastapi.testclient import TestClient
 from backend.app.main import create_app
 from backend.app.inference.editable_types import build_boundary_asset_id
 from backend.app.inference.gsv_runtime_adapter import GSVRuntimeEngineAdapter
-from backend.app.text.segment_standardizer import build_segment_display_text
-from backend.app.text.terminal_capsule import parse_terminal_capsule
 from runtime.gsv.loader import NativeBackend
 
 
 def _segment_display_text(segment: dict) -> str:
-    """Read the current structured segment contract as the legacy raw text value."""
-    return build_segment_display_text(
-        stem=segment["stem"],
-        text_language=segment["text_language"],
-        terminal_raw=segment.get("terminal_raw", ""),
-        terminal_closer_suffix=segment.get("terminal_closer_suffix", ""),
-        terminal_source=segment.get("terminal_source", "synthetic"),
-    )
-
-
-def _segment_text_patch(raw_text: str) -> dict[str, str]:
-    state = parse_terminal_capsule(raw_text)
-    return {
-        "stem": state.stem,
-        "terminal_raw": state.terminal_raw,
-        "terminal_closer_suffix": state.terminal_closer_suffix,
-        "terminal_source": state.terminal_source,
-    }
+    return str(segment.get("text", segment.get("display_text", "")))
 
 
 def _wait_for_terminal_job(client: TestClient, job_id: str, *, timeout: float = 300.0) -> dict:
@@ -225,7 +206,7 @@ def test_real_model_edit_session_flow(real_model_env, real_model_app_settings, d
         patch_segment = client.patch(
             f"/v1/edit-session/segments/{segment_id}",
             json={
-                "text_patch": _segment_text_patch(real_model_env.updated_first_segment_text),
+                "text": real_model_env.updated_first_segment_text,
                 "text_language": real_model_env.text_language,
             },
         )

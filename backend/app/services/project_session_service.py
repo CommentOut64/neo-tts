@@ -1270,10 +1270,7 @@ class ProjectSessionService:
                     "previous_segment_id": segment.previous_segment_id,
                     "next_segment_id": segment.next_segment_id,
                     "segment_kind": segment.segment_kind,
-                    "stem": segment.stem,
-                    "terminal_raw": segment.terminal_raw,
-                    "terminal_closer_suffix": segment.terminal_closer_suffix,
-                    "terminal_source": segment.terminal_source,
+                    "text": segment.text,
                     "text_language": segment.text_language,
                     "detected_language": segment.detected_language,
                     "inference_exclusion_reason": segment.inference_exclusion_reason,
@@ -3461,6 +3458,15 @@ class ProjectSessionService:
             binding = binding if isinstance(binding, dict) else {}
             parameters = parameters if isinstance(parameters, dict) else {}
             status = status if isinstance(status, dict) else {}
+            raw_text = text.get("text")
+            if not isinstance(raw_text, str):
+                if "stem" in text:
+                    stem = str(text.get("stem", ""))
+                    terminal_raw = str(text.get("terminal_raw", ""))
+                    closer = str(text.get("terminal_closer_suffix", ""))
+                    raw_text = f"{stem}{terminal_raw}{closer}"
+                else:
+                    raw_text = str(text.get("value", text.get("raw_text", "")))
             segments.append(
                 EditableSegment(
                     segment_id=str(item["segment_id"]),
@@ -3469,11 +3475,8 @@ class ProjectSessionService:
                     previous_segment_id=text.get("previous_segment_id"),
                     next_segment_id=text.get("next_segment_id"),
                     segment_kind=text.get("segment_kind", "speech"),
-                    stem=str(text.get("stem", text.get("value", ""))),
+                    text=raw_text,
                     text_language=str(text.get("text_language", "auto")),
-                    terminal_raw=str(text.get("terminal_raw", "")),
-                    terminal_closer_suffix=str(text.get("terminal_closer_suffix", "")),
-                    terminal_source="original" if text.get("terminal_source") == "original" else "synthetic",
                     detected_language=text.get("detected_language", "unknown"),
                     inference_exclusion_reason=text.get("inference_exclusion_reason", "language_unresolved"),
                     render_version=int(status.get("render_version", 0)),
@@ -4065,7 +4068,10 @@ class ProjectSessionService:
                     "block_ids", "timeline_manifest_id", "composition_manifest_id", "groups", "render_profiles",
                     "voice_bindings", "default_render_profile_id", "default_voice_binding_id",
                 ) if key in raw} | dict(raw.get("config", {}))
-                if segments and any("stem" in segment or "raw_text" in segment for segment in segments):
+                if segments and any(
+                    "stem" in segment or "raw_text" in segment or isinstance(segment.get("text"), str)
+                    for segment in segments
+                ):
                     # Native repository rows use top-level domain fields, not .neo text/binding JSON.
                     upgrader = EditSessionRepository(db_file=source)
                     domain = dict(raw)

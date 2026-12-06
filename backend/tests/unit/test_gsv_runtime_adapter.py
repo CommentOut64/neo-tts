@@ -111,13 +111,10 @@ def test_render_segment_base_preserves_auto_language_without_detected_override(t
     ))
     segment = SimpleNamespace(
         segment_id="seg-1",
-        stem="你好 hello こんにちは",
+        text="你好 hello こんにちは。",
         text_language="auto",
         detected_language="zh",
         render_version=1,
-        terminal_raw="。",
-        terminal_closer_suffix="",
-        terminal_source="explicit",
     )
     engine.render_segment_base(segment, context)
     req = engine._runtime.render_segment.call_args.args[1]

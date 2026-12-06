@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from backend.app.text.segment_standardizer import build_segment_display_text
+from backend.app.text.text_pipeline import normalize_line_whitespace
 
 
 ResolvedLanguage = Literal["zh", "ja", "en", "mixed", "unknown"]
@@ -164,14 +164,8 @@ class EditableSegment(BaseModel):
     previous_segment_id: str | None = Field(default=None, description="前一个相邻段 ID；若不存在则为 null。")
     next_segment_id: str | None = Field(default=None, description="后一个相邻段 ID；若不存在则为 null。")
     segment_kind: Literal["speech"] = Field(default="speech", description="段类型；当前仅支持 `speech`。")
-    stem: str = Field(description="段的可编辑正文，不包含句尾 terminal capsule。")
+    text: str = Field(description="段的可编辑正文。")
     text_language: str = Field(description="该段文本语言。")
-    terminal_raw: str = Field(default="", description="句尾区域原始强标点簇；synthetic 时为空串。")
-    terminal_closer_suffix: str = Field(default="", description="句尾尾随闭合符串。")
-    terminal_source: Literal["original", "synthetic"] = Field(
-        default="synthetic",
-        description="句尾来源；original 表示源文本自带，synthetic 表示系统自动补齐。",
-    )
     detected_language: ResolvedLanguage = Field(default="unknown", description="标准化阶段解析出的段级语言。")
     inference_exclusion_reason: InferenceExclusionReason = Field(
         default="language_unresolved",
@@ -195,23 +189,43 @@ class EditableSegment(BaseModel):
         description="该段在当前已装配时间线中的 sample 区间；不可用时为 null。",
     )
 
-    @field_validator("stem")
+    @model_validator(mode="before")
     @classmethod
-    def _validate_stem(cls, value: str) -> str:
-        normalized = value.rstrip()
+    def _upgrade_legacy_text_fields(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        if "text" in value and isinstance(value["text"], str):
+            upgraded = dict(value)
+            for legacy_key in ("stem", "terminal_raw", "terminal_closer_suffix", "terminal_source", "raw_text", "normalized_text"):
+                upgraded.pop(legacy_key, None)
+            return upgraded
+
+        upgraded = dict(value)
+        stem = upgraded.pop("stem", None)
+        terminal_raw = upgraded.pop("terminal_raw", "")
+        closer = upgraded.pop("terminal_closer_suffix", "")
+        upgraded.pop("terminal_source", None)
+        raw_text = upgraded.pop("raw_text", None)
+        upgraded.pop("normalized_text", None)
+        if isinstance(stem, str):
+            raw_t = terminal_raw if isinstance(terminal_raw, str) else ""
+            raw_c = closer if isinstance(closer, str) else ""
+            upgraded["text"] = f"{stem}{raw_t}{raw_c}"
+        elif isinstance(raw_text, str):
+            upgraded["text"] = raw_text
+        return upgraded
+
+    @field_validator("text")
+    @classmethod
+    def _validate_text(cls, value: str) -> str:
+        normalized = normalize_line_whitespace(value.replace("\r\n", " ").replace("\r", " ").replace("\n", " "))
         if not normalized:
-            raise ValueError("stem must contain readable speech content.")
+            raise ValueError("text must contain readable speech content.")
         return normalized
 
     @property
     def display_text(self) -> str:
-        return build_segment_display_text(
-            stem=self.stem,
-            text_language=self.text_language,
-            terminal_raw=self.terminal_raw,
-            terminal_closer_suffix=self.terminal_closer_suffix,
-            terminal_source=self.terminal_source,
-        )
+        return self.text
 
 
 class EditableSegmentResponse(EditableSegment):
@@ -314,15 +328,17 @@ class AppendSegmentsRequest(BaseModel):
 
 
 class SegmentTextPatch(BaseModel):
-    stem: str | None = Field(default=None, description="新的段正文 stem。")
-    terminal_raw: str | None = Field(default=None, description="新的原始强标点簇。")
-    terminal_closer_suffix: str | None = Field(default=None, description="新的尾随闭合符串。")
-    terminal_source: Literal["original", "synthetic"] | None = Field(default=None, description="新的句尾来源。")
+    text: str | None = Field(default=None, description="新的段完整文本。")
+    stem: str | None = Field(default=None, description="兼容字段：新的段正文 stem。")
+    terminal_raw: str | None = Field(default=None, description="兼容字段：新的原始强标点簇。")
+    terminal_closer_suffix: str | None = Field(default=None, description="兼容字段：新的尾随闭合符串。")
+    terminal_source: Literal["original", "synthetic"] | None = Field(default=None, description="兼容字段：新的句尾来源。")
 
     @model_validator(mode="after")
     def _validate_has_patch_fields(self) -> "SegmentTextPatch":
         if (
-            self.stem is None
+            self.text is None
+            and self.stem is None
             and self.terminal_raw is None
             and self.terminal_closer_suffix is None
             and self.terminal_source is None
@@ -332,13 +348,19 @@ class SegmentTextPatch(BaseModel):
 
 
 class UpdateSegmentRequest(BaseModel):
-    text_patch: SegmentTextPatch | None = Field(default=None, description="结构化段文本 patch。")
+    text: str | None = Field(default=None, description="新的段完整文本。")
+    text_patch: SegmentTextPatch | None = Field(default=None, description="兼容旧入口的结构化段文本 patch。")
     text_language: str | None = Field(default=None, description="更新后的文本语言。")
     inference_override: dict[str, Any] | None = Field(default=None, description="兼容旧入口的推理覆盖项。")
 
     @model_validator(mode="after")
     def _validate_has_patch_fields(self) -> "UpdateSegmentRequest":
-        if self.text_patch is None and self.text_language is None and self.inference_override is None:
+        if (
+            self.text is None
+            and self.text_patch is None
+            and self.text_language is None
+            and self.inference_override is None
+        ):
             raise ValueError("At least one segment field must be provided.")
         return self
 
@@ -838,11 +860,7 @@ class StandardizationPreviewRequest(BaseModel):
 
 class StandardizationPreviewSegment(BaseModel):
     order_key: int = Field(description="preview 段顺序。")
-    stem: str = Field(description="段正文 stem。")
-    display_text: str = Field(description="按后端统一规则派生的 preview 展示文本。")
-    terminal_raw: str = Field(description="原始强标点簇；synthetic 时为空串。")
-    terminal_closer_suffix: str = Field(description="尾随闭合符串。")
-    terminal_source: Literal["original", "synthetic"] = Field(description="句尾来源。")
+    text: str = Field(description="切分后的段文本。")
     detected_language: ResolvedLanguage | None = Field(default=None, description="段级语言；未分析时为 null。")
     inference_exclusion_reason: InferenceExclusionReason | None = Field(
         default=None,

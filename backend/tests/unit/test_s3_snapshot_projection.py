@@ -55,5 +55,5 @@ def test_old_projection_without_new_metadata_still_loads_with_original_defaults(
     assert restored.segments[0].assembled_audio_span is None
     assert restored.segments[0].previous_segment_id is None
     assert restored.segments[0].next_segment_id is None
-    assert restored.segments[0].terminal_raw == "！"
+    assert restored.segments[0].text == "第一句！”"
     assert restored.segments[0].voice_binding_id is None

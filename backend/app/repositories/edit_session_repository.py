@@ -22,7 +22,6 @@ from backend.app.services.reference_binding import (
     build_binding_key,
     migrate_legacy_render_profile_payload,
 )
-from backend.app.text.terminal_capsule import parse_terminal_capsule
 
 TERMINAL_JOB_STATUSES = {"paused", "cancelled_partial", "completed", "failed"}
 TERMINAL_EXPORT_JOB_STATUSES = {"completed", "failed"}
@@ -856,14 +855,21 @@ class EditSessionRepository:
         upgraded = dict(payload)
         raw_text = upgraded.pop("raw_text", None)
         upgraded.pop("normalized_text", None)
-        if upgraded.get("stem") is not None or not isinstance(raw_text, str):
+        if "text" in upgraded and isinstance(upgraded["text"], str):
+            for legacy_key in ("stem", "terminal_raw", "terminal_closer_suffix", "terminal_source"):
+                upgraded.pop(legacy_key, None)
             return upgraded
 
-        state = parse_terminal_capsule(raw_text)
-        upgraded["stem"] = state.stem
-        upgraded.setdefault("terminal_raw", state.terminal_raw)
-        upgraded.setdefault("terminal_closer_suffix", state.terminal_closer_suffix)
-        upgraded.setdefault("terminal_source", state.terminal_source)
+        stem = upgraded.pop("stem", None)
+        terminal_raw = upgraded.pop("terminal_raw", "")
+        closer = upgraded.pop("terminal_closer_suffix", "")
+        upgraded.pop("terminal_source", None)
+        if isinstance(stem, str):
+            raw_t = terminal_raw if isinstance(terminal_raw, str) else ""
+            raw_c = closer if isinstance(closer, str) else ""
+            upgraded["text"] = f"{stem}{raw_t}{raw_c}"
+        elif isinstance(raw_text, str):
+            upgraded["text"] = raw_text
         return upgraded
 
     @staticmethod

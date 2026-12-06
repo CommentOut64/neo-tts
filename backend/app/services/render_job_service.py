@@ -37,7 +37,7 @@ from backend.app.inference.runtime_errors import map_runtime_error, record_cance
 from runtime.gsv.diagnostics import cleanup_operation
 from runtime.gsv.errors import error_info, report_failure
 from runtime.gsv import RuntimeFailure
-from backend.app.inference.text_processing import split_text_segments_zh_period
+from backend.app.text.text_pipeline import split_text
 from backend.app.repositories.edit_session_repository import EditSessionRepository
 from backend.app.schemas.edit_session import (
     ActiveDocumentState,
@@ -107,7 +107,6 @@ from backend.app.services.reference_binding import build_binding_key
 from backend.app.services.model_catalog import ModelCatalogService
 from backend.app.text.segment_standardizer import (
     build_standardization_preview,
-    split_text_segments_with_terminal_capsules,
     standardize_segment_text,
     standardize_segment_texts,
 )
@@ -1388,11 +1387,7 @@ class RenderJobService:
             segments=[
                 StandardizationPreviewSegment(
                     order_key=segment.order_key,
-                    stem=segment.stem,
-                    display_text=segment.display_text,
-                    terminal_raw=segment.terminal_raw,
-                    terminal_closer_suffix=segment.terminal_closer_suffix,
-                    terminal_source=segment.terminal_source,
+                    text=segment.text,
                     detected_language=segment.detected_language,
                     inference_exclusion_reason=segment.inference_exclusion_reason,
                     warnings=segment.warnings,
@@ -1575,12 +1570,9 @@ class RenderJobService:
                     {
                         "segment_id": segment.segment_id,
                         "order_key": segment.order_key,
-                        "stem": segment.stem,
-                        "display_text": segment.display_text,
+                        "text": segment.text,
+                        "display_text": segment.text,
                         "text_language": segment.text_language,
-                        "terminal_raw": segment.terminal_raw,
-                        "terminal_closer_suffix": segment.terminal_closer_suffix,
-                        "terminal_source": segment.terminal_source,
                         "detected_language": segment.detected_language,
                         "inference_exclusion_reason": segment.inference_exclusion_reason,
                         "render_status": segment.render_status,
@@ -1669,10 +1661,8 @@ class RenderJobService:
 
     @staticmethod
     def _split_raw_segments(raw_text: str, *, segment_boundary_mode: str) -> list[str]:
-        if segment_boundary_mode == "raw_strong_punctuation":
-            return split_text_segments_with_terminal_capsules(raw_text)
-        if segment_boundary_mode == "zh_period":
-            return split_text_segments_zh_period(raw_text)
+        if segment_boundary_mode in {"raw_strong_punctuation", "zh_period", "default"}:
+            return split_text(raw_text)
         raise ValueError(f"Unsupported segment_boundary_mode '{segment_boundary_mode}'.")
 
     def _start_inference_tracking(self, plan: RenderPlan, *, total_segments: int, message: str) -> None:
@@ -2506,14 +2496,14 @@ class RenderJobService:
                 item_started = time.perf_counter()
                 standardized = standardize_segment_text(raw_text, text_language)
                 render_job_logger.debug(
-                    "event=segment.standardized index={}/{} elapsed_ms={:.2f} detected_language={} inference_exclusion_reason={} raw_len={} normalized_len={}",
+                    "event=segment.standardized index={}/{} elapsed_ms={:.2f} detected_language={} inference_exclusion_reason={} raw_len={} text_len={}",
                     index,
                     len(raw_segments),
                     (time.perf_counter() - item_started) * 1000,
                     standardized.detected_language,
                     standardized.inference_exclusion_reason,
                     len(raw_text),
-                    len(standardized.normalized_text),
+                    len(standardized.text),
                 )
                 standardized_segments.append(standardized)
         for index, standardized in enumerate(standardized_segments, start=1):
@@ -2524,11 +2514,8 @@ class RenderJobService:
                 document_id=document_id,
                 order_key=index,
                 previous_segment_id=previous_segment_id,
-                stem=standardized.stem,
+                text=standardized.text,
                 text_language=text_language,
-                terminal_raw=standardized.terminal_raw,
-                terminal_closer_suffix=standardized.terminal_closer_suffix,
-                terminal_source=standardized.terminal_source,
                 detected_language=standardized.detected_language,
                 inference_exclusion_reason=standardized.inference_exclusion_reason,
                 render_version=1,
