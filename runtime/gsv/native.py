@@ -1,12 +1,15 @@
 """薄编排器：装配 reference / text / semantic / acoustic 四阶段模块，保持 GSVRuntime 外部契约不变。"""
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+
+logger = logging.getLogger("runtime.gsv.native")
 
 from .acoustic import AcousticRunner, split_audio_margins as _split_audio
 from .diagnostics import runtime_entrypoint
@@ -353,6 +356,13 @@ class NativeInferenceBackend:
         rtf = (total_ms / audio_ms) if audio_ms > 0 else 0.0
         dtype_str = str(self.dtype).removeprefix("torch.")
 
+        if semantic_out.stop_reason == "max_len":
+            logger.warning(
+                "segment_id=%s reached semantic max_len (%d tokens); audio may be truncated",
+                request.segment_id,
+                len(semantic_out.tokens),
+            )
+
         # 4. 发射单行段级汇总诊断（供主日志 INFO 仅输出 1 行汇总）
         emit(
             observer,
@@ -371,12 +381,24 @@ class NativeInferenceBackend:
                     "tokens": str(len(semantic_out.tokens)),
                     "tok_s": f"{semantic_out.timings.get('tok_s', 0.0):.1f}",
                     "stop": semantic_out.stop_reason,
+                    "eos_trigger": semantic_out.eos_trigger or "none",
+                    "argmax_eos_steps": str(semantic_out.argmax_eos_steps),
                     "sovits_ms": f"{acoustic_out.timings.get('sovits_ms', 0.0):.1f}",
                     "audio_ms": f"{audio_ms:.0f}",
                     "rtf": f"{rtf:.3f}",
                     "total_ms": f"{total_ms:.1f}",
                 },
             ),
+        )
+
+        merged_trace = dict(acoustic_out.trace or {})
+        merged_trace.update(
+            {
+                "semantic_stop_reason": semantic_out.stop_reason,
+                "semantic_eos_trigger": semantic_out.eos_trigger,
+                "semantic_argmax_eos_steps": semantic_out.argmax_eos_steps,
+                "semantic_truncated_at_max_len": semantic_out.stop_reason == "max_len",
+            }
         )
 
         return SimpleNamespace(
@@ -387,7 +409,7 @@ class NativeInferenceBackend:
             phone_ids=list(text_out.phones),
             semantic_tokens=list(semantic_out.tokens),
             edit_context=acoustic_out.edit_context,
-            trace=acoustic_out.trace,
+            trace=merged_trace,
         )
 
     def render_boundary(self, request, left, right, features, config, control=None, observer=None):

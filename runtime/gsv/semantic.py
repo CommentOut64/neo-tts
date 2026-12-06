@@ -101,6 +101,8 @@ class SemanticOutput:
     stop_reason: str
     timings: dict[str, float] = field(default_factory=dict)
     mode: str = "dynamic_kv"
+    eos_trigger: str | None = None
+    argmax_eos_steps: int = 0
 
 
 def apply_repetition_penalty_masked(
@@ -214,6 +216,9 @@ class SemanticRunner:
 
             cur_y_len = prefix_len
             stop_reason = "max_len"
+            eos_trigger: str | None = None
+            argmax_eos_steps = 0
+            consecutive_argmax_eos = 0
             t_decode = time.perf_counter()
 
             for idx in range(effective_max_steps):
@@ -250,10 +255,21 @@ class SemanticRunner:
                     stop_reason = "early_stop"
                     break
 
-                if idx >= 11 and (torch.argmax(logits, dim=-1)[0] == model.EOS or samples_long[0, 0] == model.EOS):
-                    stop_reason = "eos"
-                    cur_y_len -= 1
-                    break
+                if idx >= 11:
+                    is_sampled_eos = bool(samples_long[0, 0] == model.EOS)
+                    is_argmax_eos = bool(torch.argmax(logits, dim=-1)[0] == model.EOS)
+                    if is_argmax_eos:
+                        argmax_eos_steps += 1
+                        consecutive_argmax_eos += 1
+                    else:
+                        consecutive_argmax_eos = 0
+
+                    # 实际采样到 EOS 立即结束；仅 argmax 为 EOS 时需连续 2 步才结束，防止单步 logit 尖峰误腰斩
+                    if is_sampled_eos or consecutive_argmax_eos >= 2:
+                        stop_reason = "eos"
+                        eos_trigger = "sampled" if is_sampled_eos else "argmax_consecutive"
+                        cur_y_len -= 1
+                        break
 
                 if idx == effective_max_steps - 1:
                     stop_reason = "max_len"
@@ -281,6 +297,8 @@ class SemanticRunner:
                     "total_ms": round(total_ms, 3),
                 },
                 mode=f"cuda_graph_{bucket_len}",
+                eos_trigger=eos_trigger,
+                argmax_eos_steps=argmax_eos_steps,
             )
         finally:
             del y_buf, seen_mask, xy_dec
@@ -436,6 +454,9 @@ class SemanticRunner:
 
             cur_y_len = prefix_len
             stop_reason = "max_len"
+            eos_trigger: str | None = None
+            argmax_eos_steps = 0
+            consecutive_argmax_eos = 0
             t_decode = time.perf_counter()
 
             for idx in range(effective_max_steps):
@@ -479,10 +500,20 @@ class SemanticRunner:
                     stop_reason = "early_stop"
                     break
 
-                if idx >= 11 and (torch.argmax(logits, dim=-1)[0] == model.EOS or samples_long[0, 0] == model.EOS):
-                    stop_reason = "eos"
-                    cur_y_len -= 1
-                    break
+                if idx >= 11:
+                    is_sampled_eos = bool(samples_long[0, 0] == model.EOS)
+                    is_argmax_eos = bool(torch.argmax(logits, dim=-1)[0] == model.EOS)
+                    if is_argmax_eos:
+                        argmax_eos_steps += 1
+                        consecutive_argmax_eos += 1
+                    else:
+                        consecutive_argmax_eos = 0
+
+                    if is_sampled_eos or consecutive_argmax_eos >= 2:
+                        stop_reason = "eos"
+                        eos_trigger = "sampled" if is_sampled_eos else "argmax_consecutive"
+                        cur_y_len -= 1
+                        break
 
                 if idx == effective_max_steps - 1:
                     stop_reason = "max_len"
@@ -510,6 +541,8 @@ class SemanticRunner:
                     "total_ms": round(total_ms, 3),
                 },
                 mode="static_kv",
+                eos_trigger=eos_trigger,
+                argmax_eos_steps=argmax_eos_steps,
             )
         finally:
             del k_cache, v_cache, y_buf, seen_mask, xy_dec
@@ -549,6 +582,9 @@ class SemanticRunner:
             prefill_ms = (time.perf_counter() - t_prefill) * 1000.0
 
             stop_reason = "max_len"
+            eos_trigger: str | None = None
+            argmax_eos_steps = 0
+            consecutive_argmax_eos = 0
             t_decode = time.perf_counter()
             max_steps = min(self.max_steps, max(1, _MAX_POSITION_EMBEDDING_LEN - prefix_len))
             for idx in range(max_steps):
@@ -584,10 +620,20 @@ class SemanticRunner:
                     stop_reason = "early_stop"
                     break
 
-                if idx >= 11 and (torch.argmax(logits, dim=-1)[0] == model.EOS or samples[0, 0] == model.EOS):
-                    stop_reason = "eos"
-                    y = y[:, :-1]
-                    break
+                if idx >= 11:
+                    is_sampled_eos = bool(samples[0, 0] == model.EOS)
+                    is_argmax_eos = bool(torch.argmax(logits, dim=-1)[0] == model.EOS)
+                    if is_argmax_eos:
+                        argmax_eos_steps += 1
+                        consecutive_argmax_eos += 1
+                    else:
+                        consecutive_argmax_eos = 0
+
+                    if is_sampled_eos or consecutive_argmax_eos >= 2:
+                        stop_reason = "eos"
+                        eos_trigger = "sampled" if is_sampled_eos else "argmax_consecutive"
+                        y = y[:, :-1]
+                        break
 
                 if idx == max_steps - 1:
                     stop_reason = "max_len"
@@ -614,6 +660,8 @@ class SemanticRunner:
                     "total_ms": round(total_ms, 3),
                 },
                 mode="dynamic_kv",
+                eos_trigger=eos_trigger,
+                argmax_eos_steps=argmax_eos_steps,
             )
         finally:
             del k_cache, v_cache, y, xy_dec
