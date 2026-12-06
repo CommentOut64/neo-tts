@@ -257,11 +257,7 @@ export interface StandardizationPreviewRequest {
 
 export interface StandardizationPreviewSegment {
   order_key: number
-  stem: string
-  display_text: string
-  terminal_raw: string
-  terminal_closer_suffix: string
-  terminal_source: 'original' | 'synthetic'
+  text: string
   detected_language: ResolvedLanguage | null
   inference_exclusion_reason: InferenceExclusionReason | null
   warnings: string[]

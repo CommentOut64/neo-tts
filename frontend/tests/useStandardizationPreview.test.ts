@@ -18,11 +18,7 @@ describe("useStandardizationPreview", () => {
       segments: [
         {
           order_key: 1,
-          stem: "第一句",
-          display_text: "第一句。",
-          terminal_raw: "。",
-          terminal_closer_suffix: "",
-          terminal_source: "original",
+          text: "第一句。",
           detected_language: "zh",
           inference_exclusion_reason: "none",
           warnings: [],
@@ -51,8 +47,7 @@ describe("useStandardizationPreview", () => {
     expect(requestStandardizationPreview).toHaveBeenCalledTimes(1);
     expect(requestStandardizationPreview.mock.calls[0]?.[0]?.text_language).toBe("auto");
     expect(preview.totalSegments.value).toBe(1);
-    expect(preview.segments.value[0]?.stem).toBe("第一句");
-    expect(preview.segments.value[0]?.display_text).toBe("第一句。");
+    expect(preview.segments.value[0]?.text).toBe("第一句。");
     expect(preview.segments.value[0]).not.toHaveProperty("canonical_text");
   });
 
@@ -74,11 +69,7 @@ describe("useStandardizationPreview", () => {
               segments: [
                 {
                   order_key: 1,
-                  stem: "旧结果",
-                  display_text: "旧结果。",
-                  terminal_raw: "",
-                  terminal_closer_suffix: "",
-                  terminal_source: "synthetic",
+                  text: "旧结果。",
                   detected_language: "zh",
                   inference_exclusion_reason: "none",
                   warnings: [],
@@ -99,11 +90,7 @@ describe("useStandardizationPreview", () => {
         segments: [
           {
             order_key: 1,
-            stem: "新结果",
-            display_text: "新结果。",
-            terminal_raw: "",
-            terminal_closer_suffix: "",
-            terminal_source: "synthetic",
+            text: "新结果。",
             detected_language: "zh",
             inference_exclusion_reason: "none",
             warnings: [],
@@ -138,7 +125,7 @@ describe("useStandardizationPreview", () => {
     await Promise.resolve();
 
     expect(requestStandardizationPreview).toHaveBeenCalledTimes(2);
-    expect(preview.segments.value[0]?.display_text).toBe("新结果。");
+    expect(preview.segments.value[0]?.text).toBe("新结果。");
   });
 
   it("uses light preview first and appends later pages for very large text", async () => {
@@ -155,11 +142,7 @@ describe("useStandardizationPreview", () => {
         segments: [
           {
             order_key: 1,
-            stem: "首段",
-            display_text: "首段。",
-            terminal_raw: "",
-            terminal_closer_suffix: "",
-            terminal_source: "synthetic",
+            text: "首段。",
             detected_language: null,
             inference_exclusion_reason: null,
             warnings: [],
@@ -177,11 +160,7 @@ describe("useStandardizationPreview", () => {
         segments: [
           {
             order_key: 81,
-            stem: "末段",
-            display_text: "末段。",
-            terminal_raw: "",
-            terminal_closer_suffix: "",
-            terminal_source: "synthetic",
+            text: "末段。",
             detected_language: null,
             inference_exclusion_reason: null,
             warnings: [],

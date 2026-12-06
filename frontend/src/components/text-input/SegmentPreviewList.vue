@@ -50,7 +50,7 @@ const props = defineProps<{
         class="text-[13px] text-foreground bg-muted/30 px-3 py-2.5 rounded leading-relaxed whitespace-nowrap border border-border/30 hover:border-border/60 transition-colors w-max min-w-full"
       >
         <span class="inline-block text-[10px] text-muted-fg/50 mr-2 select-none">{{ seg.order_key }}.</span>
-        {{ seg.display_text }}
+        {{ seg.text }}
       </div>
       <div v-if="errorMessage && props.segments.length > 0" class="text-xs text-danger px-1">
         {{ errorMessage }}
