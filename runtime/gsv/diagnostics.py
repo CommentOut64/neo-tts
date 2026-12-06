@@ -296,6 +296,50 @@ def _cause_chain(exc: BaseException) -> list[dict]:
     return result
 
 
+_MAX_EXCEPTION_FILE_BYTES = 5 * 1024 * 1024  # 单文件 ≤ 5 MB
+_MAX_EXCEPTION_FILES = 10  # 最多保留 10 个文件
+_MAX_EXCEPTION_AGE_SECONDS = 14 * 24 * 3600  # 最多保留 14 天
+
+
+def _rotate_and_prune_exception_logs(directory: Path, active_path: Path, incoming_bytes: int) -> None:
+    """当当前 .jsonl 超过大小上限时轮转，并按文件数量与保留天数清理旧日志。"""
+    if active_path.exists():
+        try:
+            current_size = active_path.stat().st_size
+        except OSError:
+            current_size = 0
+        if current_size > 0 and current_size + incoming_bytes > _MAX_EXCEPTION_FILE_BYTES:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
+            rotated = directory / f"runtime-{os.getpid()}-{stamp}.jsonl"
+            try:
+                active_path.replace(rotated)
+            except OSError:
+                pass
+
+    now = time.time()
+    files = sorted(
+        directory.glob("runtime-*.jsonl"),
+        key=lambda item: item.stat().st_mtime if item.exists() else 0.0,
+        reverse=True,
+    )
+    kept: list[Path] = []
+    for item in files:
+        if item == active_path:
+            kept.append(item)
+            continue
+        try:
+            age = now - item.stat().st_mtime
+        except OSError:
+            continue
+        if age > _MAX_EXCEPTION_AGE_SECONDS or len(kept) >= _MAX_EXCEPTION_FILES:
+            try:
+                item.unlink(missing_ok=True)
+            except OSError:
+                pass
+        else:
+            kept.append(item)
+
+
 def _write_exception(record: dict) -> None:
     directory = _exception_directory
     if directory is None:
@@ -306,6 +350,7 @@ def _write_exception(record: dict) -> None:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         _restrict_log_access(directory, directory=True)
         path = directory / f"runtime-{os.getpid()}.jsonl"
+        _rotate_and_prune_exception_logs(directory, path, len(payload))
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(descriptor, "ab") as stream:
             _restrict_log_access(path)
@@ -367,11 +412,16 @@ def _flush_failures(state: RequestDiagnostics) -> None:
                 # Logging cannot replace the user's original model/render failure.
                 _logger.warning("Runtime exception file could not be written.")
             level = getattr(logging, failure.info.severity.upper(), logging.ERROR)
+            last_elapsed = next(
+                (event.details.get("elapsed_ms") for event in reversed(state.collector.events()) if event.details.get("elapsed_ms")),
+                "0.0",
+            )
             _logger.log(
-                level, "Runtime failed code=%s phase=%s checkpoint=%s request_id=%s job_id=%s segment_id=%s edge_id=%s model_revision=%s attempt=%s cleanup=%s",
+                level,
+                "event=stage.failed code=%s phase=%s checkpoint=%s request_id=%s job_id=%s segment_id=%s edge_id=%s elapsed_ms=%s model_revision=%s attempt=%s cleanup=%s",
                 failure.info.error_code, failure.info.phase.value, failure.info.checkpoint,
                 failure.info.request_id, failure.info.job_id, failure.info.segment_id, failure.info.edge_id,
-                failure.info.model_revision, failure.info.attempt, record["cleanup"],
+                last_elapsed, failure.info.model_revision, failure.info.attempt, record["cleanup"],
                 extra={"runtime_failure": record},
             )
             failure._logged = True

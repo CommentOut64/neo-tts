@@ -33,11 +33,27 @@ def _ensure_component(record: dict) -> None:
 _base_logger = logger.patch(_ensure_component)
 
 
+_NOISY_ACCESS_PATH_PREFIXES = (
+    "GET /health ",
+    "GET /v1/edit-session/render-jobs/",
+    "GET /v1/edit-session/snapshot",
+    "GET /v1/edit-session/assets/",
+)
+
+
 def _should_skip_std_logging_record(record: logging.LogRecord) -> bool:
     if record.name != "uvicorn.access":
         return False
+    if record.levelno >= logging.WARNING:
+        return False
     message = record.getMessage()
-    return "GET /health " in message and record.levelno < logging.WARNING
+    # S4-A4 禁噪红线：静音正常 200/206 的心跳、高频轮询与音频 Range 拉取，仅保留 >=400 错误
+    is_ok_status = any(code in message for code in (" 200", " 206", " 304"))
+    if not is_ok_status and "GET /health " not in message:
+        return False
+    if " 206" in message:
+        return True
+    return any(prefix in message for prefix in _NOISY_ACCESS_PATH_PREFIXES)
 
 
 class InterceptHandler(logging.Handler):

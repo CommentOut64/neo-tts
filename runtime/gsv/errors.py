@@ -13,6 +13,7 @@ except ImportError:  # Python 3.10 launcher compatibility; project runtime remai
 from collections.abc import Mapping
 from typing import Protocol
 import re
+import time
 
 
 class RuntimePhase(StrEnum):
@@ -245,16 +246,19 @@ def report_failure(observer, failure: RuntimeFailure, control=None) -> RuntimeFa
 
 @contextmanager
 def runtime_checkpoint(observer, phase: RuntimePhase, checkpoint: str, code: str, control=None):
+    started = time.perf_counter()
     emit(observer, RuntimeDiagnostic("start", phase, checkpoint))
     try:
         check_cancelled(control, checkpoint, observer)
         yield
         check_cancelled(control, checkpoint, observer)
     except RuntimeFailure as exc:
-        emit(observer, RuntimeDiagnostic("failure", phase, checkpoint))
+        elapsed = f"{(time.perf_counter() - started) * 1000:.3f}"
+        emit(observer, RuntimeDiagnostic("failure", phase, checkpoint, {"elapsed_ms": elapsed}))
         raise report_failure(observer, exc, control)
     except Exception as exc:
-        emit(observer, RuntimeDiagnostic("failure", phase, checkpoint))
+        elapsed = f"{(time.perf_counter() - started) * 1000:.3f}"
+        emit(observer, RuntimeDiagnostic("failure", phase, checkpoint, {"elapsed_ms": elapsed}))
         error_code = "CUDA_OOM" if type(exc).__name__ == "OutOfMemoryError" else code
         messages = {
             "RESOURCE_MISSING": "A required inference resource could not be loaded.",
@@ -269,10 +273,12 @@ def runtime_checkpoint(observer, phase: RuntimePhase, checkpoint: str, code: str
         }
         raise fail(observer, error_info(error_code, checkpoint=checkpoint, message=messages.get(error_code, "Inference failed."), control=control), exc) from exc
     except BaseException:
-        emit(observer, RuntimeDiagnostic("failure", phase, checkpoint))
+        elapsed = f"{(time.perf_counter() - started) * 1000:.3f}"
+        emit(observer, RuntimeDiagnostic("failure", phase, checkpoint, {"elapsed_ms": elapsed}))
         raise
     else:
-        emit(observer, RuntimeDiagnostic("success", phase, checkpoint))
+        elapsed = f"{(time.perf_counter() - started) * 1000:.3f}"
+        emit(observer, RuntimeDiagnostic("success", phase, checkpoint, {"elapsed_ms": elapsed}))
 
 
 def check_cancelled(control, checkpoint: str, observer=None) -> None:
@@ -284,7 +290,12 @@ def check_cancelled(control, checkpoint: str, observer=None) -> None:
 
 
 _PRIVATE_MESSAGE = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|(?:^|\s)/(?:[^\s/]+/)|https?://|(?:api[_-]?key|password|secret|token)\s*[:=])", re.IGNORECASE)
-_SAFE_DETAIL_KEYS = frozenset({"language_fallback", "elapsed_ms", "cleanup", "device", "dtype", "version", "count"})
+_SAFE_DETAIL_KEYS = frozenset({
+    "language_fallback", "elapsed_ms", "cleanup", "device", "dtype", "version", "count",
+    "cache_hit", "mode", "g2p_ms", "bert_ms", "prefill_ms", "decode_ms", "tokens",
+    "tok_s", "stop", "sovits_ms", "audio_ms", "rtf", "total_ms", "strategy",
+    "reason", "resource", "requested", "activated",
+})
 
 
 def safe_message(message: str) -> str:

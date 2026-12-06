@@ -71,20 +71,57 @@ def test_reference_bundle_keeps_single_reference_compatible_and_style_optional(t
     assert context.preset_revision == "preset-r3"
 
 
-def test_reference_bundle_only_creates_style_exemplar_when_complete(tmp_path):
+def test_reference_bundle_enforces_single_speaker_reference(tmp_path):
     engine = adapter()
     engine._runtime.prepare_reference.return_value = prepared_features()
     write_reference(tmp_path / "speaker.wav")
     write_reference(tmp_path / "style.wav")
-    engine.build_reference_context(ResolvedRenderContext(
+    context = engine.build_reference_context(ResolvedRenderContext(
         voice_id="voice", model_key="model", reference_audio_path=str(tmp_path / "speaker.wav"),
         reference_text="speaker", reference_language="en", style_reference_audio_path=str(tmp_path / "style.wav"),
         style_reference_text="style", style_reference_language="en",
     ))
 
     bundle = engine._runtime.prepare_reference.call_args.args[1]
-    assert bundle.style_reference is not None
-    assert bundle.style_reference.audio_path == str((tmp_path / "style.wav").resolve())
+    assert bundle.style_reference is None
+    assert context.style_features is None
+    assert context.style_reference_fallback is None
+
+
+def test_render_segment_base_preserves_auto_language_without_detected_override(tmp_path):
+    engine = adapter()
+    engine._lease.identity.sample_rate = 32000
+    engine._runtime.prepare_reference.return_value = prepared_features()
+    engine._runtime.render_segment.return_value = SimpleNamespace(
+        segment_id="seg-1",
+        render_version=1,
+        sample_rate=32000,
+        audio=np.ones(8, np.float32),
+        frame_count=2,
+        phones=(1, 2),
+        semantic=(3, 4),
+        left_margin_audio=np.zeros(0, np.float32),
+        right_margin_audio=np.zeros(0, np.float32),
+        trace={},
+    )
+    write_reference(tmp_path / "speaker.wav")
+    context = engine.build_reference_context(ResolvedRenderContext(
+        voice_id="voice", model_key="model", reference_audio_path=str(tmp_path / "speaker.wav"),
+        reference_text="speaker", reference_language="zh",
+    ))
+    segment = SimpleNamespace(
+        segment_id="seg-1",
+        stem="你好 hello こんにちは",
+        text_language="auto",
+        detected_language="zh",
+        render_version=1,
+        terminal_raw="。",
+        terminal_closer_suffix="",
+        terminal_source="explicit",
+    )
+    engine.render_segment_base(segment, context)
+    req = engine._runtime.render_segment.call_args.args[1]
+    assert req.language == "auto"
 
 
 def test_tts_cancel_before_reference_does_not_compute(tmp_path):

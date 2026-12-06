@@ -6,15 +6,18 @@ import threading
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
+import time
 
 import numpy as np
 
 from .diagnostics import bind_model, cleanup_operation, cleanup_status, runtime_entrypoint
 
 from .errors import (
+    RuntimeDiagnostic,
     RuntimeFailure,
     RuntimePhase,
     check_cancelled,
+    emit,
     error_info,
     fail,
     report_failure,
@@ -114,12 +117,26 @@ class GSVRuntime:
             resolution = self._language.resolve_or_reuse(reference.language, reference.text, reference.language_resolution, observer=observer)
             reference = replace(reference, language=resolution.inference_language, language_resolution=resolution)
             with self._model_compute_lock:
+                t_ref = time.perf_counter()
                 if not reference.text.strip() or not reference.audio_path:
                     raise RuntimeFailure(error_info("REFERENCE_INVALID", checkpoint="reference.validate", message="Reference audio and text are required.", control=control))
-                payload, component_keys = self._prepare_reference_components(current, reference, control, observer)
+                payload, component_keys, cache_hits = self._prepare_reference_components(current, reference, control, observer)
                 check_cancelled(control, "reference.output", observer)
                 data = getattr(getattr(getattr(current.backend, "engine", None), "hps", None), "data", None)
                 sample_rate = int(getattr(data, "sampling_rate", current.identity.sample_rate))
+                elapsed_ms = (time.perf_counter() - t_ref) * 1000.0
+                emit(
+                    observer,
+                    RuntimeDiagnostic(
+                        "reference.ready",
+                        RuntimePhase.REFERENCE,
+                        "reference.ready",
+                        {
+                            "cache_hit": f"speaker:{int(cache_hits['speaker'])},text:{int(cache_hits['text'])}",
+                            "elapsed_ms": f"{elapsed_ms:.1f}",
+                        },
+                    ),
+                )
                 result = ReferenceFeatures(
                     reference_id=reference.identity or reference.audio_path,
                     content_revision=reference.content_revision,
@@ -151,7 +168,7 @@ class GSVRuntime:
         compose = getattr(backend, "compose_reference", None)
         if not (callable(prepare_speaker) and callable(prepare_text) and callable(compose)):
             # Third-party injected backends retain the original one-shot contract.
-            return _cpu_copy(backend.prepare_reference(reference, control, observer)), {}
+            return _cpu_copy(backend.prepare_reference(reference, control, observer)), {}, {"speaker": False, "text": False}
 
         audio_revision = reference.content_revision or _content_revision(reference.audio_path)
         frontend_revisions = self._frontend_revisions(backend)
@@ -165,17 +182,19 @@ class GSVRuntime:
             self.config.processing_revision, bert_revision,
         )
         speaker = self._reference_components.get(speaker_key)
+        speaker_hit = speaker is not None
         if speaker is None:
             speaker = cpu_clone(prepare_speaker(reference, control, observer))
             self._reference_components.put(speaker_key, speaker)
         text = self._reference_components.get(text_key)
+        text_hit = text is not None
         if text is None:
             text = cpu_clone(prepare_text(reference, control, observer))
             self._reference_components.put(text_key, text)
         return cpu_clone(compose(speaker, text)), {
             "speaker": speaker_key,
             "reference_text": text_key,
-        }
+        }, {"speaker": speaker_hit, "text": text_hit}
 
     def _frontend_revisions(self, backend) -> tuple[str, str, str]:
         revisions = getattr(backend, "frontend_revisions", None)
@@ -185,7 +204,7 @@ class GSVRuntime:
                 return value
         return ("", "", "")
 
-    @runtime_entrypoint(RuntimePhase.SEMANTIC, "semantic.segment", "ACOUSTIC_FAILED")
+    @runtime_entrypoint(RuntimePhase.SEMANTIC, "semantic.segment", "UNEXPECTED_RUNTIME_ERROR")
     def render_segment(self, lease: ModelLease, segment: SegmentRequest, features: ReferenceFeatures, config: RenderConfig, control: Control | None = None, observer=None) -> SegmentResult:
         control = control or Control(segment_id=segment.segment_id)
         current = None
@@ -216,14 +235,17 @@ class GSVRuntime:
                         getattr(payload, "right_margin_audio", np.zeros(0)), control
                     ),
                     trace=_cpu_copy(getattr(payload, "trace", {}) or {}),
+                    edit_context=_cpu_copy(getattr(payload, "edit_context", {}) or {}),
                 )
                 if result.audio.size == 0:
                     raise RuntimeFailure(error_info("EMPTY_AUDIO", checkpoint="output.segment", message="Segment produced no audio.", control=control))
                 return result
         except RuntimeFailure as exc:
+            # S4-A1: 严格透传各子阶段产出的 RuntimeFailure，绝不改写 error_code / phase / checkpoint
             raise report_failure(observer, exc, control)
         except Exception as exc:
-            info = error_info("ACOUSTIC_FAILED", checkpoint="acoustic.segment", message="Segment rendering failed.", control=control)
+            # 仅对真正发生在阶段边界外的未知异常兜底为 UNEXPECTED_RUNTIME_ERROR
+            info = error_info("UNEXPECTED_RUNTIME_ERROR", checkpoint="segment.orchestrate", message="Segment rendering failed unexpectedly.", control=control)
             raise fail(observer, info, exc) from exc
         finally:
             if current is not None:
