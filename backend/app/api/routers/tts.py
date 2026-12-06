@@ -42,7 +42,7 @@ from backend.app.services.inference_runtime import InferenceRuntimeController
 from backend.app.services.synthesis_result_store import SynthesisResultStore
 from backend.app.services.tts_service import TtsService
 from backend.app.services.voice_service import VoiceService
-from backend.app.services.model_catalog import ModelCatalogService
+from backend.app.services.model_catalog import CatalogError, CatalogNotFoundError, ModelCatalogService
 
 
 router = APIRouter(prefix="/v1/audio", tags=["tts"])
@@ -103,8 +103,15 @@ def _build_model_catalog(request: Request) -> ModelCatalogService:
     if existing is not None:
         return existing
     settings = request.app.state.settings
-    voices = VoiceRepository(config_path=settings.voices_config_path, settings=settings).list_voices()
-    catalog = ModelCatalogService(user_data_root=settings.user_data_root, builtin_voices=voices)
+    try:
+        voices = VoiceRepository(config_path=settings.voices_config_path, settings=settings).list_voices()
+    except Exception:
+        voices = []
+    catalog = ModelCatalogService(
+        user_data_root=settings.user_data_root,
+        builtin_voices=voices,
+        max_preset_audio_bytes=getattr(settings, "max_preset_audio_bytes", 20 * 1024 * 1024),
+    )
     request.app.state.model_catalog = catalog
     return catalog
 
@@ -409,6 +416,16 @@ async def text_to_speech(request: Request) -> Response:
             runtime.mark_failed(task_id=task_id, message=exc.info.message, runtime_error=error_payload["error"])
         tts_logger.error("TTS Runtime failed task_id={} code={} checkpoint={}", task_id, exc.info.error_code, exc.info.checkpoint)
         return JSONResponse(status_code=status, content=error_payload, headers={"X-Inference-Task-Id": error_payload["error"]["request_id"]})
+    except CatalogNotFoundError as exc:
+        if task_id is not None:
+            runtime.mark_failed(task_id=task_id, message=str(exc))
+        tts_logger.warning("TTS 请求失败，模型或预设不存在 model_id={} preset_id={} detail={}", payload.model_id, payload.preset_id, exc)
+        raise HTTPException(status_code=404, detail={"code": exc.code, "message": str(exc)}) from exc
+    except CatalogError as exc:
+        if task_id is not None:
+            runtime.mark_failed(task_id=task_id, message=str(exc))
+        tts_logger.warning("TTS 请求预设校验失败 model_id={} preset_id={} code={} detail={}", payload.model_id, payload.preset_id, exc.code, exc)
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
     except LookupError as exc:
         if task_id is not None:
             runtime.mark_failed(task_id=task_id, message=str(exc))

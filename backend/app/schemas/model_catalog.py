@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ModelRecord(BaseModel):
@@ -23,24 +23,29 @@ class ModelRecord(BaseModel):
 class PresetRecord(BaseModel):
     preset_id: str
     preset_revision: str
+    metadata_revision: int = 1
     model_id: str
     model_revision: str
+    source: Literal["builtin", "managed", "external"] = "managed"
+    is_default: bool = False
+    name: str = "default"
+    emotion_label: str | None = None
     speaker_reference_audio_path: str
+    speaker_reference_audio_sha256: str = ""
     speaker_reference_text: str
     speaker_reference_language: str
+    speaker_audio_duration_ms: int | None = None
+    speaker_audio_sample_rate: int | None = None
+    speaker_audio_channels: int | None = None
+    defaults: dict[str, float | int] = Field(default_factory=dict)
+    status: Literal["ready", "missing", "invalid"] = "ready"
+    speaker_audio_url: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
+    # 旧字段仅作历史 catalog.json 只读反序列化兼容，新写入请求一律拒绝。
     style_reference_audio_path: str | None = None
     style_reference_text: str | None = None
     style_reference_language: str | None = None
-    defaults: dict[str, float | int] = Field(default_factory=dict)
-    name: str = "default"
-    emotion_label: str | None = None
-
-    @model_validator(mode="after")
-    def _validate_style_reference(self) -> "PresetRecord":
-        values = (self.style_reference_audio_path, self.style_reference_text, self.style_reference_language)
-        if any(value is not None for value in values) and not all(values):
-            raise ValueError("Style reference requires audio_path, text, and language together.")
-        return self
 
 
 class CatalogTreeItem(BaseModel):
@@ -56,32 +61,26 @@ class ExternalModelImportRequest(BaseModel):
 
 
 class PresetCreateRequest(BaseModel):
-    preset_id: str
+    model_config = ConfigDict(extra="forbid")
+
+    preset_id: str | None = None
     speaker_reference_audio_path: str
     speaker_reference_text: str
     speaker_reference_language: str
-    style_reference_audio_path: str | None = None
-    style_reference_text: str | None = None
-    style_reference_language: str | None = None
     defaults: dict[str, float | int] = Field(default_factory=dict)
     name: str = "default"
     emotion_label: str | None = None
-
-    @model_validator(mode="after")
-    def _validate_style_reference(self) -> "PresetCreateRequest":
-        values = (self.style_reference_audio_path, self.style_reference_text, self.style_reference_language)
-        if any(value is not None for value in values) and not all(values):
-            raise ValueError("Style reference requires audio_path, text, and language together.")
-        return self
+    is_default: bool = False
+    source: Literal["builtin", "managed", "external"] | None = None
 
 
 class PresetPatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     speaker_reference_audio_path: str | None = None
     speaker_reference_text: str | None = None
     speaker_reference_language: str | None = None
-    style_reference_audio_path: str | None = None
-    style_reference_text: str | None = None
-    style_reference_language: str | None = None
     defaults: dict[str, float | int] | None = None
     name: str | None = None
     emotion_label: str | None = None
+    is_default: bool | None = None

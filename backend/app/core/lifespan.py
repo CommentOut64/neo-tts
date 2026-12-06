@@ -162,6 +162,7 @@ async def app_lifespan(app: FastAPI):
             value, project_root=settings.project_root, user_data_root=settings.user_data_root,
             resources_root=settings.resources_root, managed_voices_dir=settings.managed_voices_dir,
         ),
+        max_preset_audio_bytes=settings.max_preset_audio_bytes,
     )
     project_session_service.set_model_catalog(app.state.model_catalog)
     edit_session_maintenance_service = EditSessionMaintenanceService(

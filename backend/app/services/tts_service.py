@@ -40,8 +40,9 @@ class TtsService:
 
     def prepare_catalog_request(self, request: SpeechRequest, model: ModelRecord, preset: PresetRecord) -> PreparedSynthesisRequest:
         defaults = preset.defaults
+        voice_name = model.model_id if request.voice == "default" else request.voice
         return PreparedSynthesisRequest(
-            input_text=request.input, voice_name=request.voice, model=request.model,
+            input_text=request.input, voice_name=voice_name, model=request.model,
             response_format=request.response_format, text_lang=request.text_lang,
             text_split_method=request.text_split_method, chunk_length=request.chunk_length,
             history_window=request.history_window,

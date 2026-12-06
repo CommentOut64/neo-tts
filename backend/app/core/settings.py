@@ -40,6 +40,7 @@ class AppSettings:
     gpu_offload_enabled: bool = True
     gpu_min_free_mb: int = 2048
     gpu_reserve_mb_for_load: int = 4096
+    max_preset_audio_bytes: int = 20 * 1024 * 1024
     inference_device: str = "auto"
     inference_dtype: str = "auto"
     allow_tf32: bool = False
