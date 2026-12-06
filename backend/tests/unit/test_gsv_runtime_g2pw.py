@@ -148,3 +148,102 @@ def test_cpu_onnx_session_is_local_and_cannot_silently_activate_cuda(g2pw_resour
 def test_unknown_g2p_provider_is_not_silently_ignored(tmp_path):
     with pytest.raises(ValueError, match="official G2P"):
         RuntimeConfig(str(tmp_path), g2p_provider="pypinyin")
+
+
+def test_g2pw_shared_frontend_pool_reuses_and_closes_on_last_release(tmp_path):
+    from runtime.gsv.frontend_pool import SharedFrontendPool
+
+    g2pw_dir = tmp_path / "G2PWModel"
+    bert_dir = tmp_path / "bert"
+    g2pw_dir.mkdir()
+    bert_dir.mkdir()
+    (g2pw_dir / "g2pW.safetensors").write_bytes(b"weights")
+    (bert_dir / "tokenizer.json").write_bytes(b"{}")
+
+    pool = SharedFrontendPool()
+    created = []
+    closed = []
+
+    class FakeG2PW:
+        def close(self):
+            closed.append(self)
+
+    def factory():
+        inst = FakeG2PW()
+        created.append(inst)
+        return inst
+
+    key1, inst1 = pool.acquire_g2pw(g2pw_dir=g2pw_dir, bert_path=bert_dir, device="cpu", dtype="float32", factory=factory)
+    key2, inst2 = pool.acquire_g2pw(g2pw_dir=g2pw_dir, bert_path=bert_dir, device="cpu", dtype="float32", factory=factory)
+    assert key1 == key2
+    assert inst1 is inst2
+    assert len(created) == 1
+
+    pool.release_g2pw(key1)
+    assert len(closed) == 0
+    pool.release_g2pw(key2)
+    assert len(closed) == 1
+
+
+def test_non_chinese_text_never_loads_g2pw():
+    from runtime.gsv.text import run_text_frontend
+
+    _ensure_gpt_path()
+    called = {"count": 0}
+
+    def fail_if_called():
+        called["count"] += 1
+        raise AssertionError("G2PW must not be loaded for non-Chinese text")
+
+    out_en = run_text_frontend(
+        "Hello world.", "en", version="v2", tokenizer=None, bert_model=None,
+        device="cpu", dtype=torch.float32, g2pw_factory=fail_if_called,
+    )
+    assert len(out_en.phones) > 0
+    assert called["count"] == 0
+
+
+def test_g2pw_torch_real_weights_chunk_32_equivalence():
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[3]
+    model_dir = repo_root / "GPT_SoVITS" / "text" / "G2PWModel"
+    bert_dir = repo_root / "pretrained_models" / "chinese-roberta-wwm-ext-large"
+    if not (model_dir / "g2pW.safetensors").is_file() or not bert_dir.is_dir():
+        pytest.skip("Real G2PW safetensors or BERT directory not present")
+
+    _ensure_gpt_path()
+    from GPT_SoVITS.text.g2pw.dataset import prepare_g2pw_input
+    from GPT_SoVITS.text.g2pw.torch_model import G2PWTorchConverter
+
+    conv = G2PWTorchConverter(
+        model_dir=str(model_dir),
+        style="pinyin",
+        model_source=str(bert_dir),
+        enable_non_tradional_chinese=True,
+        device="cpu",
+        batch_chunk_size=32,
+        local_files_only=True,
+    )
+    try:
+        long_sent = "银行行长重新称重音乐成长朝气差错觉得秘密倒下商量曾经干劲赶紧看病降落奇数畜牧折腾难解散步藏书提供宿舍倔强弹琴传记鲜花负责背诵教书奔跑盛满种子"
+        t_long = conv.cc.convert(long_sent)
+        texts, qids, _, _ = conv._prepare_data([t_long])
+        assert len(texts) > 32
+        inp = prepare_g2pw_input(
+            tokenizer=conv.tokenizer,
+            labels=conv.labels,
+            char2phonemes=conv.char2phonemes,
+            chars=conv.chars,
+            texts=texts,
+            query_ids=qids,
+            use_mask=conv.config.use_mask,
+            window_size=None,
+        )
+        conv.batch_chunk_size = 32
+        probs_32 = conv.predict_probs(inp)
+        conv.batch_chunk_size = 512
+        probs_full = conv.predict_probs(inp)
+        assert float((probs_32 - probs_full).abs().max().item()) < 1e-5
+    finally:
+        conv.close()

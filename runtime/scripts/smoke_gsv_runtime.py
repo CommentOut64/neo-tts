@@ -10,7 +10,7 @@ PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
-FORBIDDEN_MODULES = ("backend", "fastapi", "sqlalchemy", "pytorch_lightning", "torchmetrics", "GPT_SoVITS.f5_tts")
+FORBIDDEN_MODULES = ("backend", "fastapi", "sqlalchemy", "pytorch_lightning", "torchmetrics", "GPT_SoVITS.f5_tts", "onnxruntime")
 logger = logging.getLogger(__name__)
 
 
@@ -109,10 +109,17 @@ def main() -> int:
                 if args.require_g2pw:
                     assert converter is not None, "Chinese inference did not use G2PW"
                 if converter is not None:
-                    providers = converter._g2pw.session_g2pW.get_providers()
-                    expected = ["CUDAExecutionProvider", "CPUExecutionProvider"] if lease.identity.device == "cuda" else ["CPUExecutionProvider"]
-                    assert providers == expected
-                    payload["g2pw_providers"] = providers
+                    g2pw_inner = getattr(converter, "_g2pw", None)
+                    g2pw_model = getattr(g2pw_inner, "model", None)
+                    assert g2pw_model is not None, "Native PyTorch G2PW model was not initialized"
+                    param = next(g2pw_model.parameters())
+                    assert param.device.type == lease.identity.device, (
+                        f"G2PW device mismatch: {param.device.type} != {lease.identity.device}"
+                    )
+                    payload["g2pw_backend"] = {
+                        "device": param.device.type,
+                        "dtype": str(param.dtype).removeprefix("torch."),
+                    }
                 del converter
                 runtime.release(lease)
                 assert backend._delegate is None

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,6 +12,22 @@ from .errors import RuntimeDiagnostic, RuntimeFailure, RuntimePhase, check_cance
 from .language import LanguageResolution, LanguageResolutionService, LanguageSpan, SUPPORTED_LANGUAGES, resolve_pretrained_models_dir
 
 logger = logging.getLogger("runtime.gsv.text")
+
+
+def _is_g2pw_explicitly_disabled() -> bool:
+    raw = os.environ.get("is_g2pw")
+    if raw is None or raw.strip() == "":
+        return False
+    return raw.strip().lower() in {"0", "false", "no", "off"}
+
+
+class _PypinyinFallbackConverter:
+    """当显式设置 is_g2pw=false 时的紧急降级转换器：直接走 pypinyin，不加载也不触发全局 G2PW。"""
+
+    def lazy_pinyin(self, text: str, **kwargs):
+        from pypinyin import lazy_pinyin
+
+        return lazy_pinyin(text, **kwargs)
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,8 +225,15 @@ def run_text_frontend(
                 # 不支持语种已在解析层产出诊断，避免进入底层 cleaner.py 静默变空格或崩溃整篇作业
                 logger.warning("Skipping unsupported language span lang=%s len=%d", lang, len(chunk))
                 continue
-            if lang == "zh" and version != "v1" and g2pw_factory is not None:
-                phones, word2ph, norm = clean_text(chunk, lang, version, pinyin_converter=g2pw_factory())
+            if lang == "zh" and version != "v1":
+                if _is_g2pw_explicitly_disabled():
+                    phones, word2ph, norm = clean_text(
+                        chunk, lang, version, pinyin_converter=_PypinyinFallbackConverter()
+                    )
+                elif g2pw_factory is not None:
+                    phones, word2ph, norm = clean_text(chunk, lang, version, pinyin_converter=g2pw_factory())
+                else:
+                    phones, word2ph, norm = clean_text(chunk, lang, version)
             else:
                 phones, word2ph, norm = clean_text(chunk, lang, version)
             ids = cleaned_text_to_sequence(phones, version)
