@@ -5,6 +5,7 @@ import { Refresh, Plus, Microphone } from '@element-plus/icons-vue'
 import type { VoiceProfile } from '@/types/tts'
 import { fetchVoices, fetchVoiceDetail, reloadVoices, uploadVoice, updateVoice, deleteVoice } from '@/api/voices'
 import FileUploader from '@/components/FileUploader.vue'
+import ModelLoadingPreferences from '@/components/ModelLoadingPreferences.vue'
 
 const voices = ref<VoiceProfile[]>([])
 const loading = ref(false)
@@ -229,6 +230,8 @@ onMounted(loadVoices)
         <el-button type="primary" :icon="Plus" @click="openCreateDialog">上传模型</el-button>
       </div>
     </div>
+
+    <ModelLoadingPreferences class="mb-6 max-w-lg" />
 
     <!-- Model list header -->
     <div class="mb-4 flex items-center justify-between">

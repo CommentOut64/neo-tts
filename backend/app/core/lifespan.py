@@ -20,55 +20,10 @@ from backend.app.services.synthesis_result_store import SynthesisResultStore
 from backend.app.services.project_library_service import ProjectLibraryService
 from backend.app.services.project_session_service import ProjectSessionService
 from backend.app.services.model_catalog import ModelCatalogService
+from backend.app.services.model_warmup import ModelWarmupService
 from backend.app.services.windows_file_association import ensure_neo_file_icon_registered
 
 lifespan_logger = get_logger("lifespan")
-
-
-def _resolve_runtime_voice_path(app: FastAPI, raw_path: str) -> str:
-    settings = app.state.settings
-    return str(
-        resolve_runtime_path(
-            raw_path,
-            project_root=settings.project_root,
-            user_data_root=settings.user_data_root,
-            resources_root=settings.resources_root,
-            managed_voices_dir=settings.managed_voices_dir,
-        )
-    )
-
-
-def _preload_configured_voices(app: FastAPI, model_cache) -> None:
-    settings = app.state.settings
-    if not settings.preload_on_start or not settings.preload_voice_ids:
-        return
-
-    repository = VoiceRepository(config_path=settings.voices_config_path, settings=settings)
-    for voice_id in settings.preload_voice_ids:
-        try:
-            voice = repository.get_voice(voice_id)
-        except LookupError as exc:
-            lifespan_logger.warning("启动预加载跳过，未找到音色 voice_id={} reason={}", voice_id, exc)
-            continue
-
-        try:
-            resolved_gpt_path = _resolve_runtime_voice_path(app, str(voice["gpt_path"]))
-            resolved_sovits_path = _resolve_runtime_voice_path(app, str(voice["sovits_path"]))
-            get_model_handle = getattr(model_cache, "get_model_handle", None)
-            if callable(get_model_handle):
-                handle = get_model_handle(
-                    gpt_path=resolved_gpt_path,
-                    sovits_path=resolved_sovits_path,
-                )
-                handle.pinned = True
-            else:
-                model_cache.get_engine(
-                    gpt_path=resolved_gpt_path,
-                    sovits_path=resolved_sovits_path,
-                )
-            lifespan_logger.info("启动预加载完成 voice_id={}", voice_id)
-        except Exception as exc:
-            lifespan_logger.warning("启动预加载失败 voice_id={} reason={}", voice_id, exc)
 
 
 def _ensure_windows_neo_file_association(settings) -> None:
@@ -104,7 +59,6 @@ async def app_lifespan(app: FastAPI):
         settings=settings,
         model_cache_cls=PyTorchModelCache,
     )
-    _preload_configured_voices(app, model_cache)
     inference_engine = PyTorchInferenceEngine(
         model_cache=model_cache,
         project_root=settings.project_root,
@@ -186,6 +140,9 @@ async def app_lifespan(app: FastAPI):
     app.state.edit_session_cleanup_task = cleanup_task
     app.state.project_library_service = project_library_service
     app.state.project_session_service = project_session_service
+    warmup = ModelWarmupService(settings=settings, model_cache=model_cache, catalog=app.state.model_catalog)
+    app.state.model_warmup = warmup
+    warmup.start()
     try:
         yield
     finally:
@@ -194,4 +151,7 @@ async def app_lifespan(app: FastAPI):
             with suppress(asyncio.CancelledError):
                 await cleanup_task
         finally:
-            model_cache.clear()
+            try:
+                await asyncio.to_thread(warmup.close)
+            finally:
+                model_cache.clear()

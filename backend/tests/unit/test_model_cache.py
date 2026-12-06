@@ -192,6 +192,7 @@ def test_model_cache_resolves_managed_weight_paths_relative_to_user_data_root(tm
 
 
 def test_model_cache_default_factory_uses_backend_runtime_module(tmp_path: pathlib.Path, monkeypatch):
+    monkeypatch.setattr(PyTorchModelCache, "prepare_resources", lambda self: None)
     runtime_module = importlib.import_module("backend.app.inference.gsv_runtime_adapter")
     sentinel = object()
 
@@ -213,6 +214,7 @@ def test_model_cache_default_factory_uses_backend_runtime_module(tmp_path: pathl
 
 
 def test_model_cache_build_engine_logs_construction_and_passes_runtime_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(PyTorchModelCache, "prepare_resources", lambda self: None)
     logged = []
     calls = []
     sentinel = object()
@@ -388,6 +390,7 @@ def test_model_cache_does_not_offload_pinned_or_active_handles(tmp_path: pathlib
 
 
 def test_model_cache_runtime_flag_uses_application_adapter(tmp_path: pathlib.Path, monkeypatch):
+    monkeypatch.setattr(PyTorchModelCache, "prepare_resources", lambda self: None)
     created = []
 
     class Adapter:

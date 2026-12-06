@@ -1,5 +1,4 @@
 import json
-from pathlib import Path
 import subprocess
 import sys
 
@@ -24,6 +23,23 @@ class FileSelectResponse(BaseModel):
     path: str | None
 
 
+class ModelLoadingPreferences(BaseModel):
+    preferred_model_id: str | None = None
+
+
+@router.get("/model-loading")
+def get_model_loading(request: Request):
+    return request.app.state.model_warmup.describe()
+
+
+@router.put("/model-loading")
+def set_model_loading(body: ModelLoadingPreferences, request: Request):
+    try:
+        return request.app.state.model_warmup.configure(body.preferred_model_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 def _build_result_store(request: Request) -> SynthesisResultStore:
     existing = getattr(request.app.state, "synthesis_result_store", None)
     if existing is not None:
@@ -46,6 +62,9 @@ def _build_inference_residual_service(request: Request) -> InferenceResidualServ
 
 
 def _build_app_exit_service(request: Request) -> AppExitService:
+    warmup = getattr(request.app.state, "model_warmup", None)
+    if warmup is not None:
+        warmup.close()
     return AppExitService(
         settings=request.app.state.settings,
         edit_session_repository=request.app.state.edit_session_repository,

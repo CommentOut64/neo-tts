@@ -304,7 +304,8 @@ async def text_to_speech(request: Request) -> Response:
                 total_segments=total_segments if isinstance(total_segments, int) else None,
             )
 
-        sample_rate, stream = tts_service.synthesize_prepared_stream(
+        sample_rate, stream = await asyncio.to_thread(
+            tts_service.synthesize_prepared_stream,
             prepared_request=prepared_request,
             inference_engine=inference_engine,
             progress_callback=progress_callback,

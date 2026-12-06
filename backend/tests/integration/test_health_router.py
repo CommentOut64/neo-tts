@@ -60,6 +60,7 @@ def test_app_lifespan_preloads_configured_voices_on_start(test_app_settings, mon
     application = create_app(settings=replace(test_app_settings, preload_on_start=True, preload_voice_ids=("demo",)))
 
     with TestClient(application):
+        application.state.model_warmup.future.result(timeout=5)
         assert preload_calls == [
             (
                 str((test_app_settings.project_root / "pretrained_models" / "demo.ckpt").resolve()),
@@ -123,6 +124,7 @@ def test_app_lifespan_preloads_managed_voice_relative_to_user_data_root_on_start
     application = create_app(settings=settings)
 
     with TestClient(application):
+        application.state.model_warmup.future.result(timeout=5)
         assert preload_calls == [
             (
                 str((settings.user_data_root / "managed_voices" / "demo" / "weights" / "demo.ckpt").resolve()),
@@ -233,6 +235,7 @@ def test_app_lifespan_offloads_idle_models_under_gpu_pressure_before_loading_new
     application = create_app(settings=settings)
 
     with TestClient(application) as client:
+        application.state.model_warmup.future.result(timeout=5)
         model_cache = client.app.state.model_cache
 
         neuro2_handle = model_cache.get_model_handle("pretrained_models/neuro2.ckpt", "pretrained_models/neuro2.pth")
@@ -245,10 +248,10 @@ def test_app_lifespan_offloads_idle_models_under_gpu_pressure_before_loading_new
         free_bytes_state["value"] = 1024 * 1024 * 1024
         new_handle_d = model_cache.acquire_model_handle("pretrained_models/d.ckpt", "pretrained_models/d.pth")
 
-        assert neuro2_handle.pinned is True
-        assert neuro2_handle.resident_device == "cuda"
-        assert idle_handle_a.resident_device == "cpu"
-        assert idle_handle_a.engine.offload_calls == 1
+        assert neuro2_handle.pinned is False
+        assert neuro2_handle.resident_device == "cpu"
+        assert idle_handle_a.resident_device == "cuda"
+        assert idle_handle_a.engine.offload_calls == 0
         assert idle_handle_b.resident_device == "cuda"
         assert active_handle_c.resident_device == "cuda"
         assert active_handle_c.active_count == 1

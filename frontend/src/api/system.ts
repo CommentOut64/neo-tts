@@ -17,6 +17,24 @@ export interface FileSelectResponse {
   path: string | null;
 }
 
+export interface ModelLoadingState {
+  status: "idle" | "loading" | "ready" | "failed" | "stopped";
+  stage: string;
+  model_id: string | null;
+  preferred_model_id: string | null;
+  error: string | null;
+}
+
+export async function getModelLoading(): Promise<ModelLoadingState> {
+  const { data } = await axios.get<ModelLoadingState>("/v1/system/model-loading");
+  return data;
+}
+
+export async function setModelLoading(modelId: string | null): Promise<ModelLoadingState> {
+  const { data } = await axios.put<ModelLoadingState>("/v1/system/model-loading", { preferred_model_id: modelId });
+  return data;
+}
+
 export async function openFolderDialog(
   initialDir?: string,
 ): Promise<string | null> {
