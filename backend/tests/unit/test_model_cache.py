@@ -136,7 +136,7 @@ def test_model_cache_exposes_model_handle_with_normalized_paths(tmp_path: pathli
 
     expected_gpt = sha256(b"pretrained_models/gpt.ckpt").hexdigest()
     expected_sovits = sha256(b"pretrained_models/sovits.pth").hexdigest()
-    assert handle.cache_key == f"{expected_gpt}|{expected_sovits}|cuda|float32"
+    assert handle.cache_key == f"{expected_gpt}|{expected_sovits}|cuda|auto"
     assert handle.gpt_path == str((tmp_path / "pretrained_models" / "gpt.ckpt").resolve())
     assert handle.sovits_path == str((tmp_path / "pretrained_models" / "sovits.pth").resolve())
     assert handle.gpt_fingerprint == expected_gpt
@@ -234,7 +234,7 @@ def test_model_cache_build_engine_logs_construction_and_passes_runtime_config(tm
     engine = cache._build_engine("gpt.ckpt", "sovits.pth", "hubert", "bert")
     assert engine is sentinel
     assert calls == [(("gpt.ckpt", "sovits.pth", str(tmp_path)), {
-        "device": "cpu", "dtype": "float32", "cnhubert_path": "hubert", "bert_path": "bert",
+        "device": "cpu", "dtype": "float32", "allow_tf32": False, "cnhubert_path": "hubert", "bert_path": "bert",
         "frontend_pool": cache._frontend_pool,
         "reference_path_resolver": cache._resolve_path,
     })]
@@ -396,7 +396,7 @@ def test_model_cache_runtime_flag_uses_application_adapter(tmp_path: pathlib.Pat
         def __init__(self, *args, **kwargs):
             created.append(args)
             assert kwargs["device"] == "auto"
-            assert kwargs["dtype"] == "float32"
+            assert kwargs["dtype"] == "auto"
 
     monkeypatch.setattr(
         "backend.app.inference.gsv_runtime_adapter.GSVRuntimeEngineAdapter",

@@ -1038,30 +1038,43 @@ class SynthesizerTrn(nn.Module):
         return o
 
     @torch.no_grad()
-    def decode_with_trace(self, codes, text, refer, noise_scale=0.5, speed=1, sv_emb=None):
-        def get_ge(refer, sv_emb):
-            ge = None
-            if refer is not None:
-                refer_len = torch.tensor(refer.size(2), device=refer.device).unsqueeze(0)
-                refer_mask = torch.unsqueeze(commons.sequence_mask(refer_len, refer.size(2)), 1).to(refer.dtype)
-                if self.version == "v1":
-                    ge = self.ref_enc(refer * refer_mask, refer_mask)
-                else:
-                    ge = self.ref_enc(refer[:, :704] * refer_mask, refer_mask)
-                if self.is_v2pro:
-                    sv_emb = self.sv_emb(sv_emb)
-                    ge += sv_emb.unsqueeze(-1)
-                    ge = self.prelu(ge)
+    def compute_reference_ge(self, refer, sv_emb=None):
+        """S4-B1.3: 计算参考音频的 conditioning 向量 (ge, ge_enc)，供缓存复用。"""
+        def _single_ge(_refer, _sv_emb):
+            if _refer is None:
+                return None
+            refer_len = torch.tensor(_refer.size(2), device=_refer.device).unsqueeze(0)
+            refer_mask = torch.unsqueeze(commons.sequence_mask(refer_len, _refer.size(2)), 1).to(_refer.dtype)
+            if self.version == "v1":
+                ge = self.ref_enc(_refer * refer_mask, refer_mask)
+            else:
+                ge = self.ref_enc(_refer[:, :704] * refer_mask, refer_mask)
+            if self.is_v2pro:
+                _sv_emb = self.sv_emb(_sv_emb)
+                ge = ge + _sv_emb.unsqueeze(-1)
+                ge = self.prelu(ge)
             return ge
 
         if type(refer) == list:
-            ges = []
-            for idx, _refer in enumerate(refer):
-                ge = get_ge(_refer, sv_emb[idx] if self.is_v2pro else None)
-                ges.append(ge)
+            ges = [
+                _single_ge(_refer, sv_emb[idx] if self.is_v2pro else None)
+                for idx, _refer in enumerate(refer)
+            ]
             ge = torch.stack(ges, 0).mean(0)
         else:
-            ge = get_ge(refer, sv_emb)
+            ge = _single_ge(refer, sv_emb)
+        ge_enc = self.ge_to512(ge.transpose(2, 1)).transpose(2, 1) if self.is_v2pro else ge
+        return ge, ge_enc
+
+    @torch.no_grad()
+    def decode_with_trace(self, codes, text, refer, noise_scale=0.5, speed=1, sv_emb=None, *, precomputed_ge=None, precomputed_ge_enc=None):
+        if precomputed_ge is not None:
+            ge = precomputed_ge
+            ge_enc = precomputed_ge_enc if precomputed_ge_enc is not None else (
+                self.ge_to512(ge.transpose(2, 1)).transpose(2, 1) if self.is_v2pro else ge
+            )
+        else:
+            ge, ge_enc = self.compute_reference_ge(refer, sv_emb)
 
         y_lengths = (torch.tensor(codes.shape[2], device=codes.device) * 2).reshape(1)
         text_lengths = torch.tensor(text.shape[-1], device=text.device).reshape(1)
@@ -1074,7 +1087,7 @@ class SynthesizerTrn(nn.Module):
             y_lengths,
             text,
             text_lengths,
-            self.ge_to512(ge.transpose(2, 1)).transpose(2, 1) if self.is_v2pro else ge,
+            ge_enc,
             speed,
         )
         z_p = m_p + torch.randn_like(m_p) * torch.exp(logs_p) * noise_scale
@@ -1089,30 +1102,14 @@ class SynthesizerTrn(nn.Module):
 
 
     @torch.no_grad()
-    def decode_streaming(self, codes, text, refer, noise_scale=0.5, speed=1, sv_emb=None, result_length:int=None, overlap_frames:torch.Tensor=None, padding_length:int=None):
-        def get_ge(refer, sv_emb):
-            ge = None
-            if refer is not None:
-                refer_lengths = torch.LongTensor([refer.size(2)]).to(refer.device)
-                refer_mask = torch.unsqueeze(commons.sequence_mask(refer_lengths, refer.size(2)), 1).to(refer.dtype)
-                if self.version == "v1":
-                    ge = self.ref_enc(refer * refer_mask, refer_mask)
-                else:
-                    ge = self.ref_enc(refer[:, :704] * refer_mask, refer_mask)
-                if self.is_v2pro:
-                    sv_emb = self.sv_emb(sv_emb)  # B*20480->B*512
-                    ge += sv_emb.unsqueeze(-1)
-                    ge = self.prelu(ge)
-            return ge
-
-        if type(refer) == list:
-            ges = []
-            for idx, _refer in enumerate(refer):
-                ge = get_ge(_refer, sv_emb[idx] if self.is_v2pro else None)
-                ges.append(ge)
-            ge = torch.stack(ges, 0).mean(0)
+    def decode_streaming(self, codes, text, refer, noise_scale=0.5, speed=1, sv_emb=None, result_length:int=None, overlap_frames:torch.Tensor=None, padding_length:int=None, *, precomputed_ge=None, precomputed_ge_enc=None):
+        if precomputed_ge is not None:
+            ge = precomputed_ge
+            ge_enc = precomputed_ge_enc if precomputed_ge_enc is not None else (
+                self.ge_to512(ge.transpose(2, 1)).transpose(2, 1) if self.is_v2pro else ge
+            )
         else:
-            ge = get_ge(refer, sv_emb)
+            ge, ge_enc = self.compute_reference_ge(refer, sv_emb)
 
         # Calculate lengths dynamically from input shapes for ONNX support
         # Using tensor operations instead of Python scalars to avoid constant-folding
@@ -1130,7 +1127,7 @@ class SynthesizerTrn(nn.Module):
             y_lengths,
             text,
             text_lengths,
-            self.ge_to512(ge.transpose(2, 1)).transpose(2, 1) if self.is_v2pro else ge,
+            ge_enc,
             speed,
             result_length=result_length, 
             overlap_frames=overlap_frames, 
@@ -1157,6 +1154,8 @@ class SynthesizerTrn(nn.Module):
         noise_scale=0.5,
         speed=1,
         sv_emb=None,
+        precomputed_ge=None,
+        precomputed_ge_enc=None,
     ):
         overlap_tensor = left_overlap_frames
         if overlap_tensor.dim() == 1:
@@ -1174,6 +1173,8 @@ class SynthesizerTrn(nn.Module):
             result_length=boundary_result_frame_count,
             overlap_frames=overlap_tensor,
             padding_length=boundary_padding_frame_count,
+            precomputed_ge=precomputed_ge,
+            precomputed_ge_enc=precomputed_ge_enc,
         )
         trace = {
             "encoder_shape": list(y_.shape),

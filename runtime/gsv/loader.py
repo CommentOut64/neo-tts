@@ -100,6 +100,86 @@ def _resolve_device(config: RuntimeConfig) -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
+_UNSAFE_FP16_GPU_SUBSTRINGS = ("1650", "1660", "1630", "GTX 16", "P100", "P40", "P4", "1080", "1070", "1060", "1050")
+
+
+def _cuda_supports_safe_fp16() -> bool:
+    import torch
+
+    if not torch.cuda.is_available():
+        return False
+    try:
+        major, minor = torch.cuda.get_device_capability(0)
+        if (major, minor) < (7, 5):
+            return False
+        name = torch.cuda.get_device_name(0).upper()
+        if any(token in name for token in _UNSAFE_FP16_GPU_SUBSTRINGS):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def resolve_torch_dtype(device: str, requested_dtype: str):
+    """S4-B1.2: 受控半精度解析。CPU 严守 FP32；CUDA auto 在合规卡上启用 FP16，不兼容卡回退 FP32。"""
+    import torch
+
+    if device != "cuda":
+        return torch.float32
+    norm = (requested_dtype or "float32").strip().lower()
+    if norm == "float32":
+        return torch.float32
+    if norm in {"float16", "half"}:
+        return torch.float16
+    if norm == "bfloat16":
+        if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+            return torch.bfloat16
+        return torch.float16 if _cuda_supports_safe_fp16() else torch.float32
+    if norm == "auto":
+        return torch.float16 if _cuda_supports_safe_fp16() else torch.float32
+    return torch.float32
+
+
+def remove_sovits_weight_norm_explicit(vq_model) -> int:
+    """S4-B1.3: 在 state_dict 完整性校验之后，按显式模块清单安全折叠 SoVITS weight_norm。"""
+    from torch.nn.utils import remove_weight_norm
+
+    removed = 0
+
+    def _try_remove(mod) -> None:
+        nonlocal removed
+        if hasattr(mod, "weight_g") and hasattr(mod, "weight_v"):
+            try:
+                remove_weight_norm(mod)
+                removed += 1
+            except ValueError:
+                pass
+
+    # 1. 解码器 dec（ups + resblocks）
+    dec = getattr(vq_model, "dec", None)
+    if dec is not None:
+        for mod in dec.modules():
+            _try_remove(mod)
+
+    # 2. 归一化流 flow 内各 ResidualCouplingLayer.enc
+    flow = getattr(vq_model, "flow", None)
+    if flow is not None:
+        for layer in getattr(flow, "flows", ()):
+            enc = getattr(layer, "enc", None)
+            if enc is not None:
+                for mod in enc.modules():
+                    _try_remove(mod)
+
+    # 3. 文本编码器 enc_p.mrte 对应层
+    enc_p = getattr(vq_model, "enc_p", None)
+    mrte = getattr(enc_p, "mrte", None) if enc_p is not None else None
+    if mrte is not None:
+        for mod in mrte.modules():
+            _try_remove(mod)
+
+    return removed
+
+
 class NativeBackend:
     """Standalone GPT/SoVITS checkpoint assembly with no application imports."""
 
@@ -123,7 +203,11 @@ class NativeBackend:
         from GPT_SoVITS.module.models import SynthesizerTrn
 
         self.device = _resolve_device(config)
-        self.dtype = torch.float16 if self.device == "cuda" and config.dtype in {"float16", "half"} else torch.float32
+        self.dtype = resolve_torch_dtype(self.device, config.dtype)
+        if self.device == "cuda":
+            # S4-B1.2: TF32 独立开关，仅作用于 CUDA FP32 矩阵乘，不与模型 dtype 混为一谈
+            torch.backends.cuda.matmul.allow_tf32 = bool(config.allow_tf32)
+            torch.backends.cudnn.allow_tf32 = bool(config.allow_tf32)
         bind_model(device=self.device, dtype=str(self.dtype).removeprefix("torch."))
         gpt_checkpoint, _ = _load_checkpoint(spec.gpt_path, checkpoint="model.gpt.deserialize")
         sovits_checkpoint, sovits_header = _load_checkpoint(spec.sovits_path, checkpoint="model.sovits.deserialize")
@@ -164,6 +248,10 @@ class NativeBackend:
             )
         with runtime_checkpoint(None, RuntimePhase.MODEL, "model.sovits.weights", "CHECKPOINT_KEY_MISSING"):
             _load_state_checked(self.vq_model, sovits_checkpoint["weight"], allow_missing=self._SOVITS_MISSING_ALLOWLIST)
+        if config.enable_remove_weight_norm:
+            self._weight_norm_removed_count = remove_sovits_weight_norm_explicit(self.vq_model)
+        else:
+            self._weight_norm_removed_count = 0
         self.sample_rate = int(data_config.sampling_rate)
         with runtime_checkpoint(None, RuntimePhase.DEVICE, "device.models", "DEVICE_TRANSFER_FAILED"):
             self.t2s_model.to(device=self.device, dtype=self.dtype).eval()
@@ -180,6 +268,11 @@ class NativeBackend:
             cnhubert_path=config.cnhubert_path,
             bert_path=config.bert_path,
             frontend_pool=config.frontend_pool,
+            enable_static_kv=config.enable_static_kv,
+            enable_ge_cache=config.enable_ge_cache,
+            enable_inference_mode=config.enable_inference_mode,
+            enable_cuda_graph=config.enable_cuda_graph,
+            sovits_revision=spec.model_revision or spec.sovits_path,
         )
         self._closed = False
 
@@ -212,7 +305,7 @@ class NativeBackend:
 
         if device == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("CUDA is not available")
-        target_dtype = torch.float16 if device == "cuda" and dtype in {"float16", "half"} else torch.float32
+        target_dtype = resolve_torch_dtype(device, dtype)
         previous_device, previous_dtype = self.device, self.dtype
         try:
             self._delegate.move_to(device, target_dtype)

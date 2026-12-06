@@ -96,21 +96,37 @@ def _build_inference(tmp_path, monkeypatch, *, decoder_frame_count: int = 14) ->
     backend.tokenizer = None
     backend.bert_model = None
 
-    def text_features(text, language, version, tokenizer, bert_model, device, dtype, resolution=None, *, g2pw_factory=None):
-        phones = [11, 12, 13] if text == "参考文本。" else [21, 22]
-        return phones, torch.zeros((1024, len(phones)), dtype=torch.float32), text
+    def text_features(text, language, **kwargs):
+        from runtime.gsv.language import LanguageResolution, LanguageSpan
+        from runtime.gsv.text import TextFrontendOutput
 
-    monkeypatch.setattr(native, "_clean_text_features", text_features)
+        phones = (11, 12, 13) if text == "参考文本。" else (21, 22)
+        resolution = kwargs.get("resolution") or LanguageResolution(language, (LanguageSpan(text, language),))
+        return TextFrontendOutput(
+            phones=phones,
+            bert=torch.zeros((1024, len(phones)), dtype=torch.float32),
+            norm_text=text,
+            resolution=resolution,
+        )
+
+    def semantic_run(**kwargs):
+        from runtime.gsv.semantic import SemanticOutput
+
+        return SemanticOutput(tokens=(101, 102, 103, 104), stop_reason="eos", mode="fake")
+
+    monkeypatch.setattr(native, "run_text_frontend", text_features)
+    monkeypatch.setattr(backend._semantic_runner, "run", semantic_run)
 
     def prepare_reference(request, control, observer):
-        phones, bert, text = native._clean_text_features(
-            request.text, request.language, "v2Pro", None, None, "cpu", torch.float32, request.language_resolution
+        out = native.run_text_frontend(
+            request.text, request.language, version="v2Pro", tokenizer=None, bert_model=None,
+            device="cpu", dtype=torch.float32, resolution=request.language_resolution,
         )
         return {
             "semantic": np.asarray([7, 8, 9], dtype=np.int64),
             "spectrogram": torch.ones((1, 704, 12), dtype=torch.float32),
             "speaker": torch.ones((1, 2048), dtype=torch.float32),
-            "phones": phones, "bert": bert, "text": text,
+            "phones": list(out.phones), "bert": out.bert, "text": out.norm_text,
         }
 
     backend.prepare_reference = prepare_reference
@@ -217,15 +233,30 @@ def test_render_segment_base_prefers_detected_language_for_auto_segment(tmp_path
             reference_language="zh",
         )
     )
-    calls: list[tuple[str, str, str | None]] = []
+    calls: list[tuple[str, str]] = []
 
-    def fake_get_phones_and_bert(text, language, version, tokenizer, bert_model, device, dtype, resolution=None, *, g2pw_factory=None):
-        del version
+    def fake_run_text_frontend(text, language, **kwargs):
+        from runtime.gsv.language import LanguageResolution, LanguageSpan
+        from runtime.gsv.text import TextFrontendOutput
+
         calls.append((text, language))
         width = 3 if len(calls) == 1 else 2
-        return [11] * width, torch.zeros((1024, width), dtype=torch.float32), text
+        res = kwargs.get("resolution") or LanguageResolution(language, (LanguageSpan(text, language),))
+        return TextFrontendOutput(
+            phones=(11,) * width,
+            bert=torch.zeros((1024, width), dtype=torch.float32),
+            norm_text=text,
+            resolution=res,
+        )
 
-    monkeypatch.setattr(native, "_clean_text_features", fake_get_phones_and_bert)
+    monkeypatch.setattr(native, "run_text_frontend", fake_run_text_frontend)
+    # 避免无 lid.176.bin 时真实调用 fast_langdetect
+    from runtime.gsv.language import LanguageResolution, LanguageSpan
+    monkeypatch.setattr(
+        inference._runtime._language,
+        "resolve_or_reuse",
+        lambda decl, txt, res=None, **kw: LanguageResolution("en", (LanguageSpan(txt, "en"),), source_text=txt, declared_language=decl),
+    )
     segment = EditableSegment(
         segment_id="seg-auto-en",
         document_id="doc-1",

@@ -41,13 +41,14 @@ class AppSettings:
     gpu_min_free_mb: int = 2048
     gpu_reserve_mb_for_load: int = 4096
     inference_device: str = "auto"
-    inference_dtype: str = "float32"
+    inference_dtype: str = "auto"
+    allow_tf32: bool = False
 
     def __post_init__(self) -> None:
         if self.inference_device not in {"auto", "cpu", "cuda"}:
             raise ValueError("inference_device must be auto, cpu, or cuda")
-        if self.inference_dtype not in {"float32", "float16"}:
-            raise ValueError("inference_dtype must be float32 or float16")
+        if self.inference_dtype not in {"auto", "float32", "float16", "bfloat16"}:
+            raise ValueError("inference_dtype must be auto, float32, float16, or bfloat16")
         resolved_project_root = self.project_root.resolve()
         distribution_kind = _normalize_distribution_kind(self.distribution_kind)
         app_core_root = (
@@ -387,5 +388,6 @@ def get_settings() -> AppSettings:
         gpu_min_free_mb=gpu_min_free_mb,
         gpu_reserve_mb_for_load=gpu_reserve_mb_for_load,
         inference_device=os.environ.get("NEO_TTS_DEVICE", "auto").strip().lower(),
-        inference_dtype=os.environ.get("NEO_TTS_DTYPE", "float32").strip().lower(),
+        inference_dtype=os.environ.get("NEO_TTS_DTYPE", "auto").strip().lower(),
+        allow_tf32=os.environ.get("NEO_TTS_ALLOW_TF32", "false").strip().lower() in {"1", "true", "yes", "on"},
     )

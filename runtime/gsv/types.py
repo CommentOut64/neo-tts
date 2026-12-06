@@ -24,7 +24,7 @@ def _mapping(value: Mapping[str, Any] | None) -> Mapping[str, Any]:
 class RuntimeConfig:
     resources_root: str
     device: str = "cpu"
-    dtype: str = "float32"
+    dtype: str = "auto"
     g2p_provider: str = "official"
     processing_revision: str = "s1"
     cache_budget: int = 0
@@ -34,6 +34,14 @@ class RuntimeConfig:
     frontend_pool: Any = field(default=None, repr=False, compare=False)
     cnhubert_path: str | None = None
     bert_path: str | None = None
+    # S4-B 独立加速开关（每项独立可测、可回退）
+    allow_tf32: bool = False
+    enable_static_kv: bool = True
+    enable_remove_weight_norm: bool = True
+    enable_ge_cache: bool = True
+    enable_inference_mode: bool = True
+    # None 表示自动策略：仅在 CUDA 半精度（float16/bfloat16）下启用，FP32/CPU 保持关闭；显式 bool 可强制覆盖
+    enable_cuda_graph: bool | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "resources_root", _absolute(self.resources_root))
@@ -45,8 +53,8 @@ class RuntimeConfig:
             raise ValueError("cache_budget cannot be negative")
         if self.reference_cache_entries < 1 or self.reference_cache_bytes < 0:
             raise ValueError("reference cache limits must be non-negative")
-        if self.dtype not in {"float32", "float16", "half"}:
-            raise ValueError("dtype must be float32 or float16")
+        if self.dtype not in {"auto", "float32", "float16", "bfloat16", "half"}:
+            raise ValueError("dtype must be auto, float32, float16, or bfloat16")
         for name in ("cnhubert_path", "bert_path"):
             value = getattr(self, name)
             if value is not None:

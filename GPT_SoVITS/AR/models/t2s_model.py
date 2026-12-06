@@ -263,6 +263,93 @@ class T2SBlock:
         )
         return x, k_cache, v_cache
 
+    def process_prompt_static_kv(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor,
+        k_buf: torch.Tensor,
+        v_buf: torch.Tensor,
+        prompt_len: int,
+    ) -> torch.Tensor:
+        """S4-B1.1: Prefill 阶段直接写入预分配 BHSD 静态 KV 缓冲 [B, H, max_len, D]。"""
+        qkv = F.linear(x, self.qkv_w, self.qkv_b)
+        batch_size = qkv.shape[0]
+        q = qkv[:, :, : self.hidden_dim].view(batch_size, prompt_len, self.num_heads, self.head_dim).transpose(1, 2)
+        k = qkv[:, :, self.hidden_dim : self.hidden_dim * 2].view(batch_size, prompt_len, self.num_heads, self.head_dim).transpose(1, 2)
+        v = qkv[:, :, self.hidden_dim * 2 :].view(batch_size, prompt_len, self.num_heads, self.head_dim).transpose(1, 2)
+
+        k_buf[:, :, :prompt_len, :].copy_(k)
+        v_buf[:, :, :prompt_len, :].copy_(v)
+
+        attn = F.scaled_dot_product_attention(q, k, v, ~attn_mask)
+        attn = attn.transpose(1, 2).reshape(batch_size, prompt_len, self.hidden_dim)
+        attn = F.linear(attn, self.out_w, self.out_b)
+
+        x = x + attn
+        x = F.layer_norm(x, [self.hidden_dim], self.norm_w1, self.norm_b1, self.norm_eps1)
+        x = x + self.mlp.forward(x)
+        x = F.layer_norm(x, [self.hidden_dim], self.norm_w2, self.norm_b2, self.norm_eps2)
+        return x
+
+    def decode_next_token_static_kv(
+        self,
+        x: torch.Tensor,
+        k_buf: torch.Tensor,
+        v_buf: torch.Tensor,
+        cur_pos: int,
+    ) -> torch.Tensor:
+        """S4-B1.1: 单步 Decode 原地写入静态 BHSD KV 缓冲，并通过 narrow 传入无 mask SDPA。"""
+        qkv = F.linear(x, self.qkv_w, self.qkv_b)
+        batch_size = qkv.shape[0]
+        q = qkv[:, :, : self.hidden_dim].view(batch_size, 1, self.num_heads, self.head_dim).transpose(1, 2)
+        k = qkv[:, :, self.hidden_dim : self.hidden_dim * 2].view(batch_size, 1, self.num_heads, self.head_dim).transpose(1, 2)
+        v = qkv[:, :, self.hidden_dim * 2 :].view(batch_size, 1, self.num_heads, self.head_dim).transpose(1, 2)
+
+        k_buf[:, :, cur_pos : cur_pos + 1, :].copy_(k)
+        v_buf[:, :, cur_pos : cur_pos + 1, :].copy_(v)
+
+        cur_len = cur_pos + 1
+        k_att = k_buf.narrow(2, 0, cur_len)
+        v_att = v_buf.narrow(2, 0, cur_len)
+
+        attn = F.scaled_dot_product_attention(q, k_att, v_att)
+        attn = attn.transpose(1, 2).reshape(batch_size, 1, self.hidden_dim)
+        attn = F.linear(attn, self.out_w, self.out_b)
+
+        x = x + attn
+        x = F.layer_norm(x, [self.hidden_dim], self.norm_w1, self.norm_b1, self.norm_eps1)
+        x = x + self.mlp.forward(x)
+        x = F.layer_norm(x, [self.hidden_dim], self.norm_w2, self.norm_b2, self.norm_eps2)
+        return x
+
+    def decode_next_token_cuda_graph(
+        self,
+        x: torch.Tensor,
+        k_buf: torch.Tensor,
+        v_buf: torch.Tensor,
+        pos_tensor: torch.Tensor,
+        valid_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """S4-B2: CUDA Graph 友好的静态地址单步 Decode（无 Python 动态 slice，零 CPU-GPU 同步）。"""
+        qkv = F.linear(x, self.qkv_w, self.qkv_b)
+        batch_size = qkv.shape[0]
+        q = qkv[:, :, : self.hidden_dim].view(batch_size, 1, self.num_heads, self.head_dim).transpose(1, 2)
+        k = qkv[:, :, self.hidden_dim : self.hidden_dim * 2].view(batch_size, 1, self.num_heads, self.head_dim).transpose(1, 2)
+        v = qkv[:, :, self.hidden_dim * 2 :].view(batch_size, 1, self.num_heads, self.head_dim).transpose(1, 2)
+
+        k_buf.index_copy_(2, pos_tensor, k)
+        v_buf.index_copy_(2, pos_tensor, v)
+
+        attn = F.scaled_dot_product_attention(q, k_buf, v_buf, attn_mask=valid_mask)
+        attn = attn.transpose(1, 2).reshape(batch_size, 1, self.hidden_dim)
+        attn = F.linear(attn, self.out_w, self.out_b)
+
+        x = x + attn
+        x = F.layer_norm(x, [self.hidden_dim], self.norm_w1, self.norm_b1, self.norm_eps1)
+        x = x + self.mlp.forward(x)
+        x = F.layer_norm(x, [self.hidden_dim], self.norm_w2, self.norm_b2, self.norm_eps2)
+        return x
+
 
 class T2STransformer(nn.Module):
     def __init__(self, num_blocks: int, blocks: List[T2SBlock]):
@@ -300,6 +387,41 @@ class T2STransformer(nn.Module):
                 x, k_cache[i], v_cache[i], attn_mask, torch_sdpa, idx
             )
         return x, k_cache, v_cache
+
+    def process_prompt_static_kv(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor,
+        k_cache: List[torch.Tensor],
+        v_cache: List[torch.Tensor],
+        prompt_len: int,
+    ) -> torch.Tensor:
+        for i in range(self.num_blocks):
+            x = self.blocks[i].process_prompt_static_kv(x, attn_mask, k_cache[i], v_cache[i], prompt_len)
+        return x
+
+    def decode_next_token_static_kv(
+        self,
+        x: torch.Tensor,
+        k_cache: List[torch.Tensor],
+        v_cache: List[torch.Tensor],
+        cur_pos: int,
+    ) -> torch.Tensor:
+        for i in range(self.num_blocks):
+            x = self.blocks[i].decode_next_token_static_kv(x, k_cache[i], v_cache[i], cur_pos)
+        return x
+
+    def decode_next_token_cuda_graph(
+        self,
+        x: torch.Tensor,
+        k_cache: List[torch.Tensor],
+        v_cache: List[torch.Tensor],
+        pos_tensor: torch.Tensor,
+        valid_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        for i in range(self.num_blocks):
+            x = self.blocks[i].decode_next_token_cuda_graph(x, k_cache[i], v_cache[i], pos_tensor, valid_mask)
+        return x
 
 
 class Text2SemanticDecoder(nn.Module):

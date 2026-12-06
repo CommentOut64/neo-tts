@@ -92,11 +92,44 @@ def _equal_power_crossfade(left_audio: np.ndarray, right_audio: np.ndarray) -> n
 
 
 class AcousticRunner:
-    """SoVITS 声学解码与边界渲染执行器。"""
+    """SoVITS 声学解码与边界渲染执行器（支持 CPU FP32 clone 的 ge conditioning 缓存与 inference_mode）。"""
 
-    def __init__(self, vq_model, hps) -> None:
+    def __init__(self, vq_model, hps, *, max_ge_cache_entries: int = 16) -> None:
         self.vq_model = vq_model
         self.hps = hps
+        self._max_ge_cache_entries = max(1, int(max_ge_cache_entries))
+        self._ge_cache: dict[tuple[str, ...], tuple[Any, Any]] = {}
+
+    def clear_ge_cache(self) -> None:
+        self._ge_cache.clear()
+
+    def _resolve_ge(
+        self,
+        *,
+        spec_tensor,
+        sv_tensor,
+        ge_cache_key: tuple[str, ...] | None,
+        enable_ge_cache: bool,
+        device: str,
+        dtype,
+    ):
+        if not enable_ge_cache or ge_cache_key is None or not hasattr(self.vq_model, "compute_reference_ge"):
+            return None, None
+        cached = self._ge_cache.get(ge_cache_key)
+        if cached is not None:
+            ge_cpu, ge_enc_cpu = cached
+            return ge_cpu.to(device=device, dtype=dtype), ge_enc_cpu.to(device=device, dtype=dtype)
+        ge, ge_enc = self.vq_model.compute_reference_ge([spec_tensor], [sv_tensor])
+        # 严格遵守 S2/S4 CPU FP32 clone 缓存规则：在 inference_mode(False) 下克隆以彻底解除 inference tensor 标志
+        import torch
+
+        with torch.inference_mode(False):
+            ge_cpu = ge.detach().cpu().float().clone()
+            ge_enc_cpu = ge_enc.detach().cpu().float().clone()
+        if len(self._ge_cache) >= self._max_ge_cache_entries:
+            self._ge_cache.pop(next(iter(self._ge_cache)))
+        self._ge_cache[ge_cache_key] = (ge_cpu, ge_enc_cpu)
+        return ge, ge_enc
 
     def render_segment(
         self,
@@ -108,6 +141,9 @@ class AcousticRunner:
         config,
         device: str,
         dtype,
+        ge_cache_key: tuple[str, ...] | None = None,
+        enable_ge_cache: bool = True,
+        enable_inference_mode: bool = True,
         control=None,
         observer=None,
     ) -> AcousticOutput:
@@ -118,14 +154,34 @@ class AcousticRunner:
         phone_tensor = None
         spec_tensor = None
         sv_tensor = None
+        ge_tensor = None
+        ge_enc_tensor = None
         audio = None
         frames = None
+        ctx = torch.inference_mode() if enable_inference_mode else torch.no_grad()
         try:
-            with torch.no_grad(), runtime_checkpoint(observer, RuntimePhase.ACOUSTIC, "acoustic.decode", "ACOUSTIC_FAILED", control):
+            with ctx, runtime_checkpoint(observer, RuntimePhase.ACOUSTIC, "acoustic.decode", "ACOUSTIC_FAILED", control):
                 semantic_tensor = torch.tensor(semantic_tokens, dtype=torch.long, device=device).view(1, 1, -1)
                 phone_tensor = torch.tensor(phones, dtype=torch.long, device=device).unsqueeze(0)
                 spec_tensor = spec.to(device=device, dtype=dtype)
                 sv_tensor = sv_emb.to(device=device, dtype=dtype)
+                ge_tensor, ge_enc_tensor = self._resolve_ge(
+                    spec_tensor=spec_tensor,
+                    sv_tensor=sv_tensor,
+                    ge_cache_key=ge_cache_key,
+                    enable_ge_cache=enable_ge_cache,
+                    device=device,
+                    dtype=dtype,
+                )
+
+                decode_kwargs = {
+                    "noise_scale": config.noise_scale,
+                    "speed": config.speed,
+                    "sv_emb": [sv_tensor],
+                }
+                if ge_tensor is not None:
+                    decode_kwargs["precomputed_ge"] = ge_tensor
+                    decode_kwargs["precomputed_ge_enc"] = ge_enc_tensor
 
                 if getattr(config, "seed", None) is not None:
                     # 局部保护 RNG 状态，确保固定 seed 下声学采样可复现且不污染外部 RNG
@@ -136,23 +192,19 @@ class AcousticRunner:
                             semantic_tensor,
                             phone_tensor,
                             [spec_tensor],
-                            noise_scale=config.noise_scale,
-                            speed=config.speed,
-                            sv_emb=[sv_tensor],
+                            **decode_kwargs,
                         )
                 else:
                     audio, trace, frames = self.vq_model.decode_with_trace(
                         semantic_tensor,
                         phone_tensor,
                         [spec_tensor],
-                        noise_scale=config.noise_scale,
-                        speed=config.speed,
-                        sv_emb=[sv_tensor],
+                        **decode_kwargs,
                     )
 
                 check_cancelled(control, "acoustic.complete", observer)
                 waveform = audio[0][0] if audio.dim() == 3 else audio.reshape(-1)
-                waveform_np = waveform.detach().cpu().float().numpy()
+                waveform_np = waveform.detach().cpu().float().numpy().copy()
                 _check_finite_waveform(waveform_np, "acoustic.validate", control)
                 peak = float(np.max(np.abs(waveform_np), initial=0.0))
                 if peak > 1.0:
@@ -188,7 +240,7 @@ class AcousticRunner:
                 timings={"sovits_ms": elapsed_ms},
             )
         finally:
-            del semantic_tensor, phone_tensor, spec_tensor, sv_tensor, audio, frames
+            del semantic_tensor, phone_tensor, spec_tensor, sv_tensor, ge_tensor, ge_enc_tensor, audio, frames
 
     def render_boundary(
         self,

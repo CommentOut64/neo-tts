@@ -83,6 +83,11 @@ class NativeInferenceBackend:
         cnhubert_path=None,
         bert_path=None,
         frontend_pool=None,
+        enable_static_kv: bool = True,
+        enable_ge_cache: bool = True,
+        enable_inference_mode: bool = True,
+        enable_cuda_graph: bool | None = None,
+        sovits_revision: str = "",
     ) -> None:
         self.t2s_model = t2s_model
         self.vq_model = vq_model
@@ -98,6 +103,11 @@ class NativeInferenceBackend:
         self._frontend_revisions: tuple[str, str, str] = ()
         self._frontends_ready = False
         self._closed = False
+        self.enable_static_kv = enable_static_kv
+        self.enable_ge_cache = enable_ge_cache
+        self.enable_inference_mode = enable_inference_mode
+        self.enable_cuda_graph = enable_cuda_graph
+        self._sovits_revision = sovits_revision
 
         self._g2pw_manager = G2PWManager(
             resources_root=self.resources_root,
@@ -116,6 +126,13 @@ class NativeInferenceBackend:
     @_g2pw.setter
     def _g2pw(self, value) -> None:
         self._g2pw_manager._g2pw = value
+
+    def _should_use_cuda_graph(self) -> bool:
+        import torch
+
+        if self.enable_cuda_graph is not None:
+            return bool(self.enable_cuda_graph)
+        return self.device == "cuda" and self.dtype in (torch.float16, torch.bfloat16)
 
     def _ensure_frontends(self) -> None:
         if self._frontends_ready:
@@ -286,6 +303,9 @@ class NativeInferenceBackend:
                 temperature=config.temperature,
                 early_stop_num=1500,
                 seed=getattr(config, "seed", None),
+                enable_static_kv=self.enable_static_kv,
+                enable_inference_mode=self.enable_inference_mode,
+                enable_cuda_graph=self._should_use_cuda_graph(),
                 control=control,
                 observer=observer,
             )
@@ -293,14 +313,32 @@ class NativeInferenceBackend:
             del ref_bert, prompt, text_bert, all_phones, all_bert
 
         # 3. SoVITS acoustic stage
+        spec_obj = features["spectrogram"]
+        sv_obj = features["speaker"]
+        sv_rev = self._frontend_revisions[2] if len(self._frontend_revisions) >= 3 else ""
+        audio_rev = str(features.get("audio_revision") or "")
+        # S4-B1.3: ge 缓存 key 严格包含 sovits_revision / sv_revision / speaker_audio_sha256 / dtype / conditioning 内容摘要
+        spec_sig = f"{tuple(getattr(spec_obj, 'shape', ()))}:{float(spec_obj.sum().item()):.6f}" if hasattr(spec_obj, "sum") else ""
+        sv_sig = f"{tuple(getattr(sv_obj, 'shape', ()))}:{float(sv_obj.sum().item()):.6f}" if hasattr(sv_obj, "sum") else ""
+        ge_cache_key = (
+            self._sovits_revision,
+            sv_rev,
+            audio_rev,
+            str(self.dtype),
+            spec_sig,
+            sv_sig,
+        )
         acoustic_out = self._acoustic_runner.render_segment(
             semantic_tokens=semantic_out.tokens,
             phones=text_out.phones,
-            spec=features["spectrogram"],
-            sv_emb=features["speaker"],
+            spec=spec_obj,
+            sv_emb=sv_obj,
             config=config,
             device=self.device,
             dtype=self.dtype,
+            ge_cache_key=ge_cache_key,
+            enable_ge_cache=self.enable_ge_cache,
+            enable_inference_mode=self.enable_inference_mode,
             control=control,
             observer=observer,
         )
@@ -325,7 +363,7 @@ class NativeInferenceBackend:
                 {
                     "device": self.device,
                     "dtype": dtype_str,
-                    "mode": "dynamic_kv",
+                    "mode": semantic_out.mode,
                     "g2p_ms": f"{text_out.timings.get('g2p_ms', 0.0):.1f}",
                     "bert_ms": f"{text_out.timings.get('bert_ms', 0.0):.1f}",
                     "prefill_ms": f"{semantic_out.timings.get('prefill_ms', 0.0):.1f}",
@@ -402,6 +440,8 @@ class NativeInferenceBackend:
         self._closed = True
         self.t2s_model = None
         self.vq_model = None
+        self._semantic_runner.reset_cuda_graphs()
+        self._acoustic_runner.clear_ge_cache()
         self._g2pw_manager.release()
         if self._frontend_pool is not None:
             self._frontend_pool.release(self._frontend_pool_key)
@@ -416,6 +456,9 @@ class NativeInferenceBackend:
     def move_to(self, device: str, dtype) -> None:
         import torch
 
+        # S4-B2 / B1.3: 设备或精度迁移前必须彻底销毁所有 CUDA Graph 捕获并清空 ge 缓存（防止跨精度复用已舍入 ge）
+        self._semantic_runner.reset_cuda_graphs()
+        self._acoustic_runner.clear_ge_cache()
         self.t2s_model.to(device=device, dtype=dtype)
         if hasattr(self.t2s_model, "rebuild_inference_blocks"):
             self.t2s_model.rebuild_inference_blocks()

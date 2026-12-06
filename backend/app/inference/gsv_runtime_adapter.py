@@ -91,23 +91,24 @@ class _RuntimeObserver:
             self.callback(update)
 
     def on_error(self, info):
-        runtime_logger.log(
-            info.severity.upper(),
-            f"event=stage.failed code={info.error_code} phase={info.phase.value} "
+        # S4-A4 禁噪红线：Runtime 边界 diagnostics._flush_failures 已记录单行 stage.failed，
+        # 此处不再重复刷第二条 ERROR，避免跨层重复告警。
+        runtime_logger.debug(
+            f"event=stage.failed.observed code={info.error_code} phase={info.phase.value} "
             f"checkpoint={info.checkpoint} request_id={info.request_id} job_id={info.job_id} "
-            f"segment_id={info.segment_id} edge_id={info.edge_id}",
+            f"segment_id={info.segment_id} edge_id={info.edge_id}"
         )
 
 
 class GSVRuntimeEngineAdapter:
     """Application DTO adapter; computation and ownership stay in ``runtime.gsv``."""
 
-    def __init__(self, gpt_path: str, sovits_path: str, resources_root: str, *, device="auto", dtype="float32", cnhubert_path=None, bert_path=None, frontend_pool=None, reference_path_resolver=None) -> None:
+    def __init__(self, gpt_path: str, sovits_path: str, resources_root: str, *, device="auto", dtype="auto", allow_tf32: bool = False, cnhubert_path=None, bert_path=None, frontend_pool=None, reference_path_resolver=None) -> None:
         self._reference_path_resolver = reference_path_resolver or (
             lambda path: str(resolve_runtime_path(path, project_root=Path(resources_root)))
         )
         self._spec = ModelSpec(gpt_path, sovits_path)
-        self._runtime = GSVRuntime(RuntimeConfig(resources_root, device=device, dtype=dtype, cnhubert_path=cnhubert_path, bert_path=bert_path, frontend_pool=frontend_pool))
+        self._runtime = GSVRuntime(RuntimeConfig(resources_root, device=device, dtype=dtype, allow_tf32=allow_tf32, cnhubert_path=cnhubert_path, bert_path=bert_path, frontend_pool=frontend_pool))
         self._lease = self._runtime.load_model(self._spec, observer=_RuntimeObserver())
         self.hps = SimpleNamespace(data=SimpleNamespace(sampling_rate=self._lease.identity.sample_rate))
         self._target_device = self._lease.identity.device
@@ -124,7 +125,9 @@ class GSVRuntimeEngineAdapter:
             observer=_RuntimeObserver(progress_callback, status="preparing", reference_progress=True),
         )
         payload = features.payload
+        extra_overrides = dict(getattr(resolved_context, "extra_overrides", None) or {})
         config = {
+            **extra_overrides,
             "speed": resolved_context.speed,
             "top_k": resolved_context.top_k,
             "top_p": resolved_context.top_p,
@@ -221,6 +224,7 @@ class GSVRuntimeEngineAdapter:
             core_audio=np.asarray(result.audio, dtype=np.float32).copy(),
             right_margin_audio=np.asarray(result.right_margin_audio, dtype=np.float32).copy(),
             trace=trace,
+            edit_context=dict(getattr(result, "edit_context", None) or {}),
         )
 
     def render_boundary_asset(self, left_asset, right_asset, edge, context, *, should_cancel=None):
@@ -352,6 +356,14 @@ class GSVRuntimeEngineAdapter:
             sample_rate=self._lease.identity.sample_rate,
             semantic_tokens=tuple(np.asarray(context.reference_semantic_tokens).reshape(-1).tolist()),
             phones=tuple(context.prompt_phones),
+            metadata={
+                "reference_language": (
+                    context.reference_language.strip().lower()
+                    if isinstance(context.reference_language, str) and context.reference_language.strip().lower() in {"zh", "ja"}
+                    else None
+                ),
+                "audio_revision": context.reference_audio_fingerprint,
+            },
             payload={
                 "semantic": np.asarray(context.reference_semantic_tokens),
                 "spectrogram": context.reference_spectrogram,
@@ -416,4 +428,5 @@ class GSVRuntimeEngineAdapter:
             left_margin_audio=np.asarray(asset.left_margin_audio, dtype=np.float32).copy(),
             right_margin_audio=np.asarray(asset.right_margin_audio, dtype=np.float32).copy(),
             trace=dict(asset.trace or {}),
+            edit_context=dict(getattr(asset, "edit_context", None) or {}),
         )

@@ -33,7 +33,8 @@ def build_model_cache_from_settings(*, settings: Any, model_cache_cls: type["PyT
         "gpu_min_free_mb": settings.gpu_min_free_mb,
         "gpu_reserve_mb_for_load": settings.gpu_reserve_mb_for_load,
         "inference_device": getattr(settings, "inference_device", "auto"),
-        "inference_dtype": getattr(settings, "inference_dtype", "float32"),
+        "inference_dtype": getattr(settings, "inference_dtype", "auto"),
+        "allow_tf32": getattr(settings, "allow_tf32", False),
     }
     supported_parameters = inspect.signature(model_cache_cls).parameters
     constructor_kwargs = {
@@ -59,7 +60,8 @@ class PyTorchModelCache:
         gpu_min_free_mb: int = 2048,
         gpu_reserve_mb_for_load: int = 4096,
         inference_device: str = "auto",
-        inference_dtype: str = "float32",
+        inference_dtype: str = "auto",
+        allow_tf32: bool = False,
         cuda_mem_get_info: CudaMemGetInfo | None = None,
     ) -> None:
         self._project_root = project_root
@@ -70,6 +72,7 @@ class PyTorchModelCache:
         self._bert_path = self._resolve_path(bert_path)
         self._inference_device = inference_device
         self._inference_dtype = inference_dtype
+        self._allow_tf32 = bool(allow_tf32)
         self._engine_factory = engine_factory or self._build_engine
         self._warmup_hook = warmup_hook
         self._gpu_offload_enabled = gpu_offload_enabled
@@ -384,6 +387,7 @@ class PyTorchModelCache:
         engine = GSVRuntimeEngineAdapter(
             gpt_path, sovits_path, str(self._resources_root or self._project_root),
             device=self._inference_device, dtype=self._inference_dtype,
+            allow_tf32=self._allow_tf32,
             cnhubert_path=cnhubert_path, bert_path=bert_path,
             frontend_pool=self._frontend_pool,
             reference_path_resolver=self._resolve_path,
