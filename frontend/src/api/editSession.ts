@@ -361,6 +361,8 @@ export function subscribeRenderJobEvents(jobId: string, handlers: RenderJobEvent
     'job_paused',
     'job_resumed',
     'job_cancelled_partial',
+    'runtime_error',
+    'job_failed',
   ]
 
   const listeners = eventTypes.map((eventType) => {

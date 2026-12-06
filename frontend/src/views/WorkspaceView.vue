@@ -25,6 +25,7 @@ import {
 } from '@/features/reference-binding'
 import type { ReferenceSelectionByBinding, VoiceProfile } from '@/types/tts'
 import { useRuntimeState } from '@/composables/useRuntimeState'
+import { formatRuntimeError } from '@/utils/runtimeErrorMapper'
 import { resolveInitializeReferenceAudioPath } from '@/utils/referenceAudioSelection'
 import { useParameterPanel } from '@/composables/useParameterPanel'
 import { useWorkspaceDialogState } from '@/composables/useWorkspaceDialogState'
@@ -71,7 +72,13 @@ const {
   setText,
   setTextLanguage,
 } = useInputDraft()
-const { currentRenderJob, recoverableCheckpoint, isResumingCheckpoint, resumeJob } = useRuntimeState()
+const { currentRenderJob, recoverableCheckpoint, isResumingCheckpoint, resumeJob, lastRuntimeError } = useRuntimeState()
+
+watch(lastRuntimeError, (runtimeErr) => {
+  if (runtimeErr) {
+    ElMessage.error(formatRuntimeError(runtimeErr).summary)
+  }
+})
 const parameterPanel = useParameterPanel()
 const workspaceDraftPersistence = useWorkspaceDraftPersistence()
 const lightEdit = useWorkspaceLightEdit()
@@ -973,7 +980,7 @@ async function resumeCheckpoint() {
   try {
     await resumeJob()
   } catch (error) {
-    ElMessage.error(`继续生成失败：${error instanceof Error ? error.message : String(error)}`)
+    ElMessage.error(`继续生成失败：${formatRuntimeError(error).summary}`)
   }
 }
 

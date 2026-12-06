@@ -12,6 +12,7 @@ import AudioResultPanel from '@/components/AudioResultPanel.vue'
 import { useInferenceRuntime } from '@/composables/useInferenceRuntime'
 import { useInferenceParamsCache } from '@/composables/useInferenceParamsCache'
 import InferenceControlBar from '@/components/InferenceControlBar.vue'
+import { formatRuntimeError } from '@/utils/runtimeErrorMapper'
 
 // Models
 const voices = ref<VoiceProfile[]>([])
@@ -138,8 +139,9 @@ async function handleInference() {
       ElMessage.warning('当前已有推理任务，请先暂停或等待完成')
       removeFromQueue(pending)
     } else {
-      markError(pending, (err as Error).message)
-      ElMessage.error(`推理失败: ${(err as Error).message}`)
+      const formatted = formatRuntimeError(err)
+      markError(pending, formatted.summary)
+      ElMessage.error(`推理失败: ${formatted.summary}`)
     }
   } finally {
     isInferring.value = false

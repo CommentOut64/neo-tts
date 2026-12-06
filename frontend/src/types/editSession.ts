@@ -11,11 +11,26 @@ export interface RenderJobCommitMetadata {
   changed_block_asset_ids?: string[]
 }
 
+export interface RuntimeErrorPayload {
+  code: string
+  phase: string
+  checkpoint: string
+  message: string
+  retryable: boolean
+  action: string
+  request_id?: string | null
+  job_id?: string | null
+  segment_id?: string | null
+  edge_id?: string | null
+}
+
 export interface RenderJobSummary extends RenderJobCommitMetadata {
   job_id: string
   status: RenderJobStatus
   progress: number
   message: string
+  error_code?: string | null
+  runtime_error?: RuntimeErrorPayload | null
 }
 
 export interface RenderJob extends RenderJobSummary {
@@ -455,6 +470,8 @@ export type RenderJobEventType =
   | 'job_paused'
   | 'job_resumed'
   | 'job_cancelled_partial'
+  | 'runtime_error'
+  | 'job_failed'
 
 export interface RenderJobCommittedPayload {
   committed_document_version: number

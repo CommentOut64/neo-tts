@@ -1,5 +1,8 @@
+import type { RuntimeErrorPayload } from '@/types/editSession'
+
 export class ApiRequestError extends Error {
   readonly statusCode: number | null
+  readonly runtimeError?: RuntimeErrorPayload
   readonly projectError?: {
     code?: unknown
     phase?: unknown
@@ -27,14 +30,43 @@ interface ApiErrorLike {
   code?: string
 }
 
+function isRuntimeEnvelope(envelope: Record<string, unknown>): boolean {
+  if (typeof envelope.checkpoint === 'string' && envelope.checkpoint.length > 0) {
+    return true
+  }
+  const code = typeof envelope.code === 'string' ? envelope.code : ''
+  if (code.startsWith('NEO_') || code === 'MODEL_MISSING') {
+    return false
+  }
+  return typeof envelope.phase === 'string' && envelope.phase !== 'storage' && code.length > 0
+}
+
 export function toApiRequestError(error: ApiErrorLike): ApiRequestError {
   if (typeof error.response?.status === 'number') {
     const detail = error.response.data?.detail
     const envelope = error.response.data?.error
     const message = extractErrorMessage(envelope) ?? extractErrorMessage(detail) ?? `HTTP ${error.response.status}`
     const apiError = new ApiRequestError(message, error.response.status)
-    if (envelope && typeof envelope === "object") {
-      Object.assign(apiError, { projectError: envelope })
+    if (envelope && typeof envelope === 'object') {
+      const record = envelope as Record<string, unknown>
+      if (isRuntimeEnvelope(record)) {
+        Object.assign(apiError, {
+          runtimeError: {
+            code: String(record.code ?? 'UNEXPECTED_RUNTIME_ERROR'),
+            phase: String(record.phase ?? 'lifecycle'),
+            checkpoint: String(record.checkpoint ?? ''),
+            message: String(record.message ?? message),
+            retryable: Boolean(record.retryable),
+            action: String(record.action ?? 'inspect_logs'),
+            request_id: typeof record.request_id === 'string' ? record.request_id : null,
+            job_id: typeof record.job_id === 'string' ? record.job_id : null,
+            segment_id: typeof record.segment_id === 'string' ? record.segment_id : null,
+            edge_id: typeof record.edge_id === 'string' ? record.edge_id : null,
+          } satisfies RuntimeErrorPayload,
+        })
+      } else {
+        Object.assign(apiError, { projectError: envelope })
+      }
     }
     return apiError
   }

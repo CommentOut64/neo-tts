@@ -10,6 +10,7 @@ import type {
   SegmentsInitializedPayload,
   SegmentCompletedPayload,
   CheckpointState,
+  RuntimeErrorPayload,
 } from "@/types/editSession";
 import {
   subscribeRenderJobEvents,
@@ -34,6 +35,7 @@ const isInitialRendering = ref<boolean>(false);
 const lockedSegmentIds = ref<Set<string>>(new Set());
 const recoverableCheckpoint = ref<CheckpointState | null>(null);
 const isResumingCheckpoint = ref(false);
+const lastRuntimeError = ref<RuntimeErrorPayload | null>(null);
 
 let unsubscribeSse: (() => void) | null = null;
 let pollingIntervalId: ReturnType<typeof setInterval> | null = null;
@@ -325,6 +327,7 @@ export function useRuntimeState() {
     pausedJobContext = null;
     currentRenderJob.value = null;
     recoverableCheckpoint.value = null;
+    lastRuntimeError.value = null;
     progressiveSegments.value = [];
     lockedSegmentIds.value = new Set();
     isInitialRendering.value = false;
@@ -355,6 +358,7 @@ export function useRuntimeState() {
     trackedJobOptions = options;
     pausedJobContext = null;
     recoverableCheckpoint.value = null;
+    lastRuntimeError.value = job.runtime_error ?? null;
     emittedCommittedSignature = null;
     currentRenderJob.value = buildTrackedJobSnapshot(job, options);
     lastRenderJobSseActivityAt = 0;
@@ -508,6 +512,52 @@ export function useRuntimeState() {
             currentRenderJob.value?.job_id ?? jobId,
             "cancelled_partial",
           );
+        } else if (type === "runtime_error") {
+          const runtimeErr = payload as RuntimeErrorPayload;
+          if (runtimeErr && typeof runtimeErr === "object" && typeof runtimeErr.code === "string") {
+            lastRuntimeError.value = runtimeErr;
+            if (currentRenderJob.value) {
+              currentRenderJob.value = {
+                ...currentRenderJob.value,
+                error_code: runtimeErr.code,
+                runtime_error: runtimeErr,
+                message: runtimeErr.message || currentRenderJob.value.message,
+              };
+            }
+          }
+        } else if (type === "job_failed") {
+          const failedPayload = payload as {
+            job_id?: string;
+            error_code?: string;
+            message?: string;
+            runtime_error?: RuntimeErrorPayload | null;
+          };
+          const runtimeErr =
+            failedPayload?.runtime_error ?? lastRuntimeError.value ?? null;
+          if (runtimeErr) {
+            lastRuntimeError.value = runtimeErr;
+          }
+          if (currentRenderJob.value) {
+            currentRenderJob.value = {
+              ...currentRenderJob.value,
+              status: "failed",
+              error_code:
+                failedPayload?.error_code ??
+                runtimeErr?.code ??
+                currentRenderJob.value.error_code ??
+                null,
+              runtime_error: runtimeErr ?? currentRenderJob.value.runtime_error ?? null,
+              message:
+                failedPayload?.message ??
+                runtimeErr?.message ??
+                currentRenderJob.value.message,
+            };
+          }
+          resolveTerminalStatus?.("failed");
+          void finishTrackedJob(
+            currentRenderJob.value?.job_id ?? jobId,
+            "failed",
+          );
         }
       },
       onError: (err: any) => {
@@ -587,6 +637,9 @@ export function useRuntimeState() {
         const job = await getRenderJob(jobId);
         if (trackedJobId !== jobId || trackedJobEpoch !== pollingEpoch) return;
         currentRenderJob.value = mergeTrackedJobSnapshot(job);
+        if (job.runtime_error) {
+          lastRuntimeError.value = job.runtime_error;
+        }
         emitRenderJobEvent("job_state_changed", job, jobId);
         const committedPayload = extractCommittedRenderJobPayload(
           job as Partial<RenderJobCommitMetadataShape>,
@@ -620,6 +673,9 @@ export function useRuntimeState() {
     const job = await getRenderJob(jobId);
     if (trackedJobId !== jobId || trackedJobEpoch !== reconcileEpoch) return null;
     currentRenderJob.value = mergeTrackedJobSnapshot(job);
+    if (job.runtime_error) {
+      lastRuntimeError.value = job.runtime_error;
+    }
     emitRenderJobEvent("job_state_changed", job, jobId);
 
     const committedPayload = extractCommittedRenderJobPayload(
@@ -864,6 +920,10 @@ export function useRuntimeState() {
     isResumingCheckpoint,
     installRecoverableCheckpoint,
     resetSessionRuntime,
+    lastRuntimeError,
+    clearRuntimeError: () => {
+      lastRuntimeError.value = null;
+    },
     canMutate,
     trackJob,
     trackExportJob,
