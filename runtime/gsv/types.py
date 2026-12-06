@@ -78,6 +78,9 @@ class ModelIdentity:
     device: str = "cpu"
     dtype: str = "float32"
     capabilities: tuple[str, ...] = ()
+    # S4-A5 面向未来模型族（v3/v4/v5）的边界能力预留标志
+    supports_latent_boundary: bool = True
+    boundary_mode: str = "latent_overlap"
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +93,12 @@ class ModelLease:
 
 @dataclass(frozen=True, slots=True)
 class Control:
+    """推理控制上下文。
+
+    非阻塞取消契约：调用方传入的 ``should_cancel`` 必须是非阻塞、无锁等待、
+    且不访问 GPU 状态的内存标志读取，以确保 GPT 步级取消检查零同步开销。
+    """
+
     request_id: str | None = None
     job_id: str | None = None
     segment_id: str | None = None
@@ -219,6 +228,12 @@ class RenderConfig:
     boundary_overlap_frame_count: int = 6
     boundary_padding_frame_count: int = 4
     boundary_result_frame_count: int = 6
+    seed: int | None = None
+    # S4-A5 面向未来模型族的参数透传位（对未知模型专属参数不报错丢弃）
+    extra: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "extra", _mapping(self.extra))
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,11 +270,14 @@ class SegmentResult:
     left_margin_audio: Any = None
     right_margin_audio: Any = None
     trace: Mapping[str, Any] = field(default_factory=dict)
+    # S4-A5 不透明边界编辑载荷（仅由对应模型族 acoustic.render_boundary 消费）
+    edit_context: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "phones", tuple(self.phones))
         object.__setattr__(self, "semantic", tuple(self.semantic))
         object.__setattr__(self, "trace", _mapping(self.trace))
+        object.__setattr__(self, "edit_context", _mapping(self.edit_context))
 
 
 @dataclass(frozen=True, slots=True)

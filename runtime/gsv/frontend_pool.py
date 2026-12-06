@@ -28,10 +28,11 @@ class _Entry:
 
 
 class SharedFrontendPool:
-    """Lease CNHubert/BERT/tokenizer/SV by content revision, device and dtype."""
+    """Lease CNHubert/BERT/tokenizer/SV and PyTorch G2PW by content revision, device and dtype."""
 
     def __init__(self) -> None:
         self._entries: dict[tuple[str, ...], _Entry] = {}
+        self._g2pw_entries: dict[tuple[str, ...], _Entry] = {}
         self._lock = threading.RLock()
 
     def acquire(self, *, cnhubert_path: str | Path, bert_path: str | Path, sv_path: str | Path, device: str, dtype: str, factory: Callable[[], dict[str, Any]]) -> tuple[tuple[str, ...], dict[str, Any]]:
@@ -61,6 +62,47 @@ class SharedFrontendPool:
             if entry.active > 0:
                 return
             self._entries.pop(key, None)
+        for resource in entry.value.values():
+            close = getattr(resource, "close", None)
+            if callable(close):
+                close()
+
+    def acquire_g2pw(
+        self,
+        *,
+        g2pw_dir: str | Path,
+        bert_path: str | Path,
+        device: str,
+        dtype: str,
+        factory: Callable[[], Any],
+    ) -> tuple[tuple[str, ...], Any]:
+        """按 (g2pw_revision, bert_revision, device, dtype) 懒加载并多模型复用 PyTorch G2PW。"""
+        key = (
+            "g2pw",
+            content_revision(g2pw_dir),
+            content_revision(bert_path),
+            device,
+            dtype,
+        )
+        with self._lock:
+            entry = self._g2pw_entries.get(key)
+            if entry is None:
+                entry = _Entry({"g2pw": factory()})
+                self._g2pw_entries[key] = entry
+            entry.active += 1
+            return key, entry.value["g2pw"]
+
+    def release_g2pw(self, key: tuple[str, ...] | None) -> None:
+        if key is None:
+            return
+        with self._lock:
+            entry = self._g2pw_entries.get(key)
+            if entry is None:
+                return
+            entry.active -= 1
+            if entry.active > 0:
+                return
+            self._g2pw_entries.pop(key, None)
         for resource in entry.value.values():
             close = getattr(resource, "close", None)
             if callable(close):

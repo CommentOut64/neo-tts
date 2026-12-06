@@ -6,7 +6,6 @@ from typing import List, Optional
 import torch
 from torch import nn
 from torch.nn import functional as F
-from tqdm import tqdm
 
 from GPT_SoVITS.AR.models.utils import (
     dpo_loss,
@@ -361,8 +360,11 @@ class Text2SemanticDecoder(nn.Module):
 
         self.ar_accuracy_metric = _TopKAccuracy(top_k=top_k, ignore_index=self.EOS)
 
-        blocks = []
+        self.rebuild_inference_blocks()
 
+    def rebuild_inference_blocks(self) -> None:
+        """同步推理块对 self.h.layers 参数对象的绑定，防止 .to()/dtype 迁移后持有过期引用。"""
+        blocks = []
         for i in range(self.num_layers):
             layer = self.h.layers[i]
             t2smlp = T2SMLP(
@@ -371,7 +373,6 @@ class Text2SemanticDecoder(nn.Module):
                 layer.linear2.weight,
                 layer.linear2.bias,
             )
-
             block = T2SBlock(
                 self.num_head,
                 self.model_dim,
@@ -387,10 +388,14 @@ class Text2SemanticDecoder(nn.Module):
                 layer.norm2.bias,
                 layer.norm2.eps,
             )
-
             blocks.append(block)
-
         self.t2s_transformer = T2STransformer(self.num_layers, blocks)
+
+    def _apply(self, fn):
+        result = super()._apply(fn)
+        if hasattr(self, "h"):
+            self.rebuild_inference_blocks()
+        return result
 
     def make_input_data(self, x, x_lens, y, y_lens, bert_feature):
         x = self.ar_text_embedding(x)
@@ -570,7 +575,7 @@ class Text2SemanticDecoder(nn.Module):
         x_len = x.shape[1]
         x_attn_mask = torch.zeros((x_len, x_len), dtype=torch.bool)
         stop = False
-        for _ in tqdm(range(1500)):
+        for _ in range(1500):
             y_emb = self.ar_audio_embedding(y)
             y_pos = self.ar_audio_position(y_emb)
             # x 和逐渐增长的 y 一起输入给模型
@@ -596,17 +601,13 @@ class Text2SemanticDecoder(nn.Module):
             samples = topk_sampling(logits, top_k=top_k, top_p=1.0, temperature=temperature)
 
             if early_stop_num != -1 and (y.shape[1] - prefix_len) > early_stop_num:
-                print("use early stop num:", early_stop_num)
                 stop = True
 
             if torch.argmax(logits, dim=-1)[0] == self.EOS or samples[0, 0] == self.EOS:
-                # print(torch.argmax(logits, dim=-1)[0] == self.EOS, samples[0, 0] == self.EOS)
                 stop = True
             if stop:
                 if prompts.shape[1] == y.shape[1]:
                     y = torch.concat([y, torch.zeros_like(samples)], dim=1)
-                    print("bad zero prediction")
-                print(f"T2S Decoding EOS [{prefix_len} -> {y.shape[1]}]")
                 break
             # 本次生成的 semantic_ids 和之前的 y 构成新的 y
             # print(samples.shape)#[1,1]#第一个1是bs
@@ -634,7 +635,6 @@ class Text2SemanticDecoder(nn.Module):
         **kwargs,
     ):
         if prompts is None:
-            print("Warning: Prompt free is not supported batch_infer! switch to naive_infer")
             return self.infer_panel_naive_batched(
                 x,
                 x_lens,
@@ -738,7 +738,7 @@ class Text2SemanticDecoder(nn.Module):
         y_list = [None] * y.shape[0]
         batch_idx_map = list(range(y.shape[0]))
         idx_list = [None] * y.shape[0]
-        for idx in tqdm(range(1500)):
+        for idx in range(1500):
             if idx == 0:
                 xy_dec, k_cache, v_cache = self.t2s_transformer.process_prompt(xy_pos, attn_mask, None)
             else:
@@ -785,7 +785,6 @@ class Text2SemanticDecoder(nn.Module):
                         v_cache[i] = torch.index_select(v_cache[i], dim=0, index=reserved_idx_of_batch_for_y)
 
             if (early_stop_num != -1 and (y.shape[1] - prefix_len) > early_stop_num) or idx == 1499:
-                print("use early stop num:", early_stop_num)
                 stop = True
                 for i, batch_index in enumerate(batch_idx_map):
                     batch_index = batch_idx_map[i]
@@ -798,8 +797,6 @@ class Text2SemanticDecoder(nn.Module):
             if stop:
                 if y.shape[1] == 0:
                     y = torch.concat([y, torch.zeros_like(samples)], dim=1)
-                    print("bad zero prediction")
-                print(f"T2S Decoding EOS [{prefix_len} -> {y.shape[1]}]")
                 break
 
             ####################### update next step ###################################
@@ -926,7 +923,7 @@ class Text2SemanticDecoder(nn.Module):
 
         token_counter = 0
         curr_ptr = prefix_len
-        for idx in tqdm(range(1500)):
+        for idx in range(1500):
             token_counter+=1
             if xy_attn_mask is not None:
                 xy_dec, k_cache, v_cache = self.t2s_transformer.process_prompt(xy_pos, xy_attn_mask, None)
@@ -947,7 +944,6 @@ class Text2SemanticDecoder(nn.Module):
             y = torch.concat([y, samples], dim=1)
 
             if early_stop_num != -1 and (y.shape[1] - prefix_len) > early_stop_num:
-                print("use early stop num:", early_stop_num)
                 stop = True
 
             if torch.argmax(logits, dim=-1)[0] == self.EOS or samples[0, 0] == self.EOS:
@@ -961,8 +957,6 @@ class Text2SemanticDecoder(nn.Module):
             if stop:
                 if y.shape[1] == 0:
                     y = torch.concat([y, torch.zeros_like(samples)], dim=1)
-                    print("bad zero prediction")
-                # print(f"T2S Decoding EOS [{prefix_len} -> {y.shape[1]}]")
                 if streaming_mode:
                     yield y[:, curr_ptr:] if curr_ptr<y.shape[1] else None, True
                 break
@@ -975,7 +969,6 @@ class Text2SemanticDecoder(nn.Module):
                 argmax_idx = score.argmax()
 
                 if score[argmax_idx]>=0 and argmax_idx+1>=chunk_length: 
-                    print(f"\n\ncurr_ptr:{curr_ptr}")
                     yield y[:, curr_ptr:], False
                     token_counter -= argmax_idx+1
                     curr_ptr += argmax_idx+1

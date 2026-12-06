@@ -183,6 +183,15 @@ class NativeBackend:
         )
         self._closed = False
 
+    def prepare_speaker_reference(self, request, control=None, observer=None):
+        return self._delegate.prepare_speaker_reference(request, control, observer)
+
+    def prepare_reference_text(self, request, control=None, observer=None):
+        return self._delegate.prepare_reference_text(request, control, observer)
+
+    def compose_reference(self, speaker, text):
+        return self._delegate.compose_reference(speaker, text)
+
     def prepare_reference(self, request, control=None, observer=None):
         return self._delegate.prepare_reference(request, control, observer)
 

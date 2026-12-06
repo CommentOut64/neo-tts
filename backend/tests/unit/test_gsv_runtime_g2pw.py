@@ -25,13 +25,14 @@ def test_g2pw_uses_explicit_resources_and_releases_session_on_device_change(tmp_
     _ensure_gpt_path()
     g2pw = importlib.import_module("text.g2pw")
     calls = []
+    closed = []
 
     class Converter:
         def __init__(self, **kwargs):
             calls.append(kwargs)
-            self._g2pw = SimpleNamespace(
-                session_g2pW=SimpleNamespace(get_providers=lambda: tuple(kwargs["providers"]))
-            )
+
+        def close(self):
+            closed.append(True)
 
     monkeypatch.setattr(g2pw, "G2PWPinyin", Converter)
     outside = tmp_path / "outside"
@@ -46,15 +47,18 @@ def test_g2pw_uses_explicit_resources_and_releases_session_on_device_change(tmp_
     assert calls[0]["model_dir"] == str(resources / "GPT_SoVITS" / "text" / "G2PWModel")
     assert calls[0]["model_source"] == str(bert)
     assert calls[0]["local_files_only"] is True
-    assert calls[0]["providers"] == ["CPUExecutionProvider"]
-    assert backend._g2pw_activated_providers == ("CPUExecutionProvider",)
+    assert calls[0]["device"] == "cpu"
+    assert calls[0]["dtype"] == "float32"
 
     backend.move_to("cuda", torch.float16)
     assert first() is None
+    assert len(closed) == 1
     second = weakref.ref(backend._get_g2pw())
-    assert calls[1]["providers"] == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    assert calls[1]["device"] == "cuda"
+    assert calls[1]["dtype"] == "float32"
     backend.close()
     assert second() is None
+    assert len(closed) == 2
 
 
 def test_missing_g2pw_resource_fails_without_downloading_or_pypinyin(tmp_path, monkeypatch):
