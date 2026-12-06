@@ -92,29 +92,33 @@ class RenderConfigResolver:
             render_profile=render_profile,
             resolved_reference=resolved_reference,
         )
+        fingerprint_data = {
+            "speed": effective_render_profile.speed,
+            "top_k": effective_render_profile.top_k,
+            "top_p": effective_render_profile.top_p,
+            "temperature": effective_render_profile.temperature,
+            "noise_scale": effective_render_profile.noise_scale,
+            "reference_audio_path": effective_render_profile.reference_audio_path or "",
+            "reference_text": effective_render_profile.reference_text or "",
+            "reference_language": effective_render_profile.reference_language or "",
+            "reference_scope": resolved_reference.reference_scope if resolved_reference is not None else "",
+            "reference_identity": resolved_reference.reference_identity if resolved_reference is not None else "",
+            "reference_audio_fingerprint": (
+                resolved_reference.reference_audio_fingerprint if resolved_reference is not None else ""
+            ),
+            "reference_text_fingerprint": (
+                resolved_reference.reference_text_fingerprint if resolved_reference is not None else ""
+            ),
+            "model_id": voice_binding.model_id or voice_binding.model_key,
+            "model_revision": voice_binding.model_revision,
+            "preset_id": voice_binding.preset_id or voice_binding.voice_id,
+            "preset_revision": voice_binding.preset_revision,
+        }
+        extra_overrides = getattr(effective_render_profile, "extra_overrides", None)
+        if extra_overrides:
+            fingerprint_data["extra_overrides"] = dict(extra_overrides)
         fingerprint_payload = json.dumps(
-            {
-                "speed": effective_render_profile.speed,
-                "top_k": effective_render_profile.top_k,
-                "top_p": effective_render_profile.top_p,
-                "temperature": effective_render_profile.temperature,
-                "noise_scale": effective_render_profile.noise_scale,
-                "reference_audio_path": effective_render_profile.reference_audio_path or "",
-                "reference_text": effective_render_profile.reference_text or "",
-                "reference_language": effective_render_profile.reference_language or "",
-                "reference_scope": resolved_reference.reference_scope if resolved_reference is not None else "",
-                "reference_identity": resolved_reference.reference_identity if resolved_reference is not None else "",
-                "reference_audio_fingerprint": (
-                    resolved_reference.reference_audio_fingerprint if resolved_reference is not None else ""
-                ),
-                "reference_text_fingerprint": (
-                    resolved_reference.reference_text_fingerprint if resolved_reference is not None else ""
-                ),
-                "model_id": voice_binding.model_id or voice_binding.model_key,
-                "model_revision": voice_binding.model_revision,
-                "preset_id": voice_binding.preset_id or voice_binding.voice_id,
-                "preset_revision": voice_binding.preset_revision,
-            },
+            fingerprint_data,
             ensure_ascii=True,
             sort_keys=True,
         )
@@ -155,6 +159,8 @@ class RenderConfigResolver:
 
         left = self.resolve_segment(snapshot=snapshot, segment_id=edge.left_segment_id)
         right = self.resolve_segment(snapshot=snapshot, segment_id=edge.right_segment_id)
+        left_ref = getattr(left, "resolved_reference", None)
+        right_ref = getattr(right, "resolved_reference", None)
         return ResolvedEdgeConfig(
             edge=edge,
             left_binding=left.voice_binding,
@@ -163,10 +169,19 @@ class RenderConfigResolver:
                 left_binding=left.voice_binding,
                 right_binding=right.voice_binding,
                 requested_strategy=edge.boundary_strategy,
-                left_reference_identity=getattr(left, "reference_identity", None),
-                right_reference_identity=getattr(right, "reference_identity", None),
+                left_reference_identity=self._effective_reference_key(left_ref),
+                right_reference_identity=self._effective_reference_key(right_ref),
             ),
         )
+
+    @staticmethod
+    def _effective_reference_key(ref: ResolvedReferenceSelection | None) -> str | None:
+        """构造有效参考三元组身份键，避免无 SessionReferenceAsset 时同绑定不同自定义参考碰撞。"""
+        if ref is None:
+            return None
+        audio_sig = ref.reference_audio_fingerprint or ref.reference_audio_path or ""
+        text_sig = ref.reference_text_fingerprint or ref.reference_text or ""
+        return f"{ref.reference_identity}|{audio_sig}|{text_sig}|{ref.reference_language or ''}"
 
     def _resolve_render_profile(self, *, snapshot: DocumentSnapshot, segment: EditableSegment) -> RenderProfile:
         profile_id = snapshot.default_render_profile_id

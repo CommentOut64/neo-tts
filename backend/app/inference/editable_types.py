@@ -88,6 +88,7 @@ class ResolvedRenderContext:
     style_reference_audio_path: str | None = None
     style_reference_text: str | None = None
     style_reference_language: str | None = None
+    extra_overrides: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -106,6 +107,7 @@ class SegmentRenderAssetPayload:
     core_audio: np.ndarray
     right_margin_audio: np.ndarray
     trace: dict[str, Any] | None
+    edit_context: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

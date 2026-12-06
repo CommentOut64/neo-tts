@@ -401,6 +401,7 @@ class EditAssetStore:
             core_audio=audio[left_count : left_count + core_count],
             right_margin_audio=audio[left_count + core_count : left_count + core_count + right_count],
             trace=metadata.get("trace"),
+            edit_context=dict(metadata.get("edit_context") or {}),
         )
 
     def load_boundary_asset(self, boundary_asset_id: str) -> BoundaryAssetPayload:
