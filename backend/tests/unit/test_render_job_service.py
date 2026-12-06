@@ -890,6 +890,13 @@ def test_build_fallback_boundary_asset_crossfades_segment_margins_without_model_
     assert boundary.trace == {"boundary_kind": "fallback_equal_power_crossfade"}
     assert np.allclose(boundary.boundary_audio, np.asarray([1.0, 0.0], dtype=np.float32), atol=1e-6)
 
+    from dataclasses import replace
+
+    high_left = replace(left_asset, right_margin_audio=np.full(8, 0.8, dtype=np.float32))
+    high_right = replace(right_asset, left_margin_audio=np.full(8, 0.8, dtype=np.float32))
+    high_boundary = service._build_fallback_boundary_asset(high_left, high_right, edge)
+    assert float(np.max(np.abs(high_boundary.boundary_audio))) <= 1.0 + 1e-6
+
 
 def test_edit_job_only_recomposes_target_blocks(tmp_path, monkeypatch):
     service = _build_service(
@@ -1022,6 +1029,91 @@ def test_edge_pause_update_skips_segment_rerender_and_updates_timeline_sample_sp
         initial_render_asset_ids[segment.segment_id] for segment in updated_snapshot.segments
     ]
     assert updated_timeline.playable_sample_span[1] > initial_timeline.playable_sample_span[1]
+
+
+def test_cross_block_edge_preserves_pause_in_timeline_and_document_composition(tmp_path):
+    service = _build_service(
+        tmp_path,
+        block_planner=BlockPlanner(
+            sample_rate=10,
+            min_block_seconds=100,
+            max_block_seconds=1000,
+            max_segment_count=2,
+        ),
+    )
+    accepted = service.create_initialize_job(
+        InitializeEditSessionRequest(
+            raw_text="第一句。第二句。第三句。",
+            voice_id="demo",
+            pause_duration_seconds=0.5,
+        )
+    )
+    service.run_initialize_job(accepted.job.job_id)
+    snapshot = service.get_head_snapshot()
+    timeline = service._asset_store.load_timeline_manifest(snapshot.timeline_manifest_id)  # noqa: SLF001
+
+    assert len(snapshot.block_ids) == 2
+    assert len(timeline.edge_entries) == 2
+    cross_block_edge = timeline.edge_entries[1]
+    assert cross_block_edge.left_segment_id == snapshot.segments[1].segment_id
+    assert cross_block_edge.right_segment_id == snapshot.segments[2].segment_id
+    assert cross_block_edge.pause_end_sample - cross_block_edge.pause_start_sample == 16000
+    assert timeline.segment_entries[2].start_sample == cross_block_edge.pause_end_sample
+
+
+def test_long_zero_pause_document_over_100_segments_preserves_cross_block_boundary(tmp_path, monkeypatch):
+    service = _build_service(tmp_path)
+
+    def _render_with_margins(segment, context, *, progress_callback=None, should_cancel=None):
+        del context, progress_callback, should_cancel
+        return SegmentRenderAssetPayload(
+            render_asset_id=f"render-{segment.segment_id}",
+            segment_id=segment.segment_id,
+            render_version=1,
+            semantic_tokens=[1, 2],
+            phone_ids=[11, 12],
+            decoder_frame_count=3,
+            audio_sample_count=7,
+            left_margin_sample_count=2,
+            core_sample_count=3,
+            right_margin_sample_count=2,
+            left_margin_audio=np.asarray([0.1, 0.2], dtype=np.float32),
+            core_audio=np.asarray([0.3, 0.4, 0.5], dtype=np.float32),
+            right_margin_audio=np.asarray([0.6, 0.7], dtype=np.float32),
+            trace=None,
+        )
+
+    monkeypatch.setattr(service._gateway._backend, "render_segment_base", _render_with_margins)
+    raw_text = "".join(f"第{i}句。" for i in range(1, 102))
+    accepted = service.create_initialize_job(
+        InitializeEditSessionRequest(
+            raw_text=raw_text,
+            voice_id="demo",
+            pause_duration_seconds=0.0,
+        )
+    )
+    service.run_initialize_job(accepted.job.job_id)
+    snapshot = service.get_head_snapshot()
+    timeline = service._asset_store.load_timeline_manifest(snapshot.timeline_manifest_id)  # noqa: SLF001
+
+    assert len(snapshot.segments) == 101
+    assert len(snapshot.block_ids) >= 3
+    assert len(timeline.edge_entries) == 100
+    # 默认 max_segment_count=50，第 50/51 段及第 100/101 段跨越 block 边界，仍须保留 boundary 音频且无空隙
+    for edge_index in (49, 99):
+        edge_entry = timeline.edge_entries[edge_index]
+        assert edge_entry.boundary_end_sample > edge_entry.boundary_start_sample
+        assert timeline.segment_entries[edge_index].end_sample == edge_entry.boundary_start_sample
+        assert timeline.segment_entries[edge_index + 1].start_sample == edge_entry.boundary_end_sample
+    block_2 = service._asset_store.load_block_asset(snapshot.block_ids[1])  # noqa: SLF001
+    block_3 = service._asset_store.load_block_asset(snapshot.block_ids[2])  # noqa: SLF001
+    seg_100 = service._asset_store.load_segment_asset(snapshot.segments[99].render_asset_id)  # noqa: SLF001
+    seg_101 = service._asset_store.load_segment_asset(snapshot.segments[100].render_asset_id)  # noqa: SLF001
+    assert seg_100.right_margin_sample_count > 0
+    assert seg_101.left_margin_sample_count > 0
+    # block_3 仅含第 101 段且前置零停顿 boundary，应去掉 left_margin_audio 仅保留 core + right_margin
+    assert block_3.segment_entries[0].audio_sample_span == (0, seg_101.core_sample_count + seg_101.right_margin_sample_count)
+    assert block_2.edge_entries[-1].boundary_sample_span[1] - block_2.edge_entries[-1].boundary_sample_span[0] > 0
 
 
 def test_edge_pause_update_persists_committed_metadata_into_render_job_state(tmp_path):

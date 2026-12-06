@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 
 from backend.app.inference.editable_types import RenderBlock
-from backend.app.schemas.edit_session import EditableSegment
+from backend.app.schemas.edit_session import EditableEdge, EditableSegment
 
 
 class BlockPlanner:
@@ -19,7 +19,12 @@ class BlockPlanner:
         self._max_block_samples = sample_rate * max_block_seconds
         self._max_segment_count = max_segment_count
 
-    def build_blocks(self, segments: list[EditableSegment]) -> list[RenderBlock]:
+    def build_blocks(
+        self,
+        segments: list[EditableSegment],
+        edges: list[EditableEdge] | None = None,
+    ) -> list[RenderBlock]:
+        del edges
         if not segments:
             return []
 

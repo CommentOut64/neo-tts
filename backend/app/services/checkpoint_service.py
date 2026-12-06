@@ -127,25 +127,51 @@ class CheckpointService:
             segment_assets=segment_assets,
             boundary_assets=boundary_assets,
         )
-        blocks = self._block_planner.build_blocks(completed_segments)
+        blocks = self._block_planner.build_blocks(completed_segments, edges=partial_edges)
+        edge_by_pair = {
+            (edge.left_segment_id, edge.right_segment_id): edge
+            for edge in partial_edges
+        }
+        prev_trailing_pause = False
+        prev_trailing_has_boundary = False
         block_assets = []
-        for block in blocks:
+        for index, block in enumerate(blocks, start=1):
             block_segments = [segment_assets[segment_id] for segment_id in block.segment_ids]
             block_edges = [
                 edge
                 for edge in partial_edges
                 if edge.left_segment_id in block.segment_ids and edge.right_segment_id in block.segment_ids
             ]
+            trailing_edge = (
+                edge_by_pair.get((block.segment_ids[-1], blocks[index].segment_ids[0]))
+                if index < len(blocks)
+                else None
+            )
+            has_leading_pause = prev_trailing_pause
+            has_leading_boundary = prev_trailing_has_boundary
+            prev_trailing_pause = bool(trailing_edge is not None and trailing_edge.pause_duration_seconds > 0)
+            expected_edges = block_edges + ([trailing_edge] if trailing_edge is not None else [])
             block_boundaries = [
                 partial_boundaries[edge.edge_id]
-                for edge in block_edges
+                for edge in expected_edges
                 if edge.edge_id in partial_boundaries
             ]
+            trailing_boundary = (
+                partial_boundaries.get(trailing_edge.edge_id)
+                if (trailing_edge is not None and trailing_edge.pause_duration_seconds <= 0)
+                else None
+            )
+            prev_trailing_has_boundary = bool(
+                trailing_boundary is not None and trailing_boundary.boundary_sample_count > 0
+            )
             block_asset = self._composition_builder.compose_block(
                 segments=block_segments,
                 boundaries=block_boundaries,
                 edges=block_edges,
                 block_id=block.block_id,
+                trailing_edge=trailing_edge,
+                has_leading_pause=has_leading_pause,
+                has_leading_boundary=has_leading_boundary,
             )
             self._write_block_asset(block_asset)
             block_assets.append(block_asset)

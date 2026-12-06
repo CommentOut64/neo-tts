@@ -2039,6 +2039,9 @@ class RenderJobService:
                 copy=False,
             )
             boundary_audio = np.concatenate([prefix, crossfaded, suffix]).astype(np.float32, copy=False)
+        peak = float(np.max(np.abs(boundary_audio), initial=0.0))
+        if peak > 1.0:
+            boundary_audio = (boundary_audio / peak).astype(np.float32, copy=False)
         return BoundaryAssetPayload(
             boundary_asset_id=build_boundary_asset_id(
                 left_segment_id=edge.left_segment_id,
@@ -2074,9 +2077,15 @@ class RenderJobService:
             else:
                 compose_message = f"正在装配 block 与文档音频，按 {plan.change_reason or 'edit'} 重排时间线。"
         self._runtime.update_job(plan.job_id, status="composing", progress=0.7, message=compose_message)
-        plan.blocks = self._block_planner.build_blocks(plan.segments)
+        plan.blocks = self._block_planner.build_blocks(plan.segments, edges=plan.edges)
         self._runtime.update_job(plan.job_id, total_block_count=len(plan.blocks))
         previous_timeline = self._load_previous_timeline(plan)
+        edge_by_pair = {
+            (edge.left_segment_id, edge.right_segment_id): edge
+            for edge in plan.edges
+        }
+        prev_trailing_pause = False
+        prev_trailing_has_boundary = False
 
         for index, block in enumerate(plan.blocks, start=1):
             block_segments = [plan.segment_assets[segment_id] for segment_id in block.segment_ids]
@@ -2085,12 +2094,29 @@ class RenderJobService:
                 for edge in plan.edges
                 if edge.left_segment_id in block.segment_ids and edge.right_segment_id in block.segment_ids
             ]
-            block_boundaries = [plan.boundary_assets[edge.edge_id] for edge in block_edges if edge.edge_id in plan.boundary_assets]
+            trailing_edge = (
+                edge_by_pair.get((block.segment_ids[-1], plan.blocks[index].segment_ids[0]))
+                if index < len(plan.blocks)
+                else None
+            )
+            has_leading_pause = prev_trailing_pause
+            has_leading_boundary = prev_trailing_has_boundary
+            prev_trailing_pause = bool(trailing_edge is not None and trailing_edge.pause_duration_seconds > 0)
+            expected_edges = block_edges + ([trailing_edge] if trailing_edge is not None else [])
+            block_boundaries = [plan.boundary_assets[edge.edge_id] for edge in expected_edges if edge.edge_id in plan.boundary_assets]
+            trailing_boundary = (
+                plan.boundary_assets.get(trailing_edge.edge_id)
+                if (trailing_edge is not None and trailing_edge.pause_duration_seconds <= 0)
+                else None
+            )
+            prev_trailing_has_boundary = bool(
+                trailing_boundary is not None and trailing_boundary.boundary_sample_count > 0
+            )
             force_dirty = (
                 plan.job_kind == "initialize"
                 or block.block_id in plan.target_block_ids
                 or bool(plan.target_segment_ids.intersection(block.segment_ids))
-                or any(edge.edge_id in plan.target_edge_ids for edge in block_edges)
+                or any(edge.edge_id in plan.target_edge_ids for edge in expected_edges)
             )
             reusable_block_asset_id = None
             if not force_dirty:
@@ -2098,8 +2124,9 @@ class RenderJobService:
                     previous_timeline=previous_timeline,
                     block=block,
                     block_segments=block_segments,
-                    block_edges=block_edges,
+                    block_edges=expected_edges,
                     block_boundaries=block_boundaries,
+                    trailing_edge_id=trailing_edge.edge_id if trailing_edge is not None else None,
                 )
             if reusable_block_asset_id is None:
                 block_asset = self._composition_builder.compose_block(
@@ -2107,6 +2134,9 @@ class RenderJobService:
                     boundaries=block_boundaries,
                     edges=block_edges,
                     block_id=block.block_id,
+                    trailing_edge=trailing_edge,
+                    has_leading_pause=has_leading_pause,
+                    has_leading_boundary=has_leading_boundary,
                 )
                 self._write_block_asset(plan.job_id, block_asset)
                 plan.changed_block_asset_ids.add(block_asset.block_asset_id)
@@ -2327,6 +2357,7 @@ class RenderJobService:
         block_segments: list[SegmentRenderAssetPayload],
         block_edges: list[EditableEdge],
         block_boundaries: list[BoundaryAssetPayload],
+        trailing_edge_id: str | None = None,
     ) -> str | None:
         if previous_timeline is None:
             return None
@@ -2350,6 +2381,7 @@ class RenderJobService:
             block_segments=block_segments,
             block_edges=block_edges,
             block_boundaries=block_boundaries,
+            trailing_edge_id=trailing_edge_id,
         ):
             return None
         return previous_entry.block_asset_id
@@ -2393,6 +2425,7 @@ class RenderJobService:
         block_segments: list[SegmentRenderAssetPayload],
         block_edges: list[EditableEdge],
         block_boundaries: list[BoundaryAssetPayload],
+        trailing_edge_id: str | None = None,
     ) -> bool:
         if existing_asset.segment_ids != [segment.segment_id for segment in block_segments]:
             return False
@@ -2424,8 +2457,14 @@ class RenderJobService:
             for entry in existing_asset.edge_entries
         ]
         current_edge_keys = []
+        del trailing_edge_id
         for edge in block_edges:
             boundary = boundary_by_pair.get((edge.left_segment_id, edge.right_segment_id))
+            expected_boundary_samples = (
+                0
+                if (edge.pause_duration_seconds > 0 or boundary is None)
+                else boundary.boundary_sample_count
+            )
             current_edge_keys.append(
                 (
                     edge.edge_id,
@@ -2434,7 +2473,7 @@ class RenderJobService:
                     edge.boundary_strategy,
                     edge.effective_boundary_strategy or edge.boundary_strategy,
                     edge.pause_duration_seconds,
-                    0 if boundary is None else boundary.boundary_sample_count,
+                    expected_boundary_samples,
                     int(self._composition_builder._sample_rate * edge.pause_duration_seconds),
                 )
             )
