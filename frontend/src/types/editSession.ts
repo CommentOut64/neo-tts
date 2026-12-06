@@ -346,6 +346,8 @@ export interface RenderJobResponse {
   status: RenderJobStatus
   progress: number
   message: string
+  error_code?: string | null
+  runtime_error?: RuntimeErrorPayload | null
   cancel_requested?: boolean
   pause_requested?: boolean
   current_segment_index?: number | null

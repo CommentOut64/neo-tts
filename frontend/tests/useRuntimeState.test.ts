@@ -736,4 +736,55 @@ describe("useRuntimeState", () => {
 
     expect(runtimeState.currentExportJob.value).toBeNull();
   });
+
+  it("SSE 收到 runtime_error 和 job_failed 会写入 lastRuntimeError 并终结作业", async () => {
+    const { useRuntimeState } = await import("../src/composables/useRuntimeState");
+    const runtimeState = useRuntimeState();
+
+    subscribeRenderJobEvents.mockImplementation(() => () => {});
+
+    runtimeState.trackJob(
+      {
+        job_id: "job-fail-1",
+        document_id: "doc-1",
+        status: "rendering",
+        progress: 0.2,
+        message: "rendering",
+      },
+      {
+        initialRendering: true,
+        refreshSessionOnTerminal: false,
+      },
+    );
+
+    const terminalPromise = runtimeState.waitForJobTerminal("job-fail-1");
+    const handler = subscribeRenderJobEvents.mock.calls[0][1];
+
+    const runtimeErr = {
+      code: "SEMANTIC_FAILED",
+      phase: "semantic",
+      checkpoint: "semantic.decode",
+      message: "Speech generation failed.",
+      retryable: true,
+      action: "inspect_logs",
+      request_id: "req-err-1",
+      job_id: "job-fail-1",
+      segment_id: "seg-2",
+      edge_id: null,
+    };
+
+    handler.onEvent("runtime_error", runtimeErr);
+    expect(runtimeState.lastRuntimeError.value).toEqual(runtimeErr);
+    expect(runtimeState.currentRenderJob.value?.error_code).toBe("SEMANTIC_FAILED");
+
+    handler.onEvent("job_failed", {
+      job_id: "job-fail-1",
+      error_code: "SEMANTIC_FAILED",
+      message: "Speech generation failed.",
+      runtime_error: runtimeErr,
+    });
+
+    await expect(terminalPromise).resolves.toBe("failed");
+    expect(runtimeState.lastRuntimeError.value).toEqual(runtimeErr);
+  });
 });
