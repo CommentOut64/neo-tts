@@ -211,6 +211,33 @@ function Copy-DirectoryContents {
     }
 }
 
+function Copy-RuntimeSourcePackage {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$SourcePath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DestinationPath
+    )
+
+    if (-not (Test-Path -LiteralPath $SourcePath)) {
+        throw "Runtime source package prerequisite missing: $SourcePath"
+    }
+    if (Test-Path -LiteralPath $DestinationPath) {
+        Remove-Item -LiteralPath $DestinationPath -Recurse -Force
+    }
+    Ensure-Directory -Path $DestinationPath
+    $sourceFull = (Get-Item -LiteralPath $SourcePath).FullName
+    Get-ChildItem -LiteralPath $SourcePath -Recurse -File -Force | Where-Object {
+        $_.Extension -notin @(".pyc", ".pyo") -and $_.FullName -notmatch "\\__pycache__(\\|$)"
+    } | ForEach-Object {
+        $relative = $_.FullName.Substring($sourceFull.Length).TrimStart('\')
+        $target = Join-Path $DestinationPath $relative
+        Ensure-Directory -Path (Split-Path -Parent $target)
+        Copy-Item -LiteralPath $_.FullName -Destination $target -Force
+    }
+}
+
 function Copy-PortableItem {
     param(
         [Parameter(Mandatory = $true)]
@@ -276,6 +303,7 @@ function Copy-ShellPayload {
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $desktopRoot = Split-Path -Parent $scriptDir
+$projectRoot = Split-Path -Parent $desktopRoot
 $packageJsonPath = Join-Path $desktopRoot "package.json"
 $portableFlavorPath = Join-Path $desktopRoot "packaging\flavors\portable.v1.json"
 $profilePath = Join-Path $desktopRoot ("packaging\profiles\{0}.v1.json" -f $Profile)
@@ -409,6 +437,7 @@ Copy-ShellPayload -SourceRoot $winUnpackedRoot -DestinationRoot $shellPackageRoo
 foreach ($directoryName in @("backend", "frontend-dist", "config", "GPT_SoVITS", "tools")) {
     Copy-DirectoryContents -SourcePath (Join-Path $appRuntimeRoot $directoryName) -DestinationPath (Join-Path $appCorePackageRoot $directoryName)
 }
+Copy-RuntimeSourcePackage -SourcePath (Join-Path $projectRoot "runtime") -DestinationPath (Join-Path $appCorePackageRoot "runtime")
 Copy-DirectoryContents -SourcePath (Join-Path $appRuntimeRoot "runtime") -DestinationPath (Join-Path $runtimePackageRoot "runtime")
 Copy-DirectoryContents -SourcePath (Join-Path $appRuntimeRoot "models") -DestinationPath (Join-Path $modelsPackageRoot "models")
 Copy-DirectoryContents -SourcePath (Join-Path $appRuntimeRoot "pretrained_models") -DestinationPath (Join-Path $pretrainedModelsPackageRoot "pretrained_models")
@@ -445,6 +474,7 @@ foreach ($requiredPath in @(
         (Join-Path $updateAgentPackageRoot "NeoTTSUpdateAgent.exe"),
         (Join-Path $shellPackageRoot "NeoTTSApp.exe"),
         (Join-Path $appCorePackageRoot "backend"),
+        (Join-Path $appCorePackageRoot "runtime\gsv\__init__.py"),
         (Join-Path $runtimePackageRoot "runtime\python\python.exe"),
         (Join-Path $modelsPackageRoot "models\builtin"),
         (Join-Path $modelsPackageRoot "models\builtin\chinese-hubert-base\config.json"),
