@@ -235,6 +235,20 @@ def test_resolve_boundary_strategy_checks_preset_and_latent_capability():
         requested_strategy="latent_overlap_then_equal_power_crossfade",
         left_supports_latent_boundary=False,
     ) == "crossfade_only"
+    assert RenderConfigResolver.resolve_boundary_strategy(
+        left_binding=base,
+        right_binding=same,
+        requested_strategy="latent_overlap_then_equal_power_crossfade",
+        left_speed=1.0,
+        right_speed=1.5,
+    ) == "crossfade_only"
+    assert RenderConfigResolver.resolve_boundary_strategy(
+        left_binding=base,
+        right_binding=same,
+        requested_strategy="latent_overlap_then_equal_power_crossfade",
+        left_noise_scale=0.35,
+        right_noise_scale=0.5,
+    ) == "crossfade_only"
 
 
 def test_language_resolution_zh_with_kana_falls_back_to_auto_and_converges_trilingual():

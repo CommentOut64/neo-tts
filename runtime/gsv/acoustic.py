@@ -37,11 +37,25 @@ class BoundaryOutput:
     timings: dict[str, float] = field(default_factory=dict)
 
 
-def split_audio_margins(audio: np.ndarray, encoder_frames, margin_frames: int, stride: int) -> dict[str, Any]:
+def split_audio_margins(
+    audio: np.ndarray,
+    encoder_frames,
+    margin_frames: int,
+    stride: int,
+    *,
+    speed: float = 1.0,
+) -> dict[str, Any]:
     count = int(encoder_frames.shape[-1])
     margin = min(max((count - 10) // 2, 0), margin_frames) if count > 0 else 0
-    samples = margin * stride
-    if margin == 0:
+    total_samples = int(audio.size)
+    effective_speed = float(speed) if speed and float(speed) > 0 else 1.0
+    expected_samples = int(round((margin / effective_speed) * stride)) if margin > 0 else 0
+    min_core_samples = max(1, int(round((10 / effective_speed) * stride))) if total_samples > 2 else 0
+    max_margin_samples = max((total_samples - min_core_samples) // 2, 0)
+    samples = min(expected_samples, max_margin_samples)
+    if samples < expected_samples and stride > 0:
+        margin = min(margin, int(round((samples * effective_speed) / stride)))
+    if margin <= 0 or samples <= 0:
         return {
             "decoder_frame_count": count,
             "core_audio": audio.astype(np.float32, copy=True),
@@ -75,20 +89,29 @@ def _check_finite_waveform(waveform: np.ndarray, checkpoint: str, control) -> No
         )
 
 
+def _normalize_peak(waveform: np.ndarray) -> np.ndarray:
+    peak = float(np.max(np.abs(waveform), initial=0.0))
+    if peak > 1.0:
+        return (waveform / peak).astype(np.float32, copy=False)
+    return waveform.astype(np.float32, copy=False)
+
+
 def _equal_power_crossfade(left_audio: np.ndarray, right_audio: np.ndarray) -> np.ndarray:
     left_arr = np.asarray(left_audio, dtype=np.float32)
     right_arr = np.asarray(right_audio, dtype=np.float32)
     overlap = min(left_arr.size, right_arr.size)
     if overlap == 0:
-        return np.concatenate([left_arr, right_arr]).astype(np.float32, copy=True)
+        return _normalize_peak(np.concatenate([left_arr, right_arr]).astype(np.float32, copy=True))
     theta = np.linspace(0, np.pi / 2, overlap, dtype=np.float32)
-    return np.concatenate(
-        [
-            left_arr[:-overlap],
-            np.cos(theta) * left_arr[-overlap:] + np.sin(theta) * right_arr[:overlap],
-            right_arr[overlap:],
-        ]
-    ).astype(np.float32, copy=True)
+    return _normalize_peak(
+        np.concatenate(
+            [
+                left_arr[:-overlap],
+                np.cos(theta) * left_arr[-overlap:] + np.sin(theta) * right_arr[:overlap],
+                right_arr[overlap:],
+            ]
+        ).astype(np.float32, copy=True)
+    )
 
 
 class AcousticRunner:
@@ -214,6 +237,7 @@ class AcousticRunner:
                     frames,
                     config.margin_frame_count,
                     int(self.hps.data.hop_length),
+                    speed=config.speed,
                 )
 
             edit_context = {
@@ -287,14 +311,15 @@ class AcousticRunner:
                 if not raw_overlap:
                     raw_overlap = (getattr(left, "trace", None) or {}).get("right_margin_frames", [])
                 overlap = torch.tensor(raw_overlap, dtype=torch.float32, device=device)
-                if overlap.numel() == 0:
-                    raise RuntimeFailure(
-                        error_info(
-                            "BOUNDARY_CONTEXT_MISSING",
-                            checkpoint="boundary.validate",
-                            message="Left segment is missing boundary margin frames.",
-                            control=control,
-                        )
+                if overlap.numel() == 0 or len(right.semantic) == 0:
+                    audio_np = _equal_power_crossfade(left.right_margin_audio, right.left_margin_audio)
+                    _check_finite_waveform(audio_np, "boundary.validate", control)
+                    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                    return BoundaryOutput(
+                        boundary_audio=audio_np,
+                        boundary_strategy="crossfade_only",
+                        trace={"boundary_kind": "crossfade_fallback_missing_margin"},
+                        timings={"elapsed_ms": elapsed_ms},
                     )
                 if overlap.ndim == 1:
                     overlap = overlap.view(1, 1, -1)
@@ -321,6 +346,7 @@ class AcousticRunner:
                 check_cancelled(control, "boundary.complete", observer)
                 waveform_np = (audio[0][0] if audio.dim() == 3 else audio.reshape(-1)).detach().cpu().float().numpy().copy()
                 _check_finite_waveform(waveform_np, "boundary.validate", control)
+                waveform_np = _normalize_peak(waveform_np)
 
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             return BoundaryOutput(

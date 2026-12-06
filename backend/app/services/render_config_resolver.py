@@ -348,6 +348,10 @@ class RenderConfigResolver:
                 requested_strategy=edge.boundary_strategy,
                 left_reference_identity=self._effective_reference_key(left_ref),
                 right_reference_identity=self._effective_reference_key(right_ref),
+                left_speed=left.render_profile.speed,
+                right_speed=right.render_profile.speed,
+                left_noise_scale=left.render_profile.noise_scale,
+                right_noise_scale=right.render_profile.noise_scale,
             ),
         )
 
@@ -392,10 +396,22 @@ class RenderConfigResolver:
         right_supports_latent_boundary: bool = True,
         left_sample_rate: int | None = None,
         right_sample_rate: int | None = None,
+        left_speed: float | None = None,
+        right_speed: float | None = None,
+        left_noise_scale: float | None = None,
+        right_noise_scale: float | None = None,
     ) -> str:
         if not left_supports_latent_boundary or not right_supports_latent_boundary:
             return "crossfade_only"
         if left_sample_rate is not None and right_sample_rate is not None and left_sample_rate != right_sample_rate:
+            return "crossfade_only"
+        if left_speed is not None and right_speed is not None and abs(float(left_speed) - float(right_speed)) > 1e-6:
+            return "crossfade_only"
+        if (
+            left_noise_scale is not None
+            and right_noise_scale is not None
+            and abs(float(left_noise_scale) - float(right_noise_scale)) > 1e-6
+        ):
             return "crossfade_only"
         if left_binding.voice_id != right_binding.voice_id:
             return "crossfade_only"
