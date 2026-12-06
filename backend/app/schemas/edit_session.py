@@ -25,11 +25,21 @@ def _now_utc() -> datetime:
 class InitializeEditSessionRequest(BaseModel):
     raw_text: str = Field(description="要初始化为 edit-session 的原始全文文本。")
     text_language: str = Field(default="auto", description="全文文本语言，通常为 `auto` 或 `zh`。")
-    voice_id: str = Field(description="初始化使用的音色 ID。")
+    voice_id: str | None = Field(default=None, description="兼容字段：旧版音色 ID；新链路可仅传 model_id + preset_id。")
     model_id: str = Field(default="gpt-sovits-v2", description="兼容字段，初始化时记录的模型标识。")
     model_revision: str = Field(default="", description="可选模型内容 revision。")
     preset_id: str | None = Field(default=None, description="可选预设逻辑 ID；缺失时投影为 voice_id。")
     preset_revision: str = Field(default="", description="可选预设 revision。")
+
+    @model_validator(mode="after")
+    def _ensure_voice_or_model_id(self) -> "InitializeEditSessionRequest":
+        if self.voice_id is None:
+            if not self.model_id or not self.model_id.strip() or self.model_id == "gpt-sovits-v2":
+                raise ValueError("Either voice_id or a catalog model_id must be provided.")
+            self.voice_id = self.model_id.strip()
+        elif not self.voice_id.strip() and self.model_id and self.model_id != "gpt-sovits-v2":
+            self.voice_id = self.model_id.strip()
+        return self
     reference_source: Literal["preset", "custom"] = Field(default="preset", description="初始化参考来源。")
     reference_audio_path: str | None = Field(default=None, description="可选的参考音频路径；未提供时使用 voice 配置默认值。")
     reference_text: str | None = Field(default=None, description="可选的参考文本；未提供时使用 voice 配置默认值。")
@@ -907,6 +917,10 @@ class EditSessionSnapshotResponse(BaseModel):
     composition_audio_url: str | None = Field(default=None, description="兼容整条音频地址；未导出时为 null。")
     playable_sample_span: tuple[int, int] | None = Field(default=None, description="当前版本整体可播放 sample 区间。")
     active_job: RenderJobResponse | None = Field(default=None, description="当前活动作业；若无则为 null。")
+    preset_resolution_map: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description="当前 head 快照中各 voice_binding 的预设解析状态映射。",
+    )
     segments: list[EditableSegmentResponse] = Field(default_factory=list, description="内联返回的段列表；大文档时可能为空。")
     edges: list[EditableEdgeResponse] = Field(default_factory=list, description="内联返回的边列表；大文档时可能为空。")
 

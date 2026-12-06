@@ -1,5 +1,7 @@
 from pathlib import Path
 from types import SimpleNamespace
+import io
+import wave
 
 import pytest
 
@@ -10,6 +12,16 @@ from backend.app.schemas.voice import VoiceProfile
 from backend.app.services.model_catalog import ModelCatalogService
 
 
+def _valid_wav_bytes(samples: int = 3200, sample_rate: int = 16000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x00\x00" * samples)
+    return buf.getvalue()
+
+
 @pytest.fixture
 def identity_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     gpt = tmp_path / "voice.ckpt"
@@ -17,7 +29,7 @@ def identity_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     reference = tmp_path / "voice.wav"
     gpt.write_bytes(b"gpt weights")
     sovits.write_bytes(b"sovits weights")
-    reference.write_bytes(b"reference audio")
+    reference.write_bytes(_valid_wav_bytes())
     voice = VoiceProfile(
         name="voice", gpt_path=str(gpt), sovits_path=str(sovits),
         ref_audio=str(reference), ref_text="reference text", ref_lang="zh",

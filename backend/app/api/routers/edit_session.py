@@ -68,6 +68,7 @@ from backend.app.services.audio_delivery_service import AudioDeliveryService
 from backend.app.services.edit_session_service import EditSessionService
 from backend.app.services.export_service import ExportService
 from backend.app.services.model_catalog import ModelCatalogService
+from backend.app.services.render_config_resolver import load_workspace_preset_snapshot
 from backend.app.services.voice_binding_identity import VoiceBindingIdentityResolver
 from backend.app.services.render_job_service import RenderJobService
 from backend.app.services.voice_service import VoiceService
@@ -129,7 +130,8 @@ def _resolve_runtime_model_path(request: Request, raw_path: str) -> str:
 def _build_editable_gateway(
     request: Request,
     *,
-    voice_id: str,
+    voice_id: str | None = None,
+    model_id: str | None = None,
 ) -> EditableInferenceGateway | LazyEditableInferenceGateway | RoutingEditableInferenceGateway:
     existing = getattr(request.app.state, "editable_inference_gateway", None)
     if existing is not None:
@@ -148,14 +150,18 @@ def _build_editable_gateway(
             model_cache_cls=PyTorchModelCache,
         )
         request.app.state.model_cache = model_cache
-    voice_service = _build_voice_service(request)
-    voice = voice_service.get_voice(voice_id)
+    if model_id is not None and model_id != "gpt-sovits-v2":
+        model = _build_model_catalog(request).get_model(model_id)
+        default_cache_key = (model.gpt_path_hint, model.sovits_path_hint)
+    else:
+        voice_service = _build_voice_service(request)
+        voice = voice_service.get_voice(voice_id or "default")
+        default_cache_key = (voice.gpt_path, voice.sovits_path)
     cache: dict[tuple[str, str], EditableInferenceGateway | LazyEditableInferenceGateway] = getattr(
         request.app.state,
         "editable_inference_gateway_cache",
         {},
     )
-    default_cache_key = (voice.gpt_path, voice.sovits_path)
 
     def _build_cached_gateway(gpt_path: str, sovits_path: str) -> LazyEditableInferenceGateway:
         resolved_gpt_path = _resolve_runtime_model_path(request, gpt_path)
@@ -180,6 +186,14 @@ def _build_editable_gateway(
     )
 
 
+def _build_preset_snapshot_resolver(request: Request):
+    asset_store = getattr(request.app.state, "edit_asset_store", None)
+    assets_root = getattr(asset_store, "assets_root", None)
+    if assets_root is None:
+        return None
+    return lambda preset_revision: load_workspace_preset_snapshot(assets_root, preset_revision)
+
+
 def _build_edit_session_service(request: Request) -> EditSessionService:
     return EditSessionService(
         repository=request.app.state.edit_session_repository,
@@ -187,6 +201,8 @@ def _build_edit_session_service(request: Request) -> EditSessionService:
         runtime=request.app.state.edit_session_runtime,
         voice_service=_build_voice_service(request),
         capability_provider=lambda: getattr(getattr(request.app.state, "project_session_service", None), "current_capability", {"edit": True}),
+        model_catalog=_build_model_catalog(request),
+        preset_snapshot_resolver=_build_preset_snapshot_resolver(request),
     )
 
 
@@ -195,9 +211,21 @@ def _build_model_catalog(request: Request) -> ModelCatalogService:
     if existing is not None:
         return existing
     settings = request.app.state.settings
+    try:
+        voices = VoiceRepository(config_path=settings.voices_config_path, settings=settings).list_voices()
+    except Exception:
+        voices = []
     catalog = ModelCatalogService(
         user_data_root=settings.user_data_root,
-        builtin_voices=VoiceRepository(config_path=settings.voices_config_path, settings=settings).list_voices(),
+        builtin_voices=voices,
+        resolve_path=lambda value: resolve_runtime_path(
+            value,
+            project_root=settings.project_root,
+            user_data_root=settings.user_data_root,
+            resources_root=settings.resources_root,
+            managed_voices_dir=settings.managed_voices_dir,
+        ),
+        max_preset_audio_bytes=getattr(settings, "max_preset_audio_bytes", 20 * 1024 * 1024),
     )
     request.app.state.model_catalog = catalog
     return catalog
@@ -214,12 +242,29 @@ def _build_render_job_service(
         if active_session is None or active_session.initialize_request is None:
             raise EditSessionNotFoundError("Active edit session not found.")
         voice_id = active_session.initialize_request.voice_id
+        if model_id is None:
+            model_id = active_session.initialize_request.model_id
+    elif model_id is None:
+        repo = getattr(request.app.state, "edit_session_repository", None)
+        if repo is not None and hasattr(repo, "get_active_session"):
+            active_session = repo.get_active_session()
+            if active_session is not None and active_session.initialize_request is not None:
+                model_id = active_session.initialize_request.model_id
     catalog = _build_model_catalog(request)
+    snapshot_resolver = _build_preset_snapshot_resolver(request)
 
     def freeze_identity(body: InitializeEditSessionRequest) -> InitializeEditSessionRequest:
         if body.model_id != "gpt-sovits-v2":
-            model, preset = catalog.resolve(model_id=body.model_id, model_revision=body.model_revision,
-                                            preset_id=body.preset_id, preset_revision=body.preset_revision)
+            model, preset = catalog.resolve(
+                model_id=body.model_id,
+                model_revision=body.model_revision,
+                preset_id=body.preset_id,
+                preset_revision=body.preset_revision,
+            )
+            if preset.speaker_reference_audio_sha256:
+                actual_audio_sha = cached_content_sha256(_resolve_runtime_model_path(request, preset.speaker_reference_audio_path))
+                if actual_audio_sha != preset.speaker_reference_audio_sha256:
+                    raise ValueError("Preset reference audio changed; update its catalog preset before generating")
         else:
             voice = _build_voice_service(request).get_voice(body.voice_id)
             model, preset = catalog.resolve(model_id=voice.name, preset_id=f"{voice.name}:default")
@@ -244,8 +289,13 @@ def _build_render_job_service(
         )
         if actual_model_hashes != (model.gpt_content_sha256, model.sovits_content_sha256):
             raise ValueError("Model weights changed; register their current model revision before generating")
-        identity = {"model_id": model.model_id, "model_revision": model.model_revision,
-                    "preset_id": preset.preset_id, "preset_revision": preset.preset_revision}
+        identity = {
+            "voice_id": body.voice_id or model.model_id,
+            "model_id": model.model_id,
+            "model_revision": model.model_revision,
+            "preset_id": preset.preset_id,
+            "preset_revision": preset.preset_revision,
+        }
         if body.reference_source == "preset":
             # The prepared request may contain the legacy voice's reference. The
             # catalog preset is authoritative once the model identity is frozen.
@@ -254,8 +304,10 @@ def _build_render_job_service(
                             reference_language=preset.speaker_reference_language)
         return body.model_copy(update=identity)
     binding_identity_resolver = VoiceBindingIdentityResolver(
-        catalog=catalog, voice_service=_build_edit_session_service(request),
+        catalog=catalog,
+        voice_service=_build_edit_session_service(request),
         resolve_path=lambda path: _resolve_runtime_model_path(request, path),
+        preset_snapshot_resolver=snapshot_resolver,
     ) if getattr(request.app.state, "editable_inference_gateway", None) is None else None
     return RenderJobService(
         repository=request.app.state.edit_session_repository,
@@ -263,7 +315,7 @@ def _build_render_job_service(
         runtime=request.app.state.edit_session_runtime,
         inference_runtime=request.app.state.inference_runtime,
         session_service=_build_edit_session_service(request),
-        gateway=_build_editable_gateway(request, voice_id=voice_id),
+        gateway=_build_editable_gateway(request, voice_id=voice_id, model_id=model_id),
         audio_delivery_service=AudioDeliveryService(),
         asset_pinner=getattr(getattr(request.app.state, "project_session_service", None), "pin_assets", None),
         capability_provider=lambda: getattr(getattr(request.app.state, "project_session_service", None), "current_capability", {"edit": True}),
@@ -271,6 +323,7 @@ def _build_render_job_service(
         initialize_identity_resolver=freeze_identity if getattr(request.app.state, "editable_inference_gateway", None) is None else None,
         voice_binding_identity_resolver=binding_identity_resolver,
         stored_voice_binding_validator=binding_identity_resolver.validate_stored if binding_identity_resolver is not None else None,
+        preset_snapshot_resolver=snapshot_resolver,
     )
 
 
@@ -289,6 +342,7 @@ def _build_readonly_render_job_service(request: Request) -> RenderJobService:
         asset_pinner=getattr(getattr(request.app.state, "project_session_service", None), "pin_assets", None),
         capability_provider=lambda: getattr(getattr(request.app.state, "project_session_service", None), "current_capability", {"edit": True}),
         model_catalog=_build_model_catalog(request),
+        preset_snapshot_resolver=_build_preset_snapshot_resolver(request),
         run_jobs_in_background=False,
     )
 
@@ -368,9 +422,10 @@ def _should_close_export_event_stream(event_type: str, payload: dict) -> bool:
 @router.post(
     "/reference-audio",
     response_model=ReferenceAudioUploadResponse,
-    summary="上传临时参考音频",
-    description="上传参考音频文件并返回可用于 edit-session 的临时路径。",
+    summary="上传临时参考音频（已废弃）",
+    description="已废弃：新链路请改用模型下预设创建接口并绑定 `(model_id, preset_id)`。",
     responses=BAD_REQUEST_RESPONSE,
+    deprecated=True,
 )
 async def upload_reference_audio(
     request: Request,

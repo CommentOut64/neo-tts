@@ -51,7 +51,10 @@ from backend.app.services.project_store import (
     WorkspaceCreateError,
     sha256_bytes,
 )
-from backend.app.services.render_config_resolver import effective_voice_binding_id
+from backend.app.services.render_config_resolver import (
+    effective_voice_binding_id,
+    load_workspace_preset_snapshot,
+)
 from backend.app.services.session_reference_asset_service import (
     SessionReferenceAsset,
     SessionReferenceAssetService,
@@ -1088,14 +1091,12 @@ class ProjectSessionService:
                 "baseline_snapshot_id": active.baseline_snapshot_id,
             }
         )
-        head_config = snapshots[0].get("config", {})
-        default_binding = next((b for b in head_config.get("voice_bindings", [])
-                                if b.get("voice_binding_id") == head_config.get("default_voice_binding_id")), None)
-        if default_binding and default_binding.get("model_revision") and default_binding.get("preset_revision"):
-            identity = {key: default_binding.get(key) for key in ("model_id", "model_revision", "preset_id", "preset_revision")}
-            hashes = str(identity["model_revision"]).split(":")
-            if len(hashes) == 2 and all(len(h) == 64 for h in hashes):
-                identity.update(gpt_content_sha256=hashes[0], sovits_content_sha256=hashes[1])
+        identity, used_models, used_presets = self._collect_project_model_and_preset_identities(snapshots)
+        if identity:
+            if used_models:
+                identity["used_models"] = used_models
+            if used_presets:
+                identity["used_presets"] = used_presets
             project["model_identity"] = identity
             project.pop("model_identity_json", None)
         if checkpoint is not None:
@@ -1447,7 +1448,18 @@ class ProjectSessionService:
                         candidates.append((str(binding_key), raw_override, revision))
 
         if not candidates:
-            return self._with_reference_hashes(payload, references)
+            return self._augment_preset_reference_assets(
+                payload,
+                assets=assets,
+                blobs=blobs,
+                references=references,
+                asset_refs=asset_refs,
+                assets_by_id=assets_by_id,
+                blobs_by_digest=blobs_by_digest,
+                references_by_id=references_by_id,
+                asset_ref_keys=asset_ref_keys,
+                session_id=session_id,
+            )
 
         for binding_key, override, revision in candidates:
             reference_asset_id = self._validate_logical_id(
@@ -1564,6 +1576,379 @@ class ProjectSessionService:
                     }
                 )
                 asset_ref_keys.add(ref_key)
+
+        augmented = dict(payload)
+        augmented["assets"] = assets
+        augmented["blobs"] = blobs
+        augmented["references"] = references
+        augmented["asset_refs"] = asset_refs
+        return self._augment_preset_reference_assets(
+            augmented,
+            assets=assets,
+            blobs=blobs,
+            references=references,
+            asset_refs=asset_refs,
+            assets_by_id=assets_by_id,
+            blobs_by_digest=blobs_by_digest,
+            references_by_id=references_by_id,
+            asset_ref_keys=asset_ref_keys,
+            session_id=session_id,
+        )
+
+    def _collect_referenced_bindings(self, snapshots: list[dict[str, Any]]) -> list[tuple[dict[str, Any], int]]:
+        collected: list[tuple[dict[str, Any], int]] = []
+        for snapshot in snapshots:
+            if not isinstance(snapshot, dict):
+                continue
+            config = snapshot.get("config_json", snapshot.get("config", {}))
+            if not isinstance(config, dict):
+                continue
+            revision = int(snapshot.get("revision", snapshot.get("document_version", 0)) or 0)
+            bindings_by_id = {
+                str(b.get("voice_binding_id")): b
+                for b in config.get("voice_bindings", [])
+                if isinstance(b, dict) and b.get("voice_binding_id")
+            }
+            groups_by_id = {
+                str(g.get("group_id")): g
+                for g in config.get("groups", [])
+                if isinstance(g, dict) and g.get("group_id")
+            }
+            referenced_ids: list[str] = []
+            default_id = config.get("default_voice_binding_id")
+            if default_id:
+                referenced_ids.append(str(default_id))
+            for group in groups_by_id.values():
+                gid_binding = group.get("voice_binding_id")
+                if gid_binding:
+                    referenced_ids.append(str(gid_binding))
+            for segment in snapshot.get("segments", []):
+                if not isinstance(segment, dict):
+                    continue
+                seg_binding = segment.get("voice_binding_id")
+                if not seg_binding:
+                    binding_proj = segment.get("binding_json", segment.get("binding", {}))
+                    if isinstance(binding_proj, dict):
+                        seg_binding = binding_proj.get("voice_binding_id")
+                if not seg_binding and segment.get("group_id") in groups_by_id:
+                    seg_binding = groups_by_id[segment["group_id"]].get("voice_binding_id")
+                if not seg_binding:
+                    seg_binding = default_id
+                if seg_binding:
+                    referenced_ids.append(str(seg_binding))
+            seen_ids: set[str] = set()
+            for bid in referenced_ids:
+                if bid in seen_ids:
+                    continue
+                seen_ids.add(bid)
+                binding = bindings_by_id.get(bid)
+                if binding is not None:
+                    collected.append((binding, revision))
+        return collected
+
+    def _lookup_preset_metadata_snapshot(
+        self,
+        *,
+        model_id: str,
+        model_revision: str,
+        preset_id: str,
+        preset_revision: str,
+    ) -> tuple[str, str | None]:
+        if self._model_catalog is not None and model_id and model_id != "gpt-sovits-v2":
+            try:
+                _, preset = self._model_catalog.resolve(
+                    model_id=model_id,
+                    model_revision=model_revision,
+                    preset_id=preset_id,
+                    preset_revision=preset_revision,
+                )
+                return str(getattr(preset, "name", "default") or "default"), getattr(preset, "emotion_label", None)
+            except (LookupError, ValueError):
+                pass
+        store = self._asset_store
+        if store is not None and hasattr(store, "assets_root") and preset_revision:
+            frozen = load_workspace_preset_snapshot(Path(store.assets_root), preset_revision)
+            if frozen is not None:
+                return frozen.preset_name_snapshot, frozen.emotion_label_snapshot
+        return "default", None
+
+    def _collect_project_model_and_preset_identities(
+        self,
+        snapshots: list[dict[str, Any]],
+    ) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
+        if not snapshots:
+            return {}, [], []
+        head_config = snapshots[0].get("config_json", snapshots[0].get("config", {}))
+        if not isinstance(head_config, dict):
+            return {}, [], []
+        default_binding = next(
+            (
+                b
+                for b in head_config.get("voice_bindings", [])
+                if isinstance(b, dict) and b.get("voice_binding_id") == head_config.get("default_voice_binding_id")
+            ),
+            None,
+        )
+        identity: dict[str, Any] = {}
+        if default_binding and default_binding.get("model_revision") and default_binding.get("preset_revision"):
+            identity = {
+                key: default_binding.get(key)
+                for key in ("model_id", "model_revision", "preset_id", "preset_revision")
+            }
+            hashes = str(identity["model_revision"]).split(":")
+            if len(hashes) == 2 and all(len(h) == 64 for h in hashes):
+                identity.update(gpt_content_sha256=hashes[0], sovits_content_sha256=hashes[1])
+
+        used_models_map: dict[tuple[str, str], dict[str, Any]] = {}
+        used_presets_map: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        for binding, _ in self._collect_referenced_bindings(snapshots):
+            model_id = str(binding.get("model_id") or binding.get("model_key") or "").strip()
+            model_rev = str(binding.get("model_revision") or "").strip()
+            preset_id = str(binding.get("preset_id") or "").strip()
+            preset_rev = str(binding.get("preset_revision") or "").strip()
+            if not model_id or model_id == "gpt-sovits-v2" or not model_rev:
+                continue
+            hashes = model_rev.split(":")
+            gpt_sha = hashes[0] if len(hashes) == 2 and all(len(h) == 64 for h in hashes) else ""
+            sovits_sha = hashes[1] if len(hashes) == 2 and all(len(h) == 64 for h in hashes) else ""
+            used_models_map.setdefault(
+                (model_id, model_rev),
+                {
+                    "model_id": model_id,
+                    "model_revision": model_rev,
+                    "gpt_content_sha256": gpt_sha,
+                    "sovits_content_sha256": sovits_sha,
+                },
+            )
+            if preset_id and preset_rev:
+                key = (model_id, model_rev, preset_id, preset_rev)
+                if key not in used_presets_map:
+                    name_snap, emotion_snap = self._lookup_preset_metadata_snapshot(
+                        model_id=model_id,
+                        model_revision=model_rev,
+                        preset_id=preset_id,
+                        preset_revision=preset_rev,
+                    )
+                    used_presets_map[key] = {
+                        "model_id": model_id,
+                        "model_revision": model_rev,
+                        "preset_id": preset_id,
+                        "preset_revision": preset_rev,
+                        "reference_id": f"preset-speaker-{preset_rev[:16]}",
+                        "preset_name_snapshot": name_snap,
+                        "emotion_label_snapshot": emotion_snap,
+                    }
+        return identity, list(used_models_map.values()), list(used_presets_map.values())
+
+    def _read_preset_snapshot_capture(
+        self,
+        *,
+        model_id: str,
+        model_revision: str,
+        preset_id: str,
+        preset_revision: str,
+    ) -> dict[str, Any] | None:
+        if self._model_catalog is not None:
+            try:
+                _, preset = self._model_catalog.resolve(
+                    model_id=model_id,
+                    model_revision=model_revision,
+                    preset_id=preset_id,
+                    preset_revision=preset_revision,
+                )
+                raw_audio = getattr(preset, "speaker_reference_audio_path", None)
+                if not raw_audio:
+                    return None
+                audio_path = Path(raw_audio)
+                if audio_path.is_file() and not audio_path.is_symlink():
+                    audio_bytes = audio_path.read_bytes()
+                    probed = self._probe_audio_metadata(audio_bytes, audio_path) or {}
+                    suffix = audio_path.suffix.lower() or ".wav"
+                    preset_source = getattr(preset, "source", "managed")
+                    return {
+                        "audio_bytes": audio_bytes,
+                        "audio_sha256": sha256_bytes(audio_bytes),
+                        "audio_suffix": suffix,
+                        "media_type": probed.get("media_type") or f"audio/{suffix.lstrip('.') or 'wav'}",
+                        "codec": probed.get("codec") or "raw",
+                        "duration_ms": probed.get("duration_ms") or getattr(preset, "speaker_audio_duration_ms", None),
+                        "sample_rate": probed.get("sample_rate") or getattr(preset, "speaker_audio_sample_rate", None),
+                        "channels": probed.get("channels") or getattr(preset, "speaker_audio_channels", None),
+                        "reference_text": str(preset.speaker_reference_text),
+                        "reference_language": str(preset.speaker_reference_language),
+                        "preset_name_snapshot": str(getattr(preset, "name", "default") or "default"),
+                        "emotion_label_snapshot": getattr(preset, "emotion_label", None),
+                        "source": f"preset_{preset_source}",
+                    }
+            except (LookupError, ValueError, OSError):
+                pass
+        store = self._asset_store
+        if store is not None and hasattr(store, "assets_root"):
+            frozen = load_workspace_preset_snapshot(Path(store.assets_root), preset_revision)
+            if frozen is not None:
+                audio_path = Path(frozen.audio_path)
+                if audio_path.is_file() and not audio_path.is_symlink():
+                    audio_bytes = audio_path.read_bytes()
+                    probed = self._probe_audio_metadata(audio_bytes, audio_path) or {}
+                    return {
+                        "audio_bytes": audio_bytes,
+                        "audio_sha256": sha256_bytes(audio_bytes),
+                        "audio_suffix": frozen.audio_suffix,
+                        "media_type": probed.get("media_type") or f"audio/{frozen.audio_suffix.lstrip('.') or 'wav'}",
+                        "codec": probed.get("codec") or "raw",
+                        "duration_ms": probed.get("duration_ms"),
+                        "sample_rate": probed.get("sample_rate"),
+                        "channels": probed.get("channels"),
+                        "reference_text": frozen.reference_text,
+                        "reference_language": frozen.reference_language,
+                        "preset_name_snapshot": frozen.preset_name_snapshot,
+                        "emotion_label_snapshot": frozen.emotion_label_snapshot,
+                        "source": frozen.source,
+                    }
+        return None
+
+    def _augment_preset_reference_assets(
+        self,
+        payload: dict[str, Any],
+        *,
+        assets: list[dict[str, Any]],
+        blobs: list[dict[str, Any]],
+        references: list[dict[str, Any]],
+        asset_refs: list[dict[str, Any]],
+        assets_by_id: dict[str, dict[str, Any]],
+        blobs_by_digest: dict[str, dict[str, Any]],
+        references_by_id: dict[str, dict[str, Any]],
+        asset_ref_keys: set[tuple[str, str, str, str]],
+        session_id: str | None,
+    ) -> dict[str, Any]:
+        project_id = str(payload.get("project", {}).get("project_id") or session_id or "")
+        seen_tuples: dict[tuple[str, str, str, str], int] = {}
+        for binding, revision in self._collect_referenced_bindings(payload.get("snapshots", [])):
+            model_id = str(binding.get("model_id") or binding.get("model_key") or "").strip()
+            model_rev = str(binding.get("model_revision") or "").strip()
+            preset_id = str(binding.get("preset_id") or "").strip()
+            preset_rev = str(binding.get("preset_revision") or "").strip()
+            if not model_id or model_id == "gpt-sovits-v2" or not model_rev or not preset_id or not preset_rev:
+                continue
+            key = (model_id, model_rev, preset_id, preset_rev)
+            seen_tuples[key] = max(seen_tuples.get(key, 0), revision)
+
+        for (model_id, model_rev, preset_id, preset_rev), revision in seen_tuples.items():
+            captured = self._read_preset_snapshot_capture(
+                model_id=model_id,
+                model_revision=model_rev,
+                preset_id=preset_id,
+                preset_revision=preset_rev,
+            )
+            if captured is None:
+                continue
+            audio_sha = captured["audio_sha256"]
+            audio_bytes = captured["audio_bytes"]
+            ref_text = captured["reference_text"]
+            ref_lang = captured["reference_language"]
+            text_bytes = ref_text.encode("utf-8")
+            text_sha = sha256_bytes(text_bytes)
+
+            audio_asset_id = f"preset-ref-audio-{audio_sha[:16]}"
+            text_asset_id = f"preset-ref-text-{text_sha[:16]}"
+            reference_id = f"preset-speaker-{preset_rev[:16]}"
+
+            if audio_sha not in blobs_by_digest:
+                blob = {"sha256": audio_sha, "byte_count": len(audio_bytes), "data": audio_bytes}
+                blobs.append(blob)
+                blobs_by_digest[audio_sha] = blob
+            if text_sha not in blobs_by_digest:
+                text_blob = {"sha256": text_sha, "byte_count": len(text_bytes), "data": text_bytes}
+                blobs.append(text_blob)
+                blobs_by_digest[text_sha] = text_blob
+
+            if audio_asset_id not in assets_by_id:
+                audio_asset = {
+                    "asset_id": audio_asset_id,
+                    "kind": "reference_audio",
+                    "role": "speaker",
+                    "blob_sha256": audio_sha,
+                    "media_type": captured["media_type"],
+                    "codec": captured["codec"],
+                    "byte_count": len(audio_bytes),
+                    "duration_ms": captured["duration_ms"],
+                    "sample_rate": captured["sample_rate"],
+                    "channels": captured["channels"],
+                    "ready": 1,
+                    "metadata": {
+                        "preset_audio_sha256": audio_sha,
+                        "audio_suffix": captured["audio_suffix"],
+                        "reference_text": ref_text,
+                        "reference_text_fingerprint": text_sha,
+                        "reference_language": ref_lang,
+                    },
+                }
+                assets.append(audio_asset)
+                assets_by_id[audio_asset_id] = audio_asset
+
+            if text_asset_id not in assets_by_id:
+                text_asset = {
+                    "asset_id": text_asset_id,
+                    "kind": "reference_text",
+                    "role": "speaker",
+                    "blob_sha256": text_sha,
+                    "media_type": "text/plain; charset=utf-8",
+                    "codec": "utf-8",
+                    "byte_count": len(text_bytes),
+                    "ready": 1,
+                    "metadata": {
+                        "reference_text": ref_text,
+                        "text_hash": text_sha,
+                        "language": ref_lang,
+                    },
+                }
+                assets.append(text_asset)
+                assets_by_id[text_asset_id] = text_asset
+
+            if reference_id not in references_by_id:
+                ref_entry = {
+                    "reference_id": reference_id,
+                    "role": "speaker",
+                    "audio_asset_id": audio_asset_id,
+                    "text_hash": text_sha,
+                    "language": ref_lang,
+                    "source": captured["source"],
+                    "revision": revision,
+                    "status": "present",
+                    "metadata": {
+                        "model_id": model_id,
+                        "model_revision": model_rev,
+                        "preset_id": preset_id,
+                        "preset_revision": preset_rev,
+                        "preset_name_snapshot": captured["preset_name_snapshot"],
+                        "emotion_label_snapshot": captured["emotion_label_snapshot"],
+                        "text_asset_id": text_asset_id,
+                        "reference_text": ref_text,
+                        "audio_suffix": captured["audio_suffix"],
+                    },
+                }
+                references.append(ref_entry)
+                references_by_id[reference_id] = ref_entry
+
+            for owner_type, owner_id, asset_id, purpose in (
+                ("reference", reference_id, audio_asset_id, "audio"),
+                ("reference", reference_id, text_asset_id, "reference_text"),
+                ("project", project_id, audio_asset_id, "preset_speaker_reference"),
+                ("project", project_id, text_asset_id, "preset_speaker_reference_text"),
+            ):
+                if not owner_id:
+                    continue
+                ref_key = (owner_type, owner_id, asset_id, purpose)
+                if ref_key not in asset_ref_keys:
+                    asset_refs.append(
+                        {
+                            "owner_type": owner_type,
+                            "owner_id": owner_id,
+                            "asset_id": asset_id,
+                            "purpose": purpose,
+                        }
+                    )
+                    asset_ref_keys.add(ref_key)
 
         augmented = dict(payload)
         augmented["assets"] = assets
@@ -1921,27 +2306,31 @@ class ProjectSessionService:
             for item in payload.get("references", payload.get("reference_entries", []))
             if isinstance(item, dict)
         ]
-        references_by_audio = {
-            str(item.get("audio_asset_id")): item
-            for item in references
-            if item.get("audio_asset_id")
+        assets_by_id = {
+            str(item.get("asset_id")): item
+            for item in assets
+            if isinstance(item, dict) and item.get("asset_id")
         }
-        for asset in assets:
-            if str(asset.get("kind", "")) != "reference_audio":
+        for reference in references:
+            if not isinstance(reference, dict):
                 continue
-            reference = references_by_audio.get(str(asset.get("asset_id", "")))
-            if reference is None:
+            asset = assets_by_id.get(str(reference.get("audio_asset_id", "")))
+            if asset is None or str(asset.get("kind", "")) != "reference_audio":
                 continue
-            metadata = asset.get("metadata", {})
-            if not isinstance(metadata, dict):
-                metadata = {}
-            text_value = str(metadata.get("reference_text") or "")
+            ref_meta = reference.get("metadata", reference.get("metadata_json", {}))
+            if not isinstance(ref_meta, dict):
+                ref_meta = {}
+            asset_meta = asset.get("metadata", {})
+            if not isinstance(asset_meta, dict):
+                asset_meta = {}
+            text_value = str(ref_meta.get("reference_text") or asset_meta.get("reference_text") or "")
             text_hash = str(
-                metadata.get("reference_text_fingerprint")
+                ref_meta.get("reference_text_fingerprint")
                 or reference.get("text_hash")
+                or asset_meta.get("reference_text_fingerprint")
                 or (fingerprint_text(text_value) if text_value else "")
             ) or None
-            language = str(metadata.get("reference_language") or reference.get("language") or "")
+            language = str(reference.get("language") or asset_meta.get("reference_language") or "")
             reference["text_hash"] = text_hash
             reference["language"] = language
             reference["status"] = "present" if int(asset.get("ready", 0)) and text_hash and language.strip() else (
@@ -2624,7 +3013,19 @@ class ProjectSessionService:
             kind = str(asset.get("kind", ""))
             role = str(asset.get("role", ""))
             metadata = asset.get("metadata_json", asset.get("metadata", {}))
+            if kind == "reference_text":
+                return
             if kind == "reference_audio":
+                if asset_id.startswith("preset-ref-audio-"):
+                    self._materialize_preset_reference_snapshots(
+                        data=data,
+                        data_bytes=data_bytes,
+                        asset=asset,
+                        workspace_root=workspace_root,
+                        blobs=blobs,
+                        blob_store=blob_store,
+                    )
+                    return
                 self._materialize_reference_asset(
                     data_bytes=data_bytes,
                     asset=asset,
@@ -2735,6 +3136,88 @@ class ProjectSessionService:
             write_references_dir(Path(store.assets_root) / "references")
         else:
             write_references_dir(workspace_root / "assets" / "references")
+
+    def _materialize_preset_reference_snapshots(
+        self,
+        *,
+        data: dict[str, Any],
+        data_bytes: bytes,
+        asset: dict[str, Any],
+        workspace_root: Path,
+        blobs: dict[str, bytes],
+        blob_store: ProjectStore | None = None,
+    ) -> None:
+        audio_asset_id = str(asset.get("asset_id") or "")
+        assets_by_id = {
+            str(item.get("asset_id")): item
+            for item in data.get("assets", [])
+            if isinstance(item, dict) and item.get("asset_id")
+        }
+        references = [
+            item
+            for item in data.get("references", data.get("reference_entries", []))
+            if isinstance(item, dict)
+            and str(item.get("audio_asset_id") or "") == audio_asset_id
+            and str(item.get("reference_id") or "").startswith("preset-speaker-")
+        ]
+        if not references:
+            return
+
+        store = self._asset_store
+        ref_root = (
+            Path(store.assets_root) / "references" / "presets"
+            if store is not None and hasattr(store, "assets_root")
+            else workspace_root / "assets" / "references" / "presets"
+        )
+        audio_sha = sha256_bytes(data_bytes)
+
+        for reference in references:
+            ref_meta = reference.get("metadata_json", reference.get("metadata", {}))
+            if not isinstance(ref_meta, dict):
+                ref_meta = {}
+            preset_rev = str(ref_meta.get("preset_revision") or "").strip()
+            if not preset_rev:
+                continue
+            preset_rev = self._validate_logical_id(preset_rev, "preset revision")
+            suffix = str(ref_meta.get("audio_suffix") or ".wav").lower()
+            if suffix not in {".wav", ".flac", ".mp3", ".ogg", ".m4a"}:
+                suffix = ".wav"
+
+            ref_text = str(ref_meta.get("reference_text") or "")
+            if not ref_text:
+                text_asset_id = str(ref_meta.get("text_asset_id") or "")
+                text_asset = assets_by_id.get(text_asset_id)
+                text_digest = str(text_asset.get("blob_sha256") or "") if isinstance(text_asset, dict) else ""
+                if text_digest and text_digest in blobs:
+                    ref_text = blobs[text_digest].decode("utf-8", errors="replace")
+                elif text_digest and blob_store is not None:
+                    for digest, _count, raw_text_bytes in blob_store.iter_blobs():
+                        if digest == text_digest:
+                            ref_text = bytes(raw_text_bytes).decode("utf-8", errors="replace")
+                            break
+
+            target_dir = ref_root / preset_rev
+            target_dir.mkdir(parents=True, exist_ok=True)
+            audio_path = target_dir / f"speaker{suffix}"
+            self._write_install_file(audio_path, data_bytes, immutable=True)
+            snapshot_meta = {
+                "model_id": str(ref_meta.get("model_id") or ""),
+                "model_revision": str(ref_meta.get("model_revision") or ""),
+                "preset_id": str(ref_meta.get("preset_id") or ""),
+                "preset_revision": preset_rev,
+                "preset_name_snapshot": str(ref_meta.get("preset_name_snapshot") or "default"),
+                "emotion_label_snapshot": ref_meta.get("emotion_label_snapshot"),
+                "audio_path": str(audio_path.resolve()),
+                "audio_sha256": audio_sha,
+                "audio_suffix": suffix,
+                "reference_text": ref_text,
+                "reference_language": str(reference.get("language") or ""),
+                "source": str(reference.get("source") or "preset_managed"),
+            }
+            self._write_install_file(
+                target_dir / "metadata.json",
+                json.dumps(snapshot_meta, ensure_ascii=False, sort_keys=True).encode("utf-8"),
+            )
 
     def _derive_block_ids_from_timeline(self, timeline_manifest_id: str | None) -> list[str]:
         store = self._asset_store
@@ -3116,6 +3599,7 @@ class ProjectSessionService:
             project["diagnostics_json"] = dict(prior_diagnostics)
         failures: list[dict[str, Any]] = []
         relocations: list[dict[str, Any]] = []
+        preset_resolution_map: dict[str, dict[str, Any]] = {}
         identity_keys = ("model_id", "model_revision", "preset_id", "preset_revision")
         for raw in data.get("snapshots", []):
             config = raw.get("config_json", raw.get("config", {})) or {}
@@ -3147,13 +3631,26 @@ class ProjectSessionService:
                 if not all(isinstance(identity.get(k), str) and identity[k].strip() for k in identity_keys):
                     failures.append({"snapshot_id": raw.get("snapshot_id"), "binding_id": binding_id, "code": "MODEL_IDENTITY_UNVERIFIED"})
                     continue
-                probe = {"project": {"model_identity": identity}, "assets": data.get("assets", [])}
+                probe = {
+                    "project": {"model_identity": identity},
+                    "assets": data.get("assets", []),
+                    "references": data.get("references", data.get("reference_entries", [])),
+                }
                 self._resolve_project_model_identity(probe)
                 resolved = probe["project"]
                 diagnostic = resolved.get("diagnostics_json", {})
                 if resolved.get("model_resolution_status", "exact") != "exact":
                     failures.append({"snapshot_id": raw.get("snapshot_id"), "binding_id": binding_id, **diagnostic})
-                elif diagnostic.get("code") == "MODEL_RELOCATED":
+                else:
+                    preset_status = str(diagnostic.get("preset_resolution_status") or "matched")
+                    preset_resolution_map[binding_id] = {
+                        "status": preset_status,
+                        "model_id": binding.get("model_id"),
+                        "model_revision": binding.get("model_revision"),
+                        "preset_id": binding.get("preset_id"),
+                        "preset_revision": binding.get("preset_revision"),
+                    }
+                if diagnostic.get("code") == "MODEL_RELOCATED":
                     previous = dict(identity)
                     previous_model_key = binding.get("model_id") or binding.get("model_key")
                     binding.update(model_id=diagnostic["relocated_model_id"], model_key=diagnostic["relocated_model_id"],
@@ -3197,6 +3694,8 @@ class ProjectSessionService:
                 diagnostics["code"] = "MODEL_IDENTITY_UNVERIFIED" if any(f["code"] == "MODEL_IDENTITY_UNVERIFIED" for f in failures) else failures[0]["code"]
         if relocations:
             diagnostics["binding_relocations"] = relocations
+        if preset_resolution_map:
+            diagnostics["preset_resolution_map"] = preset_resolution_map
         project["model_resolution_status"] = status
         project["diagnostics_json"] = diagnostics
         project["capability"] = self.capability_for_status(status)
@@ -3204,6 +3703,96 @@ class ProjectSessionService:
         self.current_capability = project["capability"]
         self.last_model_diagnostics = diagnostics
         return data
+
+    def _has_frozen_preset_snapshot(self, data: dict[str, Any], identity: dict[str, Any]) -> bool:
+        preset_rev = str(identity.get("preset_revision") or "").strip()
+        if not preset_rev:
+            return False
+        store = self._asset_store
+        if store is not None and hasattr(store, "assets_root"):
+            if load_workspace_preset_snapshot(Path(store.assets_root), preset_rev) is not None:
+                return True
+        assets_by_id = {
+            str(item.get("asset_id")): item
+            for item in data.get("assets", [])
+            if isinstance(item, dict) and item.get("asset_id")
+        }
+        for ref in data.get("references", data.get("reference_entries", [])):
+            if not isinstance(ref, dict):
+                continue
+            ref_id = str(ref.get("reference_id") or "")
+            if not ref_id.startswith("preset-speaker-"):
+                continue
+            meta = ref.get("metadata_json", ref.get("metadata", {}))
+            if not isinstance(meta, dict):
+                meta = {}
+            if str(meta.get("preset_revision") or "") != preset_rev:
+                continue
+            audio_asset = assets_by_id.get(str(ref.get("audio_asset_id") or ""))
+            if not isinstance(audio_asset, dict) or not int(audio_asset.get("ready", 0)) or not audio_asset.get("blob_sha256"):
+                continue
+            lang = str(ref.get("language") or "").strip()
+            text_val = str(meta.get("reference_text") or "").strip()
+            text_asset = assets_by_id.get(str(meta.get("text_asset_id") or ""))
+            has_text = bool(text_val) or (
+                isinstance(text_asset, dict)
+                and bool(int(text_asset.get("ready", 0)))
+                and bool(text_asset.get("blob_sha256"))
+            )
+            if lang and has_text:
+                return True
+        return False
+
+    def _verify_catalog_model_only(
+        self,
+        catalog: object,
+        identity: dict[str, Any],
+    ) -> tuple[object | None, str | None, str | None]:
+        model_id = str(identity.get("model_id") or "").strip()
+        model_rev = str(identity.get("model_revision") or "").strip()
+        if not model_id or model_id == "gpt-sovits-v2":
+            return None, "read_only_degraded", "MODEL_IDENTITY_UNVERIFIED"
+        if not hasattr(catalog, "get_model"):
+            return None, "read_only_degraded", "MODEL_MISSING"
+        try:
+            model = catalog.get_model(model_id)
+        except LookupError:
+            return None, "read_only_degraded", "MODEL_MISSING"
+        version_status = getattr(model, "version_status", "supported")
+        if version_status in {"missing", "stale"}:
+            return None, "read_only_degraded", "MODEL_MISSING"
+        if version_status == "incompatible":
+            return None, "incompatible", "MODEL_INCOMPATIBLE"
+        if version_status == "failed":
+            return None, "read_only_degraded", "MODEL_INCOMPATIBLE"
+        if model_rev and getattr(model, "model_revision", "") != model_rev:
+            return None, "read_only_degraded", "MODEL_REVISION_MISMATCH"
+        model_paths = [
+            getattr(model, "gpt_path_hint", ""),
+            getattr(model, "sovits_path_hint", ""),
+        ]
+        if any(path and not Path(path).is_file() for path in model_paths):
+            return None, "read_only_degraded", "MODEL_MISSING"
+        expected_hashes = {
+            "gpt_content_sha256": getattr(model, "gpt_content_sha256", ""),
+            "sovits_content_sha256": getattr(model, "sovits_content_sha256", ""),
+        }
+        stored_hashes = {
+            key: str(identity.get(key, ""))
+            for key in expected_hashes
+            if identity.get(key)
+        }
+        if stored_hashes and any(stored_hashes[k] != expected_hashes[k] for k in stored_hashes):
+            return None, "read_only_degraded", "MODEL_INCOMPATIBLE"
+        for key, path in zip(("gpt_content_sha256", "sovits_content_sha256"), model_paths):
+            if not path or not expected_hashes[key]:
+                continue
+            try:
+                if self._file_sha256(path) != expected_hashes[key]:
+                    return None, "read_only_degraded", "MODEL_INCOMPATIBLE"
+            except OSError:
+                return None, "read_only_degraded", "MODEL_MISSING"
+        return model, None, None
 
     def _resolve_project_model_identity(self, data: dict[str, Any]) -> dict[str, Any]:
         project = data.get("project")
@@ -3245,58 +3834,80 @@ class ProjectSessionService:
                 preset_id=identity.get("preset_id"),
                 preset_revision=str(identity.get("preset_revision", "")),
             )
-        except LookupError as exc:
-            relocated = self._try_relocate_model_by_hashes(catalog, identity)
-            if relocated is not None:
-                relocated_model, relocated_preset = relocated
+        except (LookupError, ValueError) as exc:
+            verified_model, _err_status, _err_code = self._verify_catalog_model_only(catalog, identity)
+            if verified_model is not None and self._has_frozen_preset_snapshot(data, identity):
+                preset_status = "preset_missing_using_snapshot"
+                if hasattr(catalog, "get_preset"):
+                    try:
+                        catalog.get_preset(model_id, str(identity.get("preset_id") or ""))
+                        preset_status = "preset_modified_using_snapshot"
+                    except (LookupError, ValueError):
+                        preset_status = "preset_missing_using_snapshot"
                 status = "exact"
                 diagnostics.update(
                     {
-                        "code": "MODEL_RELOCATED",
-                        "model_id": model_id,
-                        "relocated_model_id": getattr(relocated_model, "model_id", model_id),
-                        "model_revision": getattr(relocated_model, "model_revision", identity.get("model_revision")),
-                        "preset_revision": getattr(relocated_preset, "preset_revision", None),
-                        "path_hint": {
-                            "gpt": getattr(relocated_model, "gpt_path_hint", ""),
-                            "sovits": getattr(relocated_model, "sovits_path_hint", ""),
-                        },
-                        "preset_id": getattr(relocated_preset, "preset_id", identity.get("preset_id")),
-                        "capabilities": list(getattr(relocated_model, "capabilities", ())),
+                        "code": "MODEL_RESOLVED",
+                        "model_id": getattr(verified_model, "model_id", model_id),
+                        "model_revision": getattr(verified_model, "model_revision", identity.get("model_revision", "")),
+                        "preset_id": identity.get("preset_id"),
+                        "preset_revision": identity.get("preset_revision", ""),
+                        "preset_resolution_status": preset_status,
+                        "capabilities": list(getattr(verified_model, "capabilities", ())),
                     }
                 )
+            elif isinstance(exc, LookupError):
+                relocated = self._try_relocate_model_by_hashes(catalog, identity)
+                if relocated is not None:
+                    relocated_model, relocated_preset = relocated
+                    status = "exact"
+                    diagnostics.update(
+                        {
+                            "code": "MODEL_RELOCATED",
+                            "model_id": model_id,
+                            "relocated_model_id": getattr(relocated_model, "model_id", model_id),
+                            "model_revision": getattr(relocated_model, "model_revision", identity.get("model_revision")),
+                            "preset_revision": getattr(relocated_preset, "preset_revision", None),
+                            "path_hint": {
+                                "gpt": getattr(relocated_model, "gpt_path_hint", ""),
+                                "sovits": getattr(relocated_model, "sovits_path_hint", ""),
+                            },
+                            "preset_id": getattr(relocated_preset, "preset_id", identity.get("preset_id")),
+                            "capabilities": list(getattr(relocated_model, "capabilities", ())),
+                        }
+                    )
+                else:
+                    status = "read_only_degraded"
+                    diagnostics.update({"code": "MODEL_MISSING", "message": str(exc), "model_id": model_id})
             else:
                 status = "read_only_degraded"
-                diagnostics.update({"code": "MODEL_MISSING", "message": str(exc), "model_id": model_id})
-        except ValueError as exc:
-            status = "read_only_degraded"
-            code = "MODEL_INCOMPATIBLE"
-            relocated = None
-            try:
-                model_record = catalog.get_model(model_id)
-                version_status = getattr(model_record, "version_status", "")
-                if version_status in {"missing", "stale"}:
+                code = "MODEL_INCOMPATIBLE"
+                relocated = None
+                try:
+                    model_record = catalog.get_model(model_id)
+                    version_status = getattr(model_record, "version_status", "")
+                    if version_status in {"missing", "stale"}:
+                        code = "MODEL_MISSING"
+                        relocated = self._try_relocate_model_by_hashes(catalog, identity)
+                    elif version_status == "incompatible":
+                        status = "incompatible"
+                        code = "MODEL_INCOMPATIBLE"
+                    elif version_status != "failed":
+                        code = "MODEL_REVISION_MISMATCH"
+                except LookupError:
                     code = "MODEL_MISSING"
-                    relocated = self._try_relocate_model_by_hashes(catalog, identity)
-                elif version_status == "incompatible":
-                    status = "incompatible"
-                    code = "MODEL_INCOMPATIBLE"
-                elif version_status != "failed":
-                    code = "MODEL_REVISION_MISMATCH"
-            except LookupError:
-                code = "MODEL_MISSING"
-            diagnostics.update({"code": code, "message": str(exc), "model_id": model_id})
-            if relocated is not None:
-                relocated_model, relocated_preset = relocated
-                status = "exact"
-                diagnostics.update({
-                    "code": "MODEL_RELOCATED", "model_id": model_id,
-                    "relocated_model_id": relocated_model.model_id,
-                    "model_revision": relocated_model.model_revision,
-                    "preset_id": relocated_preset.preset_id,
-                    "preset_revision": relocated_preset.preset_revision,
-                    "path_hint": {"gpt": relocated_model.gpt_path_hint, "sovits": relocated_model.sovits_path_hint},
-                })
+                diagnostics.update({"code": code, "message": str(exc), "model_id": model_id})
+                if relocated is not None:
+                    relocated_model, relocated_preset = relocated
+                    status = "exact"
+                    diagnostics.update({
+                        "code": "MODEL_RELOCATED", "model_id": model_id,
+                        "relocated_model_id": relocated_model.model_id,
+                        "model_revision": relocated_model.model_revision,
+                        "preset_id": relocated_preset.preset_id,
+                        "preset_revision": relocated_preset.preset_revision,
+                        "path_hint": {"gpt": relocated_model.gpt_path_hint, "sovits": relocated_model.sovits_path_hint},
+                    })
         else:
             model_paths = [
                 getattr(model, "gpt_path_hint", ""),
@@ -3359,8 +3970,24 @@ class ProjectSessionService:
                     "model_revision": getattr(model, "model_revision", identity.get("model_revision", "")),
                     "preset_id": getattr(preset, "preset_id", identity.get("preset_id")),
                     "preset_revision": getattr(preset, "preset_revision", identity.get("preset_revision", "")),
+                    "preset_resolution_status": "matched",
                     "capabilities": list(getattr(model, "capabilities", ())),
                 })
+        if status == "exact" and isinstance(identity.get("used_models"), list):
+            for used_model in identity["used_models"]:
+                if not isinstance(used_model, dict):
+                    continue
+                _, err_status, err_code = self._verify_catalog_model_only(catalog, used_model)
+                if err_status is not None:
+                    status = err_status
+                    diagnostics.update(
+                        {
+                            "code": err_code or "MODEL_MISSING",
+                            "model_id": used_model.get("model_id"),
+                            "message": f"Required model '{used_model.get('model_id')}' is unavailable.",
+                        }
+                    )
+                    break
         project["model_resolution_status"] = status
         project["diagnostics_json"] = diagnostics
         project["capability"] = self.capability_for_status(status)

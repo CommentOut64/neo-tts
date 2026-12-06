@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
-from typing import Literal
+from typing import Any, Callable, Literal
 
 from backend.app.core.exceptions import EditSessionNotFoundError
 from backend.app.inference.asset_fingerprint import cached_content_sha256, fingerprint_text
@@ -71,10 +71,160 @@ class ResolvedEdgeConfig:
     effective_boundary_strategy: str
 
 
+@dataclass(frozen=True)
+class FrozenPresetSnapshot:
+    model_id: str
+    model_revision: str
+    preset_id: str
+    preset_revision: str
+    audio_path: str
+    audio_sha256: str
+    reference_text: str
+    reference_language: str
+    preset_name_snapshot: str = "default"
+    emotion_label_snapshot: str | None = None
+    source: str = "preset_managed"
+    audio_suffix: str = ".wav"
+
+
+def load_workspace_preset_snapshot(assets_root: Path, preset_revision: str) -> FrozenPresetSnapshot | None:
+    """从当前 workspace 已展开的 references/presets/<preset_revision>/ 读取并校验冻结预设快照。"""
+    cleaned_rev = (preset_revision or "").strip()
+    if not cleaned_rev or "/" in cleaned_rev or "\\" in cleaned_rev or cleaned_rev in {".", ".."}:
+        return None
+    snapshot_dir = assets_root / "references" / "presets" / cleaned_rev
+    meta_path = snapshot_dir / "metadata.json"
+    if not snapshot_dir.is_dir() or snapshot_dir.is_symlink() or not meta_path.is_file() or meta_path.is_symlink():
+        return None
+    try:
+        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(metadata, dict):
+        return None
+    suffix = str(metadata.get("audio_suffix") or ".wav").lower()
+    if not suffix.startswith(".") or "/" in suffix or "\\" in suffix:
+        suffix = ".wav"
+    audio_path = snapshot_dir / f"speaker{suffix}"
+    if not audio_path.is_file() or audio_path.is_symlink():
+        return None
+    expected_sha = str(metadata.get("audio_sha256") or "")
+    try:
+        actual_sha = cached_content_sha256(audio_path)
+    except OSError:
+        return None
+    if expected_sha and actual_sha != expected_sha:
+        return None
+    ref_text = str(metadata.get("reference_text") or "")
+    ref_lang = str(metadata.get("reference_language") or "")
+    if not ref_text.strip() or not ref_lang.strip():
+        return None
+    return FrozenPresetSnapshot(
+        model_id=str(metadata.get("model_id") or ""),
+        model_revision=str(metadata.get("model_revision") or ""),
+        preset_id=str(metadata.get("preset_id") or ""),
+        preset_revision=cleaned_rev,
+        audio_path=str(audio_path.resolve()),
+        audio_sha256=actual_sha,
+        reference_text=ref_text,
+        reference_language=ref_lang,
+        preset_name_snapshot=str(metadata.get("preset_name_snapshot") or "default"),
+        emotion_label_snapshot=(
+            str(metadata["emotion_label_snapshot"])
+            if metadata.get("emotion_label_snapshot") is not None
+            else None
+        ),
+        source=str(metadata.get("source") or "preset_managed"),
+        audio_suffix=suffix,
+    )
+
+
+def classify_preset_resolution(
+    *,
+    model_id: str | None,
+    model_revision: str = "",
+    preset_id: str | None,
+    preset_revision: str = "",
+    model_catalog: ModelCatalogService | None,
+    preset_snapshot_resolver: Callable[[str], FrozenPresetSnapshot | None] | None,
+) -> dict[str, Any]:
+    """判定预设在当前工作区与全局 catalog 中的解析状态。"""
+    resolved_model_id = (model_id or "").strip()
+    resolved_preset_id = (preset_id or "").strip()
+    if model_catalog is not None and resolved_model_id and resolved_model_id != "gpt-sovits-v2":
+        try:
+            model, preset = model_catalog.resolve(
+                model_id=resolved_model_id,
+                model_revision=model_revision,
+                preset_id=resolved_preset_id or None,
+                preset_revision=preset_revision,
+            )
+            return {
+                "status": "matched",
+                "model_id": model.model_id,
+                "model_revision": model.model_revision,
+                "preset_id": preset.preset_id,
+                "preset_revision": preset.preset_revision,
+                "source": "catalog",
+            }
+        except (LookupError, ValueError):
+            if preset_snapshot_resolver is not None and preset_revision:
+                snapshot = preset_snapshot_resolver(preset_revision)
+                if snapshot is not None:
+                    # 区分全局预设被删 vs 全局预设存在但内容已改
+                    try:
+                        model_catalog.get_preset(resolved_model_id, resolved_preset_id)
+                        status_code = "preset_modified_using_snapshot"
+                    except (LookupError, ValueError):
+                        status_code = "preset_missing_using_snapshot"
+                    return {
+                        "status": status_code,
+                        "model_id": resolved_model_id,
+                        "model_revision": model_revision,
+                        "preset_id": resolved_preset_id or snapshot.preset_id,
+                        "preset_revision": preset_revision,
+                        "source": "project_snapshot",
+                    }
+            return {
+                "status": "reference_missing",
+                "model_id": resolved_model_id,
+                "model_revision": model_revision,
+                "preset_id": resolved_preset_id,
+                "preset_revision": preset_revision,
+                "source": "none",
+            }
+    if preset_snapshot_resolver is not None and preset_revision:
+        snapshot = preset_snapshot_resolver(preset_revision)
+        if snapshot is not None:
+            return {
+                "status": "preset_missing_using_snapshot",
+                "model_id": resolved_model_id,
+                "model_revision": model_revision,
+                "preset_id": resolved_preset_id or snapshot.preset_id,
+                "preset_revision": preset_revision,
+                "source": "project_snapshot",
+            }
+    return {
+        "status": "matched" if resolved_model_id == "gpt-sovits-v2" else "reference_missing",
+        "model_id": resolved_model_id,
+        "model_revision": model_revision,
+        "preset_id": resolved_preset_id,
+        "preset_revision": preset_revision,
+        "source": "legacy" if resolved_model_id == "gpt-sovits-v2" else "none",
+    }
+
+
 class RenderConfigResolver:
-    def __init__(self, *, voice_service: object | None = None, model_catalog: ModelCatalogService | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        voice_service: object | None = None,
+        model_catalog: ModelCatalogService | None = None,
+        preset_snapshot_resolver: Callable[[str], FrozenPresetSnapshot | None] | None = None,
+    ) -> None:
         self._voice_service = voice_service
         self._model_catalog = model_catalog
+        self._preset_snapshot_resolver = preset_snapshot_resolver
 
     def resolve_segment(self, *, snapshot: DocumentSnapshot, segment_id: str) -> ResolvedSegmentConfig:
         segment = next((item for item in snapshot.segments if item.segment_id == segment_id), None)
@@ -141,16 +291,43 @@ class RenderConfigResolver:
     def _resolve_catalog_binding(self, binding: VoiceBinding) -> VoiceBinding:
         if self._model_catalog is None or not binding.model_id or binding.model_id == "gpt-sovits-v2":
             return binding
-        model, preset = self._model_catalog.resolve(
-            model_id=binding.model_id, model_revision=binding.model_revision,
-            preset_id=binding.preset_id, preset_revision=binding.preset_revision,
-        )
-        return binding.model_copy(update={
-            "model_key": model.model_id, "model_id": model.model_id,
-            "model_revision": model.model_revision, "preset_id": preset.preset_id,
-            "preset_revision": preset.preset_revision, "gpt_path": model.gpt_path_hint,
-            "sovits_path": model.sovits_path_hint,
-        })
+        try:
+            model, preset = self._model_catalog.resolve(
+                model_id=binding.model_id,
+                model_revision=binding.model_revision,
+                preset_id=binding.preset_id,
+                preset_revision=binding.preset_revision,
+            )
+            return binding.model_copy(
+                update={
+                    "model_key": model.model_id,
+                    "model_id": model.model_id,
+                    "model_revision": model.model_revision,
+                    "preset_id": preset.preset_id,
+                    "preset_revision": preset.preset_revision,
+                    "gpt_path": model.gpt_path_hint,
+                    "sovits_path": model.sovits_path_hint,
+                }
+            )
+        except (LookupError, ValueError):
+            if self._preset_snapshot_resolver is not None and binding.preset_revision:
+                snapshot = self._preset_snapshot_resolver(binding.preset_revision)
+                if snapshot is not None:
+                    model = self._model_catalog.get_model(binding.model_id)
+                    if binding.model_revision and model.model_revision != binding.model_revision:
+                        raise ValueError("Requested model_revision does not match the catalog model.")
+                    if model.version_status in {"failed", "incompatible", "missing", "stale"}:
+                        raise ValueError("Requested model is read-only degraded and cannot render.")
+                    return binding.model_copy(
+                        update={
+                            "model_key": model.model_id,
+                            "model_id": model.model_id,
+                            "model_revision": model.model_revision,
+                            "gpt_path": model.gpt_path_hint,
+                            "sovits_path": model.sovits_path_hint,
+                        }
+                    )
+            raise
 
     def resolve_edge(self, *, snapshot: DocumentSnapshot, edge_id: str) -> ResolvedEdgeConfig:
         edge = next((item for item in snapshot.edges if item.edge_id == edge_id), None)
@@ -267,23 +444,47 @@ class RenderConfigResolver:
         session_reference_asset = self._resolve_session_reference_asset(active_override)
 
         if self._model_catalog is not None and voice_binding.model_id and voice_binding.model_id != "gpt-sovits-v2":
-            _, preset = self._model_catalog.resolve(
-                model_id=voice_binding.model_id, model_revision=voice_binding.model_revision,
-                preset_id=voice_binding.preset_id, preset_revision=voice_binding.preset_revision,
-            )
             if active_override is None:
-                return ResolvedReferenceSelection(
-                    binding_key=binding_key, source="preset", reference_scope="model_preset",
-                    reference_identity=f"{preset.preset_id}:{preset.preset_revision}",
-                    reference_audio_path=preset.speaker_reference_audio_path,
-                    reference_audio_fingerprint=self._safe_content_sha256(preset.speaker_reference_audio_path),
-                    reference_text=preset.speaker_reference_text,
-                    reference_text_fingerprint=fingerprint_text(preset.speaker_reference_text),
-                    reference_language=preset.speaker_reference_language,
-                    style_reference_audio_path=preset.style_reference_audio_path,
-                    style_reference_text=preset.style_reference_text,
-                    style_reference_language=preset.style_reference_language,
-                )
+                try:
+                    _, preset = self._model_catalog.resolve(
+                        model_id=voice_binding.model_id,
+                        model_revision=voice_binding.model_revision,
+                        preset_id=voice_binding.preset_id,
+                        preset_revision=voice_binding.preset_revision,
+                    )
+                    return ResolvedReferenceSelection(
+                        binding_key=binding_key,
+                        source="preset",
+                        reference_scope="model_preset",
+                        reference_identity=f"{preset.preset_id}:{preset.preset_revision}",
+                        reference_audio_path=preset.speaker_reference_audio_path,
+                        reference_audio_fingerprint=(
+                            preset.speaker_reference_audio_sha256
+                            or self._safe_content_sha256(preset.speaker_reference_audio_path)
+                        ),
+                        reference_text=preset.speaker_reference_text,
+                        reference_text_fingerprint=fingerprint_text(preset.speaker_reference_text),
+                        reference_language=preset.speaker_reference_language,
+                        style_reference_audio_path=preset.style_reference_audio_path,
+                        style_reference_text=preset.style_reference_text,
+                        style_reference_language=preset.style_reference_language,
+                    )
+                except (LookupError, ValueError):
+                    if self._preset_snapshot_resolver is not None and voice_binding.preset_revision:
+                        frozen = self._preset_snapshot_resolver(voice_binding.preset_revision)
+                        if frozen is not None:
+                            return ResolvedReferenceSelection(
+                                binding_key=binding_key,
+                                source="preset",
+                                reference_scope="project_preset_snapshot",
+                                reference_identity=f"{voice_binding.preset_id or frozen.preset_id}:{frozen.preset_revision}",
+                                reference_audio_path=frozen.audio_path,
+                                reference_audio_fingerprint=frozen.audio_sha256,
+                                reference_text=frozen.reference_text,
+                                reference_text_fingerprint=fingerprint_text(frozen.reference_text),
+                                reference_language=frozen.reference_language,
+                            )
+                    raise
 
         if self._voice_service is None:
             if active_override is None:

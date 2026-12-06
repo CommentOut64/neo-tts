@@ -24,6 +24,12 @@ from backend.app.schemas.edit_session import (
 )
 from backend.app.services.edit_asset_store import EditAssetStore
 from backend.app.services.edit_session_runtime import EditSessionRuntime
+from backend.app.services.model_catalog import ModelCatalogService
+from backend.app.services.render_config_resolver import (
+    FrozenPresetSnapshot,
+    classify_preset_resolution,
+    load_workspace_preset_snapshot,
+)
 from backend.app.services.session_reference_asset_service import (
     SessionReferenceAsset,
     SessionReferenceAssetService,
@@ -45,6 +51,8 @@ class EditSessionService:
         voice_service: VoiceService,
         session_reference_asset_service: SessionReferenceAssetService | None = None,
         capability_provider: Callable[[], dict[str, bool]] | None = None,
+        model_catalog: ModelCatalogService | None = None,
+        preset_snapshot_resolver: Callable[[str], FrozenPresetSnapshot | None] | None = None,
     ) -> None:
         self._repository = repository
         self._asset_store = asset_store
@@ -54,15 +62,54 @@ class EditSessionService:
             assets_root=asset_store.assets_root
         )
         self._capability_provider = capability_provider
+        self._model_catalog = model_catalog
+        self._preset_snapshot_resolver = preset_snapshot_resolver
+
+    def _default_preset_snapshot_resolver(self, preset_revision: str) -> FrozenPresetSnapshot | None:
+        assets_root = getattr(self._asset_store, "assets_root", None)
+        if assets_root is None:
+            return None
+        return load_workspace_preset_snapshot(assets_root, preset_revision)
 
     def _assert_editable(self) -> None:
         if self._capability_provider is not None and not self._capability_provider().get("edit", True):
             raise ProjectReadOnlyError("Project is read-only degraded; editing is unavailable.")
 
     def prepare_initialize_request(self, request: InitializeEditSessionRequest) -> InitializeEditSessionRequest:
-        voice = self._voice_service.get_voice(request.voice_id)
+        if request.model_id and request.model_id != "gpt-sovits-v2":
+            if self._model_catalog is not None:
+                model, preset = self._model_catalog.resolve(
+                    model_id=request.model_id,
+                    model_revision=request.model_revision,
+                    preset_id=request.preset_id,
+                    preset_revision=request.preset_revision,
+                )
+                updates: dict[str, str] = {
+                    "voice_id": request.voice_id or model.model_id,
+                    "model_id": model.model_id,
+                    "model_revision": model.model_revision,
+                    "preset_id": preset.preset_id,
+                    "preset_revision": preset.preset_revision,
+                }
+                if request.reference_source == "preset":
+                    updates.update(
+                        reference_audio_path=preset.speaker_reference_audio_path,
+                        reference_text=preset.speaker_reference_text,
+                        reference_language=preset.speaker_reference_language,
+                    )
+                else:
+                    updates.update(
+                        reference_audio_path=request.reference_audio_path or preset.speaker_reference_audio_path,
+                        reference_text=request.reference_text or preset.speaker_reference_text,
+                        reference_language=request.reference_language or preset.speaker_reference_language,
+                    )
+                return request.model_copy(update=updates)
+            if request.reference_audio_path and request.reference_text and request.reference_language:
+                return request.model_copy(update={"voice_id": request.voice_id or request.model_id})
+        voice = self._voice_service.get_voice(request.voice_id or request.model_id)
         return request.model_copy(
             update={
+                "voice_id": request.voice_id or voice.name,
                 "reference_audio_path": request.reference_audio_path or voice.ref_audio,
                 "reference_text": request.reference_text or voice.ref_text,
                 "reference_language": request.reference_language or voice.ref_lang,
@@ -191,6 +238,22 @@ class EditSessionService:
             if current_snapshot is not None and inline_entities
             else []
         )
+        snapshot_resolver = self._preset_snapshot_resolver or self._default_preset_snapshot_resolver
+        preset_resolution_map = (
+            {
+                binding.voice_binding_id: classify_preset_resolution(
+                    model_id=binding.model_id or binding.model_key,
+                    model_revision=binding.model_revision,
+                    preset_id=binding.preset_id,
+                    preset_revision=binding.preset_revision,
+                    model_catalog=self._model_catalog,
+                    preset_snapshot_resolver=snapshot_resolver,
+                )
+                for binding in current_snapshot.voice_bindings
+            }
+            if current_snapshot is not None
+            else {}
+        )
         return EditSessionSnapshotResponse(
             session_status=active_session.session_status,
             document_id=active_session.document_id,
@@ -225,6 +288,7 @@ class EditSessionService:
                 else None
             ),
             active_job=active_job,
+            preset_resolution_map=preset_resolution_map,
             segments=segments,
             edges=edges,
         )

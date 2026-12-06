@@ -101,7 +101,7 @@ from backend.app.services.render_job_progress_policy import (
 from backend.app.services.checkpoint_service import CheckpointService
 from backend.app.services.segment_service import SegmentService
 from backend.app.services.segment_group_service import SegmentGroupService
-from backend.app.services.render_config_resolver import RenderConfigResolver
+from backend.app.services.render_config_resolver import FrozenPresetSnapshot, RenderConfigResolver
 from backend.app.services.timeline_manifest_service import TimelineManifestService
 from backend.app.services.reference_binding import build_binding_key
 from backend.app.services.model_catalog import ModelCatalogService
@@ -206,6 +206,7 @@ class RenderJobService:
         initialize_identity_resolver: Callable[[InitializeEditSessionRequest], InitializeEditSessionRequest] | None = None,
         voice_binding_identity_resolver: Callable[[VoiceBinding, VoiceBindingPatchRequest], VoiceBindingPatchRequest] | None = None,
         stored_voice_binding_validator: Callable[[VoiceBinding], None] | None = None,
+        preset_snapshot_resolver: Callable[[str], FrozenPresetSnapshot | None] | None = None,
         capability_provider: Callable[[], dict[str, bool]] | None = None,
         run_jobs_in_background: bool = True,
         preview_ttl_seconds: int = 600,
@@ -231,7 +232,11 @@ class RenderJobService:
         self._stored_voice_binding_validator = stored_voice_binding_validator
         self._capability_provider = capability_provider
         self._render_planner = render_planner or RenderPlanner(block_planner=self._block_planner)
-        self._render_config_resolver = RenderConfigResolver(voice_service=session_service, model_catalog=model_catalog)
+        self._render_config_resolver = RenderConfigResolver(
+            voice_service=session_service,
+            model_catalog=model_catalog,
+            preset_snapshot_resolver=preset_snapshot_resolver,
+        )
         self._audio_delivery_service = audio_delivery_service or AudioDeliveryService()
         self._checkpoint_service = checkpoint_service or CheckpointService(
             repository=repository,
@@ -3197,7 +3202,7 @@ class RenderJobService:
         voice_binding = VoiceBinding(
             voice_binding_id=f"binding-session-{uuid4().hex}",
             scope="session",
-            voice_id=request.voice_id,
+            voice_id=request.voice_id or request.model_id,
             model_key=request.model_id,
             model_id=request.model_id,
             model_revision=request.model_revision,

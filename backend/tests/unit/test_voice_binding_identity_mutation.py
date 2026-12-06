@@ -1,6 +1,8 @@
 from pathlib import Path
 from dataclasses import replace
 from types import SimpleNamespace
+import io
+import wave
 
 import pytest
 
@@ -20,16 +22,26 @@ from backend.app.services.voice_binding_identity import VoiceBindingIdentityReso
 from backend.tests.unit.test_render_job_service import _build_service
 
 
+def _valid_wav_bytes(marker: int = 0, samples: int = 3200, sample_rate: int = 16000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes([marker & 0xFF, 0]) * samples)
+    return buf.getvalue()
+
+
 @pytest.fixture
 def context(tmp_path, monkeypatch):
     catalog = ModelCatalogService(user_data_root=tmp_path / "catalog")
     monkeypatch.setattr(catalog, "_static_validate", lambda *_: ())
     voices, identities = {}, {}
-    for name in ("old", "new"):
+    for idx, name in enumerate(("old", "new"), start=1):
         gpt, sovits, ref = (tmp_path / f"{name}{suffix}" for suffix in (".ckpt", ".pth", ".wav"))
         gpt.write_bytes(f"gpt-{name}".encode())
         sovits.write_bytes(f"sovits-{name}".encode())
-        ref.write_bytes(f"ref-{name}".encode())
+        ref.write_bytes(_valid_wav_bytes(marker=idx))
         voice = VoiceProfile(name=name, gpt_path=str(gpt), sovits_path=str(sovits), ref_audio=str(ref), ref_text=name, ref_lang="zh")
         model = catalog.register_builtin(model_id=name, gpt_path=gpt, sovits_path=sovits)
         preset = catalog.create_preset(name, PresetCreateRequest(preset_id=f"{name}:default", speaker_reference_audio_path=str(ref),
