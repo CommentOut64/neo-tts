@@ -115,6 +115,7 @@ class GSVRuntime:
             current = self._enter(lease, control)
             check_cancelled(control, "reference.start", observer)
             resolution = self._language.resolve_or_reuse(reference.language, reference.text, reference.language_resolution, observer=observer)
+            ref_lang_hint = _derive_reference_language_hint(reference.language, resolution)
             reference = replace(reference, language=resolution.inference_language, language_resolution=resolution)
             with self._model_compute_lock:
                 t_ref = time.perf_counter()
@@ -145,7 +146,11 @@ class GSVRuntime:
                     processing_revision=self.config.processing_revision,
                     resource_revision=bundle.resource_revision if bundle is not None else "",
                     sample_rate=sample_rate,
-                    metadata={"reference_component_keys": component_keys},
+                    metadata={
+                        "reference_component_keys": component_keys,
+                        "reference_language": ref_lang_hint,
+                        "audio_revision": reference.content_revision or (_content_revision(reference.audio_path) if Path(reference.audio_path).is_file() else ""),
+                    },
                     semantic_tokens=tuple(_sequence_value(_payload_value(payload, "semantic_tokens", "semantic"))),
                     phones=tuple(_sequence_value(_payload_value(payload, "phones", "phones"))),
                     payload=payload,
@@ -214,10 +219,23 @@ class GSVRuntime:
                 raise RuntimeFailure(error_info("STALE_REQUEST", checkpoint="segment.identity", message="Segment request identity does not match its control.", control=control))
             _validate_features(current, features, self.config.processing_revision, control)
             check_cancelled(control, "semantic.start", observer)
-            resolution = self._language.resolve_or_reuse(segment.language, segment.text, segment.language_resolution, observer=observer)
+            primary_hint = features.metadata.get("reference_language")
+            resolution = self._language.resolve_or_reuse(
+                segment.language,
+                segment.text,
+                segment.language_resolution,
+                primary_hint=primary_hint,
+                observer=observer,
+            )
             segment = replace(segment, language=resolution.inference_language, language_resolution=resolution)
             with self._model_compute_lock:
-                payload = current.backend.render_segment(segment, features.payload, config, control, observer)
+                backend_features = features.payload
+                if isinstance(backend_features, Mapping) and "audio_revision" not in backend_features:
+                    backend_features = {
+                        **backend_features,
+                        "audio_revision": features.metadata.get("audio_revision") or features.content_revision or "",
+                    }
+                payload = current.backend.render_segment(segment, backend_features, config, control, observer)
                 check_cancelled(control, "output.segment", observer)
                 audio = _validated_audio(getattr(payload, "core_audio", getattr(payload, "audio", payload)), control)
                 result = SegmentResult(
@@ -294,9 +312,12 @@ class GSVRuntime:
         try:
             current = self._enter(lease, control)
             with self._compute_lock:
-                text_resolution = self._language.resolve_or_reuse(request.language, request.text, request.language_resolution, observer=observer)
                 reference_resolution = self._language.resolve_or_reuse(
                     request.reference.language, request.reference.text, request.reference.language_resolution, observer=observer
+                )
+                primary_hint = _derive_reference_language_hint(request.reference.language, reference_resolution)
+                text_resolution = self._language.resolve_or_reuse(
+                    request.language, request.text, request.language_resolution, primary_hint=primary_hint, observer=observer
                 )
                 request = replace(
                     request,
@@ -415,6 +436,26 @@ synthesize = _default_runtime.synthesize
 describe = _default_runtime.describe
 release = _default_runtime.release
 close = _default_runtime.close
+
+
+def _derive_reference_language_hint(declared: str | None, resolution) -> str | None:
+    """推导参考音频语言偏置（仅限 zh/ja）：显式 zh/ja 优先，混排/auto 按 spans 主导字符数确定性推导。"""
+    norm_declared = (declared or "").strip().lower()
+    if norm_declared in {"zh", "ja"}:
+        return norm_declared
+    if resolution is None:
+        return None
+    if resolution.mode in {"zh", "ja"}:
+        return resolution.mode
+    counts = {"zh": 0, "ja": 0}
+    for span in getattr(resolution, "spans", ()):
+        if span.language in counts:
+            counts[span.language] += len(span.text.strip())
+    if counts["ja"] > counts["zh"] and counts["ja"] > 0:
+        return "ja"
+    if counts["zh"] > 0:
+        return "zh"
+    return None
 
 
 def _validate_features(current: ModelLease, features: ReferenceFeatures, processing_revision: str, control: Control) -> None:

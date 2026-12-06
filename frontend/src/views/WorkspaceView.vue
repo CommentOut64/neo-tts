@@ -712,7 +712,6 @@ async function hydrateWorkspaceRoute() {
         if (typeof p.noise_scale === 'number') nextParams.noise_scale = p.noise_scale
         if (typeof p.pause_length === 'number') nextParams.pause_length = p.pause_length
         if (typeof p.text_split_method === 'string') nextParams.text_split_method = p.text_split_method
-        if (typeof p.text_lang === 'string') nextParams.text_lang = p.text_lang
       }
 
       nextParams.text_lang = textLanguage.value

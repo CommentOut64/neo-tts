@@ -88,7 +88,6 @@ function handleTextLanguageChange(nextLanguage: InputTextLanguage) {
             <el-option value="zh" label="中文" />
             <el-option value="en" label="英文" />
             <el-option value="ja" label="日文" />
-            <el-option value="ko" label="韩文" />
           </el-select>
           <p class="text-xs text-muted-fg mt-1">
             该设置会复用到 workspace 初始化请求；标准化预览仅对支持的显式语言生效。

@@ -236,11 +236,19 @@ async function init() {
       if (typeof p.top_k === 'number') params.value.top_k = p.top_k
       if (typeof p.noise_scale === 'number') params.value.noise_scale = p.noise_scale
       if (typeof p.pause_length === 'number') params.value.pause_length = p.pause_length
-      if (typeof p.text_lang === 'string') params.value.text_lang = p.text_lang
+      if (p.text_lang === 'auto' || p.text_lang === 'zh' || p.text_lang === 'en' || p.text_lang === 'ja') {
+        params.value.text_lang = p.text_lang
+      } else {
+        params.value.text_lang = 'auto'
+      }
       if (typeof p.text_split_method === 'string') params.value.text_split_method = p.text_split_method
       if (typeof p.chunk_length === 'number') params.value.chunk_length = p.chunk_length
       if (typeof p.refText === 'string') refText.value = p.refText
-      if (typeof p.refLang === 'string') refLang.value = p.refLang
+      if (p.refLang === 'auto' || p.refLang === 'zh' || p.refLang === 'en' || p.refLang === 'ja') {
+        refLang.value = p.refLang
+      } else {
+        refLang.value = 'auto'
+      }
     }
 
     // 等 params watcher 被调度后再关闭守卫（此时 isRestoring 仍为 true，watcher 被拦截）
@@ -319,7 +327,6 @@ init()
               <el-option value="zh" label="中文" />
               <el-option value="en" label="英文" />
               <el-option value="ja" label="日文" />
-              <el-option value="ko" label="韩文" />
             </el-select>
           </div>
         </section>

@@ -220,7 +220,6 @@ function handleInferenceParamsUpdate(nextParams: InferenceSettingsPanelParams) {
           <el-option value="zh" label="中文" />
           <el-option value="en" label="英文" />
           <el-option value="ja" label="日文" />
-          <el-option value="ko" label="韩文" />
         </el-select>
       </div>
     </section>

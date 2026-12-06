@@ -46,7 +46,7 @@ const uploadForm = ref({
   initial_weight_storage_mode: null as 'external' | 'managed' | null,
   copy_weights_into_project: false,
   ref_text: '',
-  ref_lang: 'zh',
+  ref_lang: 'auto',
   gpt_external_path: '',
   sovits_external_path: '',
   gpt_file: null as File | null,
@@ -56,7 +56,7 @@ const uploadForm = ref({
 
 function resetUploadForm() {
   uploadForm.value = {
-    name: '', description: '', initial_weight_storage_mode: null, copy_weights_into_project: false, ref_text: '', ref_lang: 'zh',
+    name: '', description: '', initial_weight_storage_mode: null, copy_weights_into_project: false, ref_text: '', ref_lang: 'auto',
     gpt_external_path: '', sovits_external_path: '',
     gpt_file: null, sovits_file: null, ref_audio_file: null,
   }
@@ -249,7 +249,7 @@ onMounted(loadVoices)
       <el-table-column prop="ref_lang" label="语言" width="80" align="center">
         <template #default="{ row }">
           <el-tag :type="row.ref_lang === 'zh' ? 'primary' : 'success'" size="small">
-            {{ { zh: '中', en: '英', ja: '日', ko: '韩' }[row.ref_lang as string] || row.ref_lang }}
+            {{ { auto: '自动', zh: '中', en: '英', ja: '日' }[row.ref_lang as string] || row.ref_lang }}
           </el-tag>
         </template>
       </el-table-column>
@@ -383,10 +383,10 @@ onMounted(loadVoices)
         <div class="flex items-center gap-2">
           <label class="text-[13px] font-semibold text-foreground whitespace-nowrap">参考语言</label>
           <el-select v-model="uploadForm.ref_lang" size="small" class="w-28">
+            <el-option value="auto" label="自动" />
             <el-option value="zh" label="中文" />
             <el-option value="en" label="英文" />
             <el-option value="ja" label="日文" />
-            <el-option value="ko" label="韩文" />
           </el-select>
         </div>
       </div>

@@ -69,7 +69,6 @@ function update<K extends keyof InferenceSettingsPanelParams>(
               <el-option value="zh" label="中文" />
               <el-option value="en" label="英文" />
               <el-option value="ja" label="日文" />
-              <el-option value="ko" label="韩文" />
             </el-select>
           </div>
           <div v-if="props.showTextSplitMethod" class="flex flex-col gap-3">

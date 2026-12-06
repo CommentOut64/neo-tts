@@ -4,7 +4,7 @@ import type { Router } from 'vue-router'
 const STORAGE_KEY = 'neo-tts-input-draft'
 
 export type InputDraftSource = 'manual' | 'applied_text' | 'input_handoff'
-export type InputTextLanguage = 'auto' | 'zh' | 'en' | 'ja' | 'ko'
+export type InputTextLanguage = 'auto' | 'zh' | 'en' | 'ja'
 
 interface InputDraftEnvelope {
   text: string
@@ -83,8 +83,7 @@ function normalizeEnvelope(raw: unknown): InputDraftEnvelope | null {
     textLanguage:
       candidate.textLanguage === 'zh' ||
       candidate.textLanguage === 'en' ||
-      candidate.textLanguage === 'ja' ||
-      candidate.textLanguage === 'ko'
+      candidate.textLanguage === 'ja'
         ? candidate.textLanguage
         : 'auto',
   }
