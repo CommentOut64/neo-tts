@@ -47,9 +47,9 @@ def _should_skip_std_logging_record(record: logging.LogRecord) -> bool:
     if record.levelno >= logging.WARNING:
         return False
     message = record.getMessage()
-    # S4-A4 禁噪红线：静音正常 200/206 的心跳、高频轮询与音频 Range 拉取，仅保留 >=400 错误
+    # S4-A4 禁噪红线：仅严格 200/206/304 的正常心跳/高频轮询/音频 Range 拉取静音，任何 >=400（含 health 500）绝不静音
     is_ok_status = any(code in message for code in (" 200", " 206", " 304"))
-    if not is_ok_status and "GET /health " not in message:
+    if not is_ok_status:
         return False
     if " 206" in message:
         return True

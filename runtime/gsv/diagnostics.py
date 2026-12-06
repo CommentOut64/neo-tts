@@ -301,43 +301,85 @@ _MAX_EXCEPTION_FILES = 10  # 最多保留 10 个文件
 _MAX_EXCEPTION_AGE_SECONDS = 14 * 24 * 3600  # 最多保留 14 天
 
 
-def _rotate_and_prune_exception_logs(directory: Path, active_path: Path, incoming_bytes: int) -> None:
-    """当当前 .jsonl 超过大小上限时轮转，并按文件数量与保留天数清理旧日志。"""
-    if active_path.exists():
-        try:
-            current_size = active_path.stat().st_size
-        except OSError:
-            current_size = 0
-        if current_size > 0 and current_size + incoming_bytes > _MAX_EXCEPTION_FILE_BYTES:
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
-            rotated = directory / f"runtime-{os.getpid()}-{stamp}.jsonl"
-            try:
-                active_path.replace(rotated)
-            except OSError:
-                pass
+def _encode_bounded_exception_record(record: dict, max_bytes: int) -> bytes:
+    """编码单条异常记录，严格保证最终 UTF-8 字节数 <= max_bytes。"""
+    payload = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(payload) <= max_bytes:
+        return payload
+    trimmed = dict(record)
+    trimmed["truncated"] = True
+    trimmed["diagnostics"] = list(record.get("diagnostics") or [])[-16:]
+    tb = str(record.get("traceback") or "")
+    budget = max(128, max_bytes // 2)
+    if len(tb.encode("utf-8")) > budget:
+        trimmed["traceback"] = tb[: budget // 2] + "\n...[truncated]..."
+    payload = (json.dumps(trimmed, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(payload) <= max_bytes:
+        return payload
+    raw_err = record.get("error") if isinstance(record.get("error"), dict) else {}
+    compact_err = {
+        "error_code": str(raw_err.get("error_code") or "UNKNOWN")[:64],
+        "phase": str(raw_err.get("phase") or "")[:32],
+        "checkpoint": str(raw_err.get("checkpoint") or "")[:64],
+        "request_id": str(raw_err.get("request_id") or "")[:64],
+        "message": str(raw_err.get("message") or "")[:120],
+    }
+    minimal = {
+        "timestamp": str(record.get("timestamp") or "")[:40],
+        "error": compact_err,
+        "truncated": True,
+    }
+    payload = (json.dumps(minimal, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(payload) <= max_bytes:
+        return payload
+    # 极端极小预算兜底：仅保留截断标记与错误码
+    tiny = {"code": compact_err["error_code"][:24], "truncated": True}
+    payload = (json.dumps(tiny, ensure_ascii=False) + "\n").encode("utf-8")
+    if len(payload) <= max_bytes:
+        return payload
+    return b'{"truncated":true}\n'[:max_bytes]
 
+
+def _rotate_if_needed(directory: Path, active_path: Path, incoming_bytes: int) -> None:
+    if not active_path.exists():
+        return
+    try:
+        current_size = active_path.stat().st_size
+    except OSError:
+        current_size = 0
+    if current_size > 0 and current_size + incoming_bytes > _MAX_EXCEPTION_FILE_BYTES:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
+        rotated = directory / f"runtime-{os.getpid()}-{stamp}.jsonl"
+        try:
+            active_path.replace(rotated)
+        except OSError:
+            pass
+
+
+def _prune_exception_logs(directory: Path, active_path: Path) -> None:
+    """严格确保目录内 runtime-*.jsonl 总数（含当前活跃文件）<= _MAX_EXCEPTION_FILES 且不超过保留天数。"""
     now = time.time()
     files = sorted(
         directory.glob("runtime-*.jsonl"),
-        key=lambda item: item.stat().st_mtime if item.exists() else 0.0,
+        key=lambda item: (item == active_path, item.stat().st_mtime if item.exists() else 0.0),
         reverse=True,
     )
-    kept: list[Path] = []
+    kept = 0
     for item in files:
         if item == active_path:
-            kept.append(item)
+            kept += 1
             continue
         try:
             age = now - item.stat().st_mtime
         except OSError:
             continue
-        if age > _MAX_EXCEPTION_AGE_SECONDS or len(kept) >= _MAX_EXCEPTION_FILES:
+        if age > _MAX_EXCEPTION_AGE_SECONDS or kept >= _MAX_EXCEPTION_FILES:
             try:
                 item.unlink(missing_ok=True)
             except OSError:
                 pass
         else:
-            kept.append(item)
+            kept += 1
 
 
 def _write_exception(record: dict) -> None:
@@ -345,16 +387,17 @@ def _write_exception(record: dict) -> None:
     if directory is None:
         state_root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "state")
         directory = state_root / "NeoTTS" / "runtime-exceptions"
-    payload = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    payload = _encode_bounded_exception_record(record, _MAX_EXCEPTION_FILE_BYTES)
     with _log_lock:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         _restrict_log_access(directory, directory=True)
         path = directory / f"runtime-{os.getpid()}.jsonl"
-        _rotate_and_prune_exception_logs(directory, path, len(payload))
+        _rotate_if_needed(directory, path, len(payload))
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(descriptor, "ab") as stream:
             _restrict_log_access(path)
             stream.write(payload)
+        _prune_exception_logs(directory, path)
 
 
 def _restrict_log_access(path: Path, *, directory: bool = False) -> None:

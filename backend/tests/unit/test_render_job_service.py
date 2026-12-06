@@ -657,20 +657,25 @@ def test_run_initialize_job_marks_job_failed_when_render_raises(tmp_path):
     assert snapshot.session_status == "failed"
     assert job is not None
     assert job.status == "failed"
-    assert "segment render failed" in job.message
+    assert job.error_code == "UNEXPECTED_RUNTIME_ERROR"
+    assert job.runtime_error is not None
+    assert job.runtime_error["code"] == "UNEXPECTED_RUNTIME_ERROR"
 
 
 def test_run_initialize_job_logs_traceback_when_render_raises(tmp_path, monkeypatch):
     logged: list[tuple[str, tuple]] = []
 
     class _FakeLogger:
+        def debug(self, message, *args):
+            return None
+
         def info(self, message, *args):
             return None
 
         def warning(self, message, *args):
             return None
 
-        def exception(self, message, *args):
+        def error(self, message, *args):
             logged.append((message, args))
 
     monkeypatch.setattr("backend.app.services.render_job_service.render_job_logger", _FakeLogger())
@@ -684,25 +689,26 @@ def test_run_initialize_job_logs_traceback_when_render_raises(tmp_path, monkeypa
 
     service.run_initialize_job(accepted.job.job_id)
 
-    assert logged == [
-        (
-            "后台渲染作业失败 job_kind={} job_id={} document_id={} phase={} reason={}",
-            ("initialize", accepted.job.job_id, accepted.job.document_id, "run_initialize_job", "segment render failed"),
-        )
-    ]
+    assert any(
+        "event=job.unexpected_error" in msg and args[:4] == ("initialize", accepted.job.job_id, accepted.job.document_id, "run_initialize_job")
+        for msg, args in logged
+    )
 
 
 def test_run_edit_job_logs_traceback_when_render_raises(tmp_path, monkeypatch):
     logged: list[tuple[str, tuple]] = []
 
     class _FakeLogger:
+        def debug(self, message, *args):
+            return None
+
         def info(self, message, *args):
             return None
 
         def warning(self, message, *args):
             return None
 
-        def exception(self, message, *args):
+        def error(self, message, *args):
             logged.append((message, args))
 
     service = _build_service(tmp_path)
@@ -725,12 +731,10 @@ def test_run_edit_job_logs_traceback_when_render_raises(tmp_path, monkeypatch):
 
     service.run_edit_job(rerender.job.job_id)
 
-    assert logged == [
-        (
-            "后台渲染作业失败 job_kind={} job_id={} document_id={} phase={} reason={}",
-            ("segment_rerender", rerender.job.job_id, rerender.job.document_id, "run_edit_job", "edit render failed"),
-        )
-    ]
+    assert any(
+        "event=job.unexpected_error" in msg and args[:4] == ("segment_rerender", rerender.job.job_id, rerender.job.document_id, "run_edit_job")
+        for msg, args in logged
+    )
 
 
 def test_run_initialize_job_updates_inference_runtime_while_segment_is_rendering(tmp_path):

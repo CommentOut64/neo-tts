@@ -270,14 +270,13 @@ class RenderJobService:
         if self._initialize_identity_resolver is not None:
             prepared_request = self._initialize_identity_resolver(prepared_request)
         render_job_logger.info(
-            "initialize request prepared voice_id={} model_id={} text_language={} segment_boundary_mode={} reference_audio_path={} reference_language={} reference_text_preview={}",
+            "event=job.initialize.prepared voice_id={} model_id={} text_language={} segment_boundary_mode={} reference_language={} reference_text_len={}",
             prepared_request.voice_id,
             prepared_request.model_id,
             prepared_request.text_language,
             prepared_request.segment_boundary_mode,
-            prepared_request.reference_audio_path,
             prepared_request.reference_language,
-            (prepared_request.reference_text or "")[:80],
+            len(prepared_request.reference_text or ""),
         )
         session, job = self._session_service.initialize_document(prepared_request)
         self._queued_requests[job.job_id] = prepared_request
@@ -1509,11 +1508,10 @@ class RenderJobService:
         )
         self._ensure_not_cancelled(plan.job_id)
         resolved_context = self._build_resolved_context_from_request(plan.request)
-        render_job_logger.info(
-            "initialize context resolved voice_id={} model_key={} reference_audio_path={} reference_language={} speed={} top_k={} top_p={} temperature={} noise_scale={}",
+        render_job_logger.debug(
+            "event=job.initialize.context_resolved voice_id={} model_key={} reference_language={} speed={} top_k={} top_p={} temperature={} noise_scale={}",
             resolved_context.voice_id,
             resolved_context.model_key,
-            resolved_context.reference_audio_path,
             resolved_context.reference_language,
             resolved_context.speed,
             resolved_context.top_k,
@@ -2462,21 +2460,15 @@ class RenderJobService:
             standardized_segments = []
             for index, raw_text in enumerate(raw_segments, start=1):
                 item_started = time.perf_counter()
-                render_job_logger.info(
-                    "initialize build segment item start index={}/{} text_language={} raw_preview={}",
-                    index,
-                    len(raw_segments),
-                    text_language,
-                    raw_text[:80].replace("\r", "\\r").replace("\n", "\\n"),
-                )
                 standardized = standardize_segment_text(raw_text, text_language)
-                render_job_logger.info(
-                    "initialize build segment item completed index={}/{} elapsed_ms={:.2f} detected_language={} inference_exclusion_reason={} normalized_length={}",
+                render_job_logger.debug(
+                    "event=segment.standardized index={}/{} elapsed_ms={:.2f} detected_language={} inference_exclusion_reason={} raw_len={} normalized_len={}",
                     index,
                     len(raw_segments),
                     (time.perf_counter() - item_started) * 1000,
                     standardized.detected_language,
                     standardized.inference_exclusion_reason,
+                    len(raw_text),
                     len(standardized.normalized_text),
                 )
                 standardized_segments.append(standardized)
@@ -2554,6 +2546,7 @@ class RenderJobService:
             "core_sample_count": asset.core_sample_count,
             "right_margin_sample_count": asset.right_margin_sample_count,
             "trace": asset.trace,
+            "edit_context": dict(asset.edit_context or {}),
         }
         self._asset_store.write_formal_json_atomic(f"segments/{asset.render_asset_id}/metadata.json", metadata)
 
@@ -2881,13 +2874,14 @@ class RenderJobService:
         phase: str,
         exc: Exception,
     ) -> None:
-        render_job_logger.exception(
-            "后台渲染作业失败 job_kind={} job_id={} document_id={} phase={} reason={}",
+        # S4-A4: 完整堆栈写入受限 .jsonl，主日志仅输出单行结构化定位
+        render_job_logger.error(
+            "event=job.unexpected_error job_kind={} job_id={} document_id={} phase={} error_type={}",
             job_kind,
             job_id,
             document_id,
             phase,
-            str(exc),
+            type(exc).__name__,
         )
 
     def _mark_session_failed(self, document_id: str) -> None:
@@ -3338,13 +3332,13 @@ class RenderJobService:
             ),
             render_profile_id=resolved.render_profile.render_profile_id,
             render_profile_fingerprint=resolved.render_context_fingerprint,
+            extra_overrides=dict(getattr(resolved.render_profile, "extra_overrides", None) or {}),
         )
-        render_job_logger.info(
-            "resolved segment context segment_id={} voice_id={} model_key={} reference_audio_path={} reference_language={} speed={} top_k={} top_p={} temperature={} noise_scale={} render_profile_id={} voice_binding_id={}",
+        render_job_logger.debug(
+            "event=segment.context.resolved segment_id={} voice_id={} model_key={} reference_language={} speed={} top_k={} top_p={} temperature={} noise_scale={} render_profile_id={} voice_binding_id={}",
             segment.segment_id,
             resolved_context.voice_id,
             resolved_context.model_key,
-            resolved_context.reference_audio_path,
             resolved_context.reference_language,
             resolved_context.speed,
             resolved_context.top_k,

@@ -385,7 +385,7 @@ async def text_to_speech(request: Request) -> Response:
                 record_runtime_failure(wrapped, request_id=task_id)
                 _, error_payload = map_runtime_error(wrapped.info, request_id=task_id)
                 runtime.mark_failed(task_id=task_id, message=error_payload["error"]["message"], runtime_error=error_payload["error"])
-                tts_logger.exception("TTS 流式推理异常 task_id={}", task_id)
+                tts_logger.error("event=tts.stream.failed task_id={} code={} checkpoint={}", task_id, error_payload["error"]["code"], error_payload["error"]["checkpoint"])
                 raise
             finally:
                 try:
@@ -441,7 +441,7 @@ async def text_to_speech(request: Request) -> Response:
         status, error_payload = map_runtime_error(wrapped.info, request_id=task_id)
         if task_id is not None:
             runtime.mark_failed(task_id=task_id, message=error_payload["error"]["message"], runtime_error=error_payload["error"])
-        tts_logger.exception("TTS 初始化失败 voice={} task_id={}", payload.voice, task_id)
+        tts_logger.error("event=tts.failed voice={} task_id={} code={} checkpoint={}", payload.voice, task_id, error_payload["error"]["code"], error_payload["error"]["checkpoint"])
         return JSONResponse(status_code=status, content=error_payload, headers={"X-Inference-Task-Id": error_payload["error"]["request_id"]})
     finally:
         if cleanup_after_return:
