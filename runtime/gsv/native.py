@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -16,7 +17,7 @@ from .errors import (
     error_info,
     runtime_checkpoint,
 )
-from .language import LanguageResolutionService
+from .language import LanguageResolutionService, resolve_pretrained_models_dir
 from .diagnostics import runtime_entrypoint
 
 
@@ -142,10 +143,11 @@ class NativeInferenceBackend:
         from GPT_SoVITS.feature_extractor import cnhubert
         from GPT_SoVITS.sv import SV
 
-        root = self.resources_root
-        hubert_path = Path(self.cnhubert_path or root / "pretrained_models" / "chinese-hubert-base")
-        bert_path = Path(self.bert_path or root / "pretrained_models" / "chinese-roberta-wwm-ext-large")
-        sv_path = root / "pretrained_models" / "sv" / "pretrained_eres2netv2w24s4ep4.ckpt"
+        pretrained_dir = resolve_pretrained_models_dir(self.resources_root)
+        hubert_path = Path(self.cnhubert_path) if self.cnhubert_path else pretrained_dir / "chinese-hubert-base"
+        bert_path = Path(self.bert_path) if self.bert_path else pretrained_dir / "chinese-roberta-wwm-ext-large"
+        sv_override = os.environ.get("SV_MODEL_PATH", "").strip()
+        sv_path = Path(sv_override) if sv_override else pretrained_dir / "sv" / "pretrained_eres2netv2w24s4ep4.ckpt"
         for path in (hubert_path, bert_path, sv_path):
             if not path.exists():
                 raise FileNotFoundError(str(path))
@@ -195,7 +197,7 @@ class NativeInferenceBackend:
 
                 self._g2pw = G2PWPinyin(
                     model_dir=str(self.resources_root / "GPT_SoVITS" / "text" / "G2PWModel"),
-                    model_source=str(self.bert_path or self.resources_root / "pretrained_models" / "chinese-roberta-wwm-ext-large"),
+                    model_source=str(self.bert_path or resolve_pretrained_models_dir(self.resources_root) / "chinese-roberta-wwm-ext-large"),
                     v_to_u=False,
                     neutral_tone_with_five=True,
                     providers=["CUDAExecutionProvider", "CPUExecutionProvider"] if self.device == "cuda" else ["CPUExecutionProvider"],

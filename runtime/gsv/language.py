@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import threading
 from dataclasses import dataclass, field, replace
@@ -7,6 +8,21 @@ from pathlib import Path
 
 from .errors import RuntimeDiagnostic, RuntimeFailure, RuntimePhase, emit, error_info
 from .diagnostics import runtime_entrypoint
+
+
+def resolve_pretrained_models_dir(resources_root: str | Path) -> Path:
+    """Locate the ``pretrained_models`` directory for auxiliary models.
+
+    Prefers the packaged ``NEO_TTS_PRETRAINED_MODELS_ROOT`` (the pretrained-models
+    layer), which may point either at the ``pretrained_models`` directory itself or
+    at its parent package root. Falls back to ``<resources_root>/pretrained_models``
+    for development layouts where the models sit next to the app-core sources.
+    """
+    configured = os.environ.get("NEO_TTS_PRETRAINED_MODELS_ROOT", "").strip()
+    if configured:
+        base = Path(configured).expanduser()
+        return base if base.name == "pretrained_models" else base / "pretrained_models"
+    return Path(resources_root) / "pretrained_models"
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,7 +113,7 @@ class LanguageResolutionService:
         return LangSegmenter
 
     def _official_spans(self, text: str, default_language: str = "") -> tuple[LanguageSpan, ...]:
-        cache_dir = self._resources_root / "pretrained_models" / "fast_langdetect"
+        cache_dir = resolve_pretrained_models_dir(self._resources_root) / "fast_langdetect"
         if not (cache_dir / "lid.176.bin").is_file():
             raise RuntimeFailure(error_info("LANGUAGE_RESOURCE_MISSING", checkpoint="language.resources", message="The language detection model is missing."))
         try:
