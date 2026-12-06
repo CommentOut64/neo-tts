@@ -210,7 +210,7 @@ class TextEncoder(nn.Module):
 
         self.proj = nn.Conv1d(hidden_channels, out_channels * 2, 1)
 
-    def forward(self, y, y_lengths, text, text_lengths, ge, speed=1, test=None, result_length:int=None, overlap_frames:torch.Tensor=None, padding_length:int=None):
+    def forward(self, y, y_lengths, text, text_lengths, ge, speed=1, test=None, result_length:int=None, overlap_frames:torch.Tensor=None, padding_length:int=None, window_mode:str="suffix"):
         y_mask = torch.unsqueeze(commons.sequence_mask(y_lengths, y.size(2)), 1).to(y.dtype)
 
         y = self.ssl_proj(y * y_mask) * y_mask
@@ -226,25 +226,33 @@ class TextEncoder(nn.Module):
 
         y = self.encoder2(y * y_mask, y_mask)
 
-        if padding_length is not None and padding_length!=0:
-            y = y[:, :, :-padding_length]
-            y_mask = y_mask[:, :, :-padding_length]
+        if window_mode == "prefix":
+            # 边界前缀已在编码阶段利用完整右侧上下文，此处必须从头部截取而非尾部
+            if result_length is not None:
+                y = y[:, :, :result_length]
+                y_mask = y_mask[:, :, :result_length]
+        else:
+            if padding_length is not None and padding_length!=0:
+                y = y[:, :, :-padding_length]
+                y_mask = y_mask[:, :, :-padding_length]
 
-        if result_length is not None:
-            y = y[:, :, -result_length:]
-            y_mask = y_mask[:, :, -result_length:]
+            if result_length is not None:
+                y = y[:, :, -result_length:]
+                y_mask = y_mask[:, :, -result_length:]
 
         if overlap_frames is not None:
-            overlap_len = overlap_frames.shape[-1]
-            # Avoid WINDOW dictionary and dynamic sin generation for ONNX
-            # Create window on the fly using tensor ops tied to current device/dtype
-            t = torch.arange(overlap_len * 2, device=y.device, dtype=y.dtype)
-            window = torch.sin(t * (math.pi / (overlap_len * 2)))
+            overlap_len = min(int(overlap_frames.shape[-1]), int(y.shape[-1]))
+            if overlap_len > 0:
+                # Avoid WINDOW dictionary and dynamic sin generation for ONNX
+                # Create window on the fly using tensor ops tied to current device/dtype
+                t = torch.arange(overlap_len * 2, device=y.device, dtype=y.dtype)
+                window = torch.sin(t * (math.pi / (overlap_len * 2)))
+                overlap_slice = overlap_frames[:, :, -overlap_len:].to(device=y.device, dtype=y.dtype)
 
-            y[:,:,:overlap_len] = (
-                window[:overlap_len].view(1, 1, -1) * y[:,:,:overlap_len]
-                + window[overlap_len:].view(1, 1, -1) * overlap_frames
-            )
+                y[:,:,:overlap_len] = (
+                    window[:overlap_len].view(1, 1, -1) * y[:,:,:overlap_len]
+                    + window[overlap_len:].view(1, 1, -1) * overlap_slice
+                )
             
         y_ = y
         y_mask_ = y_mask
@@ -1096,13 +1104,14 @@ class SynthesizerTrn(nn.Module):
         trace = {
             "encoder_shape": list(y_.shape),
             "encoder_mask_shape": list(y_mask_.shape),
+            "post_speed_frame_count": int(y_mask.shape[-1]),
             "decoder_shape": list(o.shape),
         }
         return o, trace, y_
 
 
     @torch.no_grad()
-    def decode_streaming(self, codes, text, refer, noise_scale=0.5, speed=1, sv_emb=None, result_length:int=None, overlap_frames:torch.Tensor=None, padding_length:int=None, *, precomputed_ge=None, precomputed_ge_enc=None):
+    def decode_streaming(self, codes, text, refer, noise_scale=0.5, speed=1, sv_emb=None, result_length:int=None, overlap_frames:torch.Tensor=None, padding_length:int=None, *, precomputed_ge=None, precomputed_ge_enc=None, window_mode:str="suffix"):
         if precomputed_ge is not None:
             ge = precomputed_ge
             ge_enc = precomputed_ge_enc if precomputed_ge_enc is not None else (
@@ -1122,6 +1131,13 @@ class SynthesizerTrn(nn.Module):
             quantized = F.interpolate(quantized, scale_factor=2.0, mode="nearest")
             # quantized has already been expanded onto the decoder frame axis, so
             # boundary window arguments must remain in that same frame unit.
+        enc_kwargs = {
+            "result_length": result_length,
+            "overlap_frames": overlap_frames,
+            "padding_length": padding_length,
+        }
+        if window_mode != "suffix":
+            enc_kwargs["window_mode"] = window_mode
         x, m_p, logs_p, y_mask, y_, y_mask_ = self.enc_p(
             quantized,
             y_lengths,
@@ -1129,9 +1145,7 @@ class SynthesizerTrn(nn.Module):
             text_lengths,
             ge_enc,
             speed,
-            result_length=result_length, 
-            overlap_frames=overlap_frames, 
-            padding_length=padding_length
+            **enc_kwargs,
             )
         z_p = m_p + torch.randn_like(m_p) * torch.exp(logs_p) * noise_scale
 
@@ -1162,6 +1176,8 @@ class SynthesizerTrn(nn.Module):
             overlap_tensor = overlap_tensor.view(1, 1, -1)
         elif overlap_tensor.dim() == 2:
             overlap_tensor = overlap_tensor.unsqueeze(0)
+        if boundary_overlap_frame_count is not None and int(boundary_overlap_frame_count) > 0:
+            overlap_tensor = overlap_tensor[:, :, -int(boundary_overlap_frame_count):]
 
         o, y_, y_mask_ = self.decode_streaming(
             codes,
@@ -1175,10 +1191,13 @@ class SynthesizerTrn(nn.Module):
             padding_length=boundary_padding_frame_count,
             precomputed_ge=precomputed_ge,
             precomputed_ge_enc=precomputed_ge_enc,
+            window_mode="prefix",
         )
         trace = {
             "encoder_shape": list(y_.shape),
             "encoder_mask_shape": list(y_mask_.shape),
+            "window_mode": "prefix",
+            "actual_overlap_frame_count": int(overlap_tensor.shape[-1]),
             "requested_overlap_frame_count": int(boundary_overlap_frame_count),
             "requested_padding_frame_count": int(boundary_padding_frame_count),
             "requested_result_frame_count": int(boundary_result_frame_count),
