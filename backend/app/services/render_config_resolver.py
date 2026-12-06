@@ -163,6 +163,8 @@ class RenderConfigResolver:
                 left_binding=left.voice_binding,
                 right_binding=right.voice_binding,
                 requested_strategy=edge.boundary_strategy,
+                left_reference_identity=getattr(left, "reference_identity", None),
+                right_reference_identity=getattr(right, "reference_identity", None),
             ),
         )
 
@@ -192,10 +194,31 @@ class RenderConfigResolver:
         left_binding: VoiceBinding,
         right_binding: VoiceBinding,
         requested_strategy: str,
+        left_reference_identity: str | None = None,
+        right_reference_identity: str | None = None,
+        left_supports_latent_boundary: bool = True,
+        right_supports_latent_boundary: bool = True,
+        left_sample_rate: int | None = None,
+        right_sample_rate: int | None = None,
     ) -> str:
+        if not left_supports_latent_boundary or not right_supports_latent_boundary:
+            return "crossfade_only"
+        if left_sample_rate is not None and right_sample_rate is not None and left_sample_rate != right_sample_rate:
+            return "crossfade_only"
         if left_binding.voice_id != right_binding.voice_id:
             return "crossfade_only"
-        if (left_binding.model_id or left_binding.model_key, left_binding.model_revision) != (right_binding.model_id or right_binding.model_key, right_binding.model_revision):
+        if (left_binding.model_id or left_binding.model_key, left_binding.model_revision) != (
+            right_binding.model_id or right_binding.model_key,
+            right_binding.model_revision,
+        ):
+            return "crossfade_only"
+        # S4-A5: 纳入 preset_id / preset_revision 比较（兼容旧空字段）
+        left_preset = (left_binding.preset_id or "", left_binding.preset_revision or "")
+        right_preset = (right_binding.preset_id or "", right_binding.preset_revision or "")
+        if any(left_preset) or any(right_preset):
+            if left_preset != right_preset:
+                return "crossfade_only"
+        if left_reference_identity and right_reference_identity and left_reference_identity != right_reference_identity:
             return "crossfade_only"
         return requested_strategy
 
