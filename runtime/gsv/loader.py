@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import pickle
 import uuid
 from io import BytesIO
@@ -11,17 +10,14 @@ from typing import Any
 from .diagnostics import bind_model, cleanup_operation, runtime_entrypoint
 from .errors import RuntimeFailure, RuntimePhase, error_info, fail, report_failure, runtime_checkpoint
 from .types import ModelIdentity, ModelLease, ModelSpec, RuntimeConfig
+from .resource_identity import file_revision
 
 
 def _revision(path: str) -> str:
     file = Path(path)
     if not file.is_file():
         raise FileNotFoundError(path)
-    digest = hashlib.sha256()
-    with file.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return file_revision(file)
 
 
 def _as_namespace(value: Any) -> Any:

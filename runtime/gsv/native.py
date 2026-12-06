@@ -2,16 +2,13 @@
 from __future__ import annotations
 
 import logging
-import os
 import sys
 import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
-logger = logging.getLogger("runtime.gsv.native")
-
-from .acoustic import AcousticRunner, split_audio_margins as _split_audio
+from .acoustic import AcousticRunner, split_audio_margins as _split_audio  # noqa: F401 - compatibility export
 from .diagnostics import runtime_entrypoint
 from .errors import (
     RuntimeDiagnostic,
@@ -20,12 +17,13 @@ from .errors import (
     emit,
     runtime_checkpoint,
 )
-from .language import resolve_pretrained_models_dir
-from .reference import compute_reference_spectrogram as _reference_spectrogram
+from .reference import compute_reference_spectrogram as _reference_spectrogram  # noqa: F401 - compatibility export
 from .reference import extract_speaker_reference
 from .reference import load_reference_audio_once
 from .semantic import SemanticRunner
 from .text import G2PWManager, run_text_frontend
+
+logger = logging.getLogger("runtime.gsv.native")
 
 
 def _ensure_gpt_path() -> None:
@@ -140,51 +138,15 @@ class NativeInferenceBackend:
     def _ensure_frontends(self) -> None:
         if self._frontends_ready:
             return
-        _ensure_gpt_path()
-        import torch
-        from transformers import AutoModelForMaskedLM, AutoTokenizer
+        from .resources import acquire_frontends
+        from .types import RuntimeConfig
 
-        from GPT_SoVITS.feature_extractor import cnhubert
-        from GPT_SoVITS.sv import SV
-
-        pretrained_dir = resolve_pretrained_models_dir(self.resources_root)
-        hubert_path = Path(self.cnhubert_path) if self.cnhubert_path else pretrained_dir / "chinese-hubert-base"
-        bert_path = Path(self.bert_path) if self.bert_path else pretrained_dir / "chinese-roberta-wwm-ext-large"
-        sv_override = os.environ.get("SV_MODEL_PATH", "").strip()
-        sv_path = Path(sv_override) if sv_override else pretrained_dir / "sv" / "pretrained_eres2netv2w24s4ep4.ckpt"
-        for path in (hubert_path, bert_path, sv_path):
-            if not path.exists():
-                raise FileNotFoundError(str(path))
-
-        def build_frontends():
-            with runtime_checkpoint(None, RuntimePhase.RESOURCE, "resources.cnhubert", "RESOURCE_INVALID"):
-                ssl_model = cnhubert.CNHubert(base_path=str(hubert_path)).to(self.device).eval()
-            with runtime_checkpoint(None, RuntimePhase.RESOURCE, "resources.bert", "RESOURCE_INVALID"):
-                tokenizer = AutoTokenizer.from_pretrained(str(bert_path), local_files_only=True)
-                bert_model = AutoModelForMaskedLM.from_pretrained(str(bert_path), local_files_only=True).to(self.device).eval()
-            with runtime_checkpoint(None, RuntimePhase.RESOURCE, "resources.sv", "RESOURCE_INVALID"):
-                sv_model = SV(self.device, self.dtype == torch.float16, model_path=str(sv_path))
-            return {"ssl_model": ssl_model, "tokenizer": tokenizer, "bert_model": bert_model, "sv_model": sv_model}
-
-        if self._frontend_pool is None:
-            resources = build_frontends()
-            from .frontend_pool import content_revision
-
-            self._frontend_revisions = (
-                content_revision(hubert_path),
-                content_revision(bert_path),
-                content_revision(sv_path),
-            )
-        else:
-            self._frontend_pool_key, resources = self._frontend_pool.acquire(
-                cnhubert_path=hubert_path,
-                bert_path=bert_path,
-                sv_path=sv_path,
-                device=self.device,
-                dtype=str(self.dtype),
-                factory=build_frontends,
-            )
-            self._frontend_revisions = self._frontend_pool_key[:3]
+        config = RuntimeConfig(
+            str(self.resources_root), device=self.device,
+            cnhubert_path=self.cnhubert_path, bert_path=self.bert_path,
+            frontend_pool=self._frontend_pool,
+        )
+        self._frontend_pool_key, resources, self._frontend_revisions = acquire_frontends(config, self.device, self.dtype)
         self.ssl_model = resources["ssl_model"]
         self.tokenizer = resources["tokenizer"]
         self.bert_model = resources["bert_model"]

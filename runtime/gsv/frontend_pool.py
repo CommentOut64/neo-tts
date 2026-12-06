@@ -7,18 +7,39 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from collections import OrderedDict
+
+_revision_lock = threading.RLock()
+_revisions: OrderedDict[tuple, str] = OrderedDict()
 
 
 def content_revision(path: str | Path) -> str:
     root = Path(path)
     digest = hashlib.sha256()
-    paths = (item for item in root.rglob("*") if item.is_file()) if root.is_dir() else (root,)
-    for item in sorted(paths):
-        digest.update(str(item.relative_to(root) if root.is_dir() else item.name).encode("utf-8"))
-        with item.open("rb") as handle:
-            for block in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(block)
-    return digest.hexdigest()
+    root = root.resolve()
+    directory = root.is_dir()
+    def probe():
+        paths = sorted(item for item in root.rglob("*") if item.is_file()) if directory else [root]
+        return tuple((str(item), s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_ino)
+                     for item in paths for s in (item.stat(),))
+    identity = probe()
+    with _revision_lock:
+        if identity in _revisions:
+            _revisions.move_to_end(identity)
+            return _revisions[identity]
+        for name, *_ in identity:
+            item = Path(name)
+            digest.update(str(item.relative_to(root) if directory else item.name).encode("utf-8"))
+            with item.open("rb") as handle:
+                for block in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(block)
+        if identity != probe():
+            raise OSError("Frontend resource changed while computing its revision")
+        value = digest.hexdigest()
+        _revisions[identity] = value
+        while len(_revisions) > 64:
+            _revisions.popitem(last=False)
+        return value
 
 
 @dataclass
