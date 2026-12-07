@@ -10,7 +10,7 @@ import threading
 from typing import Callable, Iterable
 from uuid import uuid4
 
-from backend.app.core.exceptions import EditSessionNotFoundError
+from backend.app.core.exceptions import EditSessionNotFoundError, ExportBlockedPendingRenderError
 from backend.app.inference.audio_processing import build_wav_bytes, float_audio_chunk_to_pcm16_bytes
 from backend.app.inference.editable_types import build_boundary_asset_id
 from backend.app.repositories.edit_session_repository import EditSessionRepository
@@ -219,6 +219,16 @@ class ExportService:
         snapshot = self._repository.get_snapshot_by_document_version(active_session.document_id, document_version)
         if snapshot is None:
             raise EditSessionNotFoundError(f"Document version '{document_version}' not found.")
+        pending_segments = [
+            segment
+            for segment in snapshot.segments
+            if segment.render_status != "ready" or not segment.render_asset_id
+        ]
+        if pending_segments:
+            raise ExportBlockedPendingRenderError(
+                f"存在 {len(pending_segments)} 个待生成段，请先更新音频后再导出。",
+                pending_segment_count=len(pending_segments),
+            )
         if snapshot.timeline_manifest_id is None:
             raise EditSessionNotFoundError("Timeline manifest not found for requested document version.")
 

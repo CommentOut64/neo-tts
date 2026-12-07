@@ -37,6 +37,14 @@ class ProjectReadOnlyError(PermissionError):
     code = "READ_ONLY_DEGRADED"
 
 
+class ExportBlockedPendingRenderError(RuntimeError):
+    code = "EXPORT_BLOCKED_PENDING_RENDER"
+
+    def __init__(self, message: str, *, pending_segment_count: int = 0) -> None:
+        super().__init__(message)
+        self.pending_segment_count = pending_segment_count
+
+
 def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(RuntimeFailure)
     async def _gsv_runtime_error_handler(_: Request, exc: RuntimeFailure) -> JSONResponse:
@@ -66,6 +74,19 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(SnapshotStateError)
     async def _snapshot_state_error_handler(_: Request, exc: SnapshotStateError) -> JSONResponse:
         return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @app.exception_handler(ExportBlockedPendingRenderError)
+    async def _export_blocked_pending_render_handler(
+        _: Request, exc: ExportBlockedPendingRenderError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "code": exc.code,
+                "detail": str(exc),
+                "pending_segment_count": exc.pending_segment_count,
+            },
+        )
 
     @app.exception_handler(ValueError)
     async def _value_error_handler(_: Request, exc: ValueError) -> JSONResponse:
