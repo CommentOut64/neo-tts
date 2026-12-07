@@ -17,7 +17,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 from backend.app.core.exceptions import AssetNotFoundError
@@ -2819,6 +2819,382 @@ class ProjectSessionService:
                 self._write_install_file(metadata_path, json.dumps(metadata, ensure_ascii=False, sort_keys=True).encode("utf-8"))
                 return {"status": self.current_model_resolution_status, "workspace_id": self.workspace_id,
                         "capability": self.current_capability, "diagnostics": self.last_model_diagnostics}
+
+    def _persist_live_model_state(self, *, dirty: bool | None = None) -> None:
+        if self.workspace_id is None:
+            return
+        metadata_path = self.workspace_path / "workspace.json"
+        if not metadata_path.is_file():
+            return
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        metadata.update(
+            model_resolution_status=self.current_model_resolution_status,
+            capability=self.current_capability,
+            diagnostics=self.last_model_diagnostics,
+        )
+        if dirty is not None:
+            metadata["dirty"] = bool(dirty)
+        self._write_install_file(
+            metadata_path,
+            json.dumps(metadata, ensure_ascii=False, sort_keys=True).encode("utf-8"),
+        )
+
+    @staticmethod
+    def _is_model_version_incompatible(model: object) -> bool:
+        version_status = str(getattr(model, "version_status", "supported") or "supported").lower()
+        if version_status == "incompatible":
+            return True
+        for attr in ("model_version", "architecture", "version"):
+            raw = str(getattr(model, attr, "") or "").lower()
+            if "v3" in raw or "v4" in raw:
+                return True
+        return False
+
+    def reassign_model(
+        self,
+        *,
+        model_id: str,
+        preset_id: str | None = None,
+    ) -> dict[str, Any]:
+        """重新指定或替换当前工程的模型与预设，按同权重/同构v2试解锁/v3v4不兼容分级处理。"""
+        target_model_id = str(model_id or "").strip()
+        if not target_model_id:
+            raise ValueError("model_id is required")
+        target_preset_id = str(preset_id).strip() if preset_id is not None and str(preset_id).strip() else None
+
+        runtime_lock = getattr(self._edit_session_runtime, "lifecycle_lock", None)
+        with runtime_lock if runtime_lock is not None else nullcontext():
+            self.assert_no_active_job()
+            with self._lock:
+                catalog = self._model_catalog
+                if catalog is None or not hasattr(catalog, "get_model"):
+                    self.current_model_resolution_status = "read_only_degraded"
+                    self.current_capability = self.capability_for_status("read_only_degraded")
+                    self.last_model_diagnostics = {
+                        "code": "MODEL_MISSING",
+                        "model_id": target_model_id,
+                        "smoke_status": "not_required",
+                        "message": "Model catalog is unavailable.",
+                    }
+                    self._persist_live_model_state()
+                    return {
+                        "ok": False,
+                        "model_resolution_status": self.current_model_resolution_status,
+                        "capability": dict(self.current_capability),
+                        "smoke_status": "not_required",
+                        "diagnostics": dict(self.last_model_diagnostics),
+                    }
+
+                try:
+                    model = catalog.get_model(target_model_id)
+                except LookupError:
+                    self.current_model_resolution_status = "read_only_degraded"
+                    self.current_capability = self.capability_for_status("read_only_degraded")
+                    self.last_model_diagnostics = {
+                        "code": "MODEL_MISSING",
+                        "model_id": target_model_id,
+                        "smoke_status": "not_required",
+                        "message": f"Model '{target_model_id}' not found in catalog.",
+                    }
+                    self._persist_live_model_state()
+                    return {
+                        "ok": False,
+                        "model_resolution_status": self.current_model_resolution_status,
+                        "capability": dict(self.current_capability),
+                        "smoke_status": "not_required",
+                        "diagnostics": dict(self.last_model_diagnostics),
+                    }
+
+                version_status = str(getattr(model, "version_status", "supported") or "supported").lower()
+                if self._is_model_version_incompatible(model):
+                    self.current_model_resolution_status = "incompatible"
+                    self.current_capability = self.capability_for_status("incompatible")
+                    self.last_model_diagnostics = {
+                        "code": "MODEL_INCOMPATIBLE",
+                        "model_id": target_model_id,
+                        "version_status": version_status,
+                        "smoke_status": "not_required",
+                        "message": "Target model architecture/version is incompatible (only v2 supported).",
+                    }
+                    self._persist_live_model_state()
+                    return {
+                        "ok": False,
+                        "model_resolution_status": "incompatible",
+                        "capability": dict(self.current_capability),
+                        "smoke_status": "not_required",
+                        "diagnostics": dict(self.last_model_diagnostics),
+                    }
+
+                if version_status in {"missing", "stale", "failed"}:
+                    code = "MODEL_MISSING" if version_status in {"missing", "stale"} else "MODEL_INCOMPATIBLE"
+                    self.current_model_resolution_status = "read_only_degraded"
+                    self.current_capability = self.capability_for_status("read_only_degraded")
+                    self.last_model_diagnostics = {
+                        "code": code,
+                        "model_id": target_model_id,
+                        "version_status": version_status,
+                        "smoke_status": "not_required",
+                        "message": f"Target model is in '{version_status}' state.",
+                    }
+                    self._persist_live_model_state()
+                    return {
+                        "ok": False,
+                        "model_resolution_status": "read_only_degraded",
+                        "capability": dict(self.current_capability),
+                        "smoke_status": "not_required",
+                        "diagnostics": dict(self.last_model_diagnostics),
+                    }
+
+                gpt_hint = str(getattr(model, "gpt_path_hint", "") or "")
+                sovits_hint = str(getattr(model, "sovits_path_hint", "") or "")
+                if (gpt_hint and not Path(gpt_hint).is_file()) or (sovits_hint and not Path(sovits_hint).is_file()):
+                    self.current_model_resolution_status = "read_only_degraded"
+                    self.current_capability = self.capability_for_status("read_only_degraded")
+                    self.last_model_diagnostics = {
+                        "code": "MODEL_MISSING",
+                        "model_id": target_model_id,
+                        "smoke_status": "not_required",
+                        "message": "Target model weight files are missing on disk.",
+                    }
+                    self._persist_live_model_state()
+                    return {
+                        "ok": False,
+                        "model_resolution_status": "read_only_degraded",
+                        "capability": dict(self.current_capability),
+                        "smoke_status": "not_required",
+                        "diagnostics": dict(self.last_model_diagnostics),
+                    }
+
+                preset_obj = None
+                if target_preset_id is not None and hasattr(catalog, "get_preset"):
+                    preset_obj = catalog.get_preset(target_model_id, target_preset_id)
+                elif hasattr(catalog, "list_presets"):
+                    presets = list(catalog.list_presets(target_model_id) or ())
+                    if presets:
+                        preset_obj = presets[0]
+
+                target_gpt_sha = str(getattr(model, "gpt_content_sha256", "") or "")
+                target_sovits_sha = str(getattr(model, "sovits_content_sha256", "") or "")
+                target_model_rev = str(getattr(model, "model_revision", "") or "")
+                if not target_model_rev and target_gpt_sha and target_sovits_sha:
+                    target_model_rev = f"{target_gpt_sha}:{target_sovits_sha}"
+                target_hashes: tuple[str, str] | None = None
+                if target_gpt_sha and target_sovits_sha:
+                    target_hashes = (target_gpt_sha, target_sovits_sha)
+                elif ":" in target_model_rev:
+                    parts = target_model_rev.split(":", 1)
+                    if all(len(part) == 64 for part in parts):
+                        target_hashes = (parts[0], parts[1])
+
+                resolved_preset_id = str(getattr(preset_obj, "preset_id", None) or target_preset_id or "")
+                resolved_preset_rev = str(getattr(preset_obj, "preset_revision", "") or "")
+
+                repository = self._edit_session_repository
+                active = repository.get_active_session() if repository is not None else None
+                head = (
+                    repository.get_snapshot(active.head_snapshot_id)
+                    if repository is not None and active is not None and active.head_snapshot_id
+                    else None
+                )
+
+                current_binding = None
+                if head is not None:
+                    current_binding = next(
+                        (
+                            item
+                            for item in head.voice_bindings
+                            if item.voice_binding_id == head.default_voice_binding_id
+                        ),
+                        head.voice_bindings[0] if head.voice_bindings else None,
+                    )
+
+                current_model_rev = str(
+                    getattr(current_binding, "model_revision", None)
+                    or getattr(getattr(active, "initialize_request", None), "model_revision", None)
+                    or ""
+                )
+                current_hashes: tuple[str, str] | None = None
+                if ":" in current_model_rev:
+                    parts = current_model_rev.split(":", 1)
+                    if all(len(part) == 64 for part in parts):
+                        current_hashes = (parts[0], parts[1])
+
+                same_hashes = (
+                    target_hashes is not None
+                    and current_hashes is not None
+                    and target_hashes == current_hashes
+                )
+                same_rev = bool(target_model_rev and current_model_rev and target_model_rev == current_model_rev)
+                is_exact = same_hashes or same_rev
+
+                if not resolved_preset_id and current_binding is not None:
+                    resolved_preset_id = current_binding.preset_id or current_binding.voice_id
+                if not resolved_preset_rev and current_binding is not None and is_exact:
+                    resolved_preset_rev = current_binding.preset_revision
+
+                pending_count = 0
+                dirty_flag = False
+                if head is not None and repository is not None:
+                    transaction = getattr(repository, "transaction", None)
+                    with transaction() if transaction is not None else nullcontext():
+                        default_binding_id = head.default_voice_binding_id
+                        new_bindings = []
+                        for binding in head.voice_bindings:
+                            if default_binding_id is None or binding.voice_binding_id == default_binding_id:
+                                binding_updates: dict[str, Any] = {
+                                    "model_id": target_model_id,
+                                    "model_key": target_model_id,
+                                    "model_revision": target_model_rev or binding.model_revision,
+                                }
+                                if gpt_hint:
+                                    binding_updates["gpt_path"] = gpt_hint
+                                if sovits_hint:
+                                    binding_updates["sovits_path"] = sovits_hint
+                                if resolved_preset_id:
+                                    binding_updates["preset_id"] = resolved_preset_id
+                                    binding_updates["voice_id"] = resolved_preset_id
+                                if resolved_preset_rev:
+                                    binding_updates["preset_revision"] = resolved_preset_rev
+                                new_bindings.append(binding.model_copy(update=binding_updates))
+                            else:
+                                new_bindings.append(binding)
+
+                        new_segments = list(head.segments)
+                        if not is_exact:
+                            # 同构跨模型替换：保留既有 render_asset_id 作为参考基线，仅把状态置为 pending 提示待重推理
+                            updated_segments = []
+                            for seg in head.segments:
+                                if seg.render_status != "pending":
+                                    pending_count += 1
+                                updated_segments.append(seg.model_copy(update={"render_status": "pending"}))
+                            new_segments = updated_segments
+
+                        updated_head = head.model_copy(
+                            update={
+                                "voice_bindings": new_bindings,
+                                "segments": new_segments,
+                            }
+                        )
+                        if updated_head != head:
+                            repository.save_snapshot(updated_head)
+                            dirty_flag = True
+
+                        if active is not None and active.initialize_request is not None:
+                            init_updates: dict[str, Any] = {
+                                "model_id": target_model_id,
+                                "model_revision": target_model_rev or active.initialize_request.model_revision,
+                            }
+                            if resolved_preset_id:
+                                init_updates["preset_id"] = resolved_preset_id
+                            if resolved_preset_rev:
+                                init_updates["preset_revision"] = resolved_preset_rev
+                            next_init = active.initialize_request.model_copy(update=init_updates)
+                            if next_init != active.initialize_request:
+                                repository.upsert_active_session(
+                                    active.model_copy(update={"initialize_request": next_init})
+                                )
+                                dirty_flag = True
+
+                status = "exact" if is_exact else "replacement_compatible"
+                smoke_status = "not_required" if is_exact else "pending"
+                self.current_model_resolution_status = status
+                # 仅在内存活动会话中尝试性解锁编辑能力，保留磁盘打开时 capability_for_status 的只读保护语义
+                self.current_capability = {
+                    "play": True,
+                    "export": True,
+                    "edit": True,
+                    "render": True,
+                    "boundary": True,
+                }
+                self.last_model_diagnostics = {
+                    "code": "MODEL_REASSIGNED_EXACT" if is_exact else "MODEL_REPLACEMENT_COMPATIBLE",
+                    "model_id": target_model_id,
+                    "model_revision": target_model_rev,
+                    "preset_id": resolved_preset_id or None,
+                    "preset_revision": resolved_preset_rev or None,
+                    "smoke_status": smoke_status,
+                    "pending_segment_count": pending_count,
+                }
+                if dirty_flag:
+                    self.mark_dirty(True)
+                self._persist_live_model_state(dirty=dirty_flag or None)
+                return {
+                    "ok": True,
+                    "model_resolution_status": self.current_model_resolution_status,
+                    "capability": dict(self.current_capability),
+                    "smoke_status": smoke_status,
+                    "diagnostics": dict(self.last_model_diagnostics),
+                }
+
+    def verify_replacement_smoke(
+        self,
+        *,
+        smoke_runner: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """对替换后的新模型执行轻量级冒烟验证；失败则回锁为只读降级态。"""
+        runtime_lock = getattr(self._edit_session_runtime, "lifecycle_lock", None)
+        with runtime_lock if runtime_lock is not None else nullcontext():
+            self.assert_no_active_job()
+            with self._lock:
+                diagnostics = dict(self.last_model_diagnostics or {})
+                model_id = str(diagnostics.get("model_id") or "").strip()
+
+                def _default_smoke_runner() -> None:
+                    catalog = self._model_catalog
+                    if catalog is None or not hasattr(catalog, "get_model") or not model_id:
+                        raise RuntimeError("catalog or model unavailable for smoke verification")
+                    model = catalog.get_model(model_id)
+                    if self._is_model_version_incompatible(model):
+                        raise RuntimeError("incompatible model version")
+                    for raw_path in (
+                        getattr(model, "gpt_path_hint", ""),
+                        getattr(model, "sovits_path_hint", ""),
+                    ):
+                        if raw_path:
+                            path = Path(raw_path)
+                            if not path.is_file() or path.stat().st_size <= 0:
+                                raise FileNotFoundError(f"missing or empty weight file: {raw_path}")
+
+                runner = smoke_runner or _default_smoke_runner
+                try:
+                    runner()
+                except Exception:
+                    # 仅保留脱敏诊断信息，严禁透传内部异常或宿主路径堆栈
+                    self.current_model_resolution_status = "read_only_degraded"
+                    self.current_capability = self.capability_for_status("read_only_degraded")
+                    diagnostics.update(
+                        {
+                            "code": "REPLACEMENT_SMOKE_FAILED",
+                            "smoke_status": "failed",
+                            "message": "Replacement model smoke verification failed; workspace relocked as read-only.",
+                        }
+                    )
+                    self.last_model_diagnostics = diagnostics
+                    self._persist_live_model_state()
+                    return {
+                        "ok": False,
+                        "model_resolution_status": "read_only_degraded",
+                        "capability": dict(self.current_capability),
+                        "smoke_status": "failed",
+                        "diagnostics": dict(diagnostics),
+                    }
+
+                diagnostics.update(
+                    {
+                        "code": "REPLACEMENT_SMOKE_PASSED",
+                        "smoke_status": "passed",
+                        "message": "Replacement model smoke verification passed.",
+                    }
+                )
+                self.last_model_diagnostics = diagnostics
+                self._persist_live_model_state()
+                return {
+                    "ok": True,
+                    "model_resolution_status": self.current_model_resolution_status,
+                    "capability": dict(self.current_capability),
+                    "smoke_status": "passed",
+                    "diagnostics": dict(diagnostics),
+                }
 
     def recover_workspace_on_startup(self) -> dict[str, Any]:
         """Reconcile stale pin leases and interrupted ``.partial`` project saves."""

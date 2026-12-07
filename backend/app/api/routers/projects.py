@@ -417,3 +417,29 @@ def update_project_library_config(
         return {"ok": True, **library.update_config(**kwargs)}
     except Exception as exc:
         return _raise_project_error(exc, request)
+
+
+@router.post("/reassign-model")
+def reassign_project_model(
+    body: dict[str, Any],
+    request: Request,
+):
+    service = _service(request)
+    try:
+        if not isinstance(body, dict) or not str(body.get("model_id") or "").strip():
+            raise ValueError("model_id is required")
+        return service.reassign_model(
+            model_id=str(body["model_id"]),
+            preset_id=str(body["preset_id"]) if body.get("preset_id") is not None else None,
+        )
+    except Exception as exc:
+        return _raise_project_error(exc, request)
+
+
+@router.post("/reassign-model/smoke")
+def verify_project_model_replacement_smoke(request: Request):
+    service = _service(request)
+    try:
+        return service.verify_replacement_smoke()
+    except Exception as exc:
+        return _raise_project_error(exc, request)
