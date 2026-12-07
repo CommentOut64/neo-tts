@@ -7,7 +7,35 @@ import threading
 import time
 from typing import Any
 
-from backend.app.schemas.edit_session import RenderJobResponse
+from backend.app.schemas.edit_session import RenderJobPhase, RenderJobProgressMode, RenderJobResponse
+
+
+_STATUS_TO_PHASE: dict[str, RenderJobPhase] = {
+    "queued": "queued",
+    "preparing": "preparing_reference",
+    "rendering": "rendering_segments",
+    "composing": "composing_audio",
+    "committing": "committing",
+    "completed": "completed",
+    "paused": "paused",
+    "cancelled_partial": "cancelled",
+    "failed": "failed",
+}
+_INDETERMINATE_PHASES = {"queued", "loading_model", "preparing_reference"}
+
+
+def _infer_phase_and_mode(
+    *,
+    status: str,
+    explicit_phase: RenderJobPhase | None = None,
+    explicit_mode: RenderJobProgressMode | None = None,
+    current_phase: RenderJobPhase | None = None,
+) -> tuple[RenderJobPhase, RenderJobProgressMode]:
+    phase = explicit_phase or _STATUS_TO_PHASE.get(status, current_phase or "queued")
+    if explicit_mode is not None:
+        return phase, explicit_mode
+    mode: RenderJobProgressMode = "indeterminate" if phase in _INDETERMINATE_PHASES else "determinate"
+    return phase, mode
 
 
 class EditSessionRuntime:
@@ -35,6 +63,12 @@ class EditSessionRuntime:
             started_job = job.model_copy(deep=True)
             if started_job.status == "queued":
                 started_job.status = "preparing"
+            phase, mode = _infer_phase_and_mode(
+                status=started_job.status,
+                explicit_phase=started_job.phase if started_job.phase != "queued" else None,
+            )
+            started_job.phase = phase
+            started_job.progress_mode = mode
             started_job.updated_at = datetime.now(timezone.utc)
             self._jobs[started_job.job_id] = started_job
             self._active_job_id = started_job.job_id
@@ -46,12 +80,24 @@ class EditSessionRuntime:
             job = self._jobs.get(job_id)
             if job is None:
                 return
+            explicit_phase = changes.get("phase")
+            explicit_mode = changes.get("progress_mode")
+            status_changed = "status" in changes and changes["status"] != job.status
             for field_name, value in changes.items():
                 if not hasattr(job, field_name):
                     continue
                 if field_name == "progress" and value is not None:
                     value = max(0.0, min(1.0, float(value)))
                 setattr(job, field_name, value)
+            if explicit_phase is not None or explicit_mode is not None or status_changed:
+                phase, mode = _infer_phase_and_mode(
+                    status=job.status,
+                    explicit_phase=explicit_phase,
+                    explicit_mode=explicit_mode,
+                    current_phase=job.phase,
+                )
+                job.phase = phase
+                job.progress_mode = mode
             job.updated_at = datetime.now(timezone.utc)
             if job.status not in self.ACTIVE_STATUSES and self._active_job_id == job_id:
                 self._active_job_id = None

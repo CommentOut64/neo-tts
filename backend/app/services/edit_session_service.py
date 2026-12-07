@@ -288,6 +288,10 @@ class EditSessionService:
                 else None
             ),
             active_job=active_job,
+            history=self._repository.get_history_summary(
+                active_session.document_id,
+                active_session.history_cursor,
+            ),
             preset_resolution_map=preset_resolution_map,
             segments=segments,
             edges=edges,

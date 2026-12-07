@@ -474,9 +474,28 @@ class ActiveDocumentState(BaseModel):
     head_snapshot_id: str | None = None
     active_job_id: str | None = None
     editable_mode: str = "segment"
+    history_cursor: int | None = None
     initialize_request: InitializeEditSessionRequest | None = None
     created_at: datetime = Field(default_factory=_now_utc)
     updated_at: datetime = Field(default_factory=_now_utc)
+
+
+class EditHistoryEntryRecord(BaseModel):
+    entry_id: str = Field(description="历史条目 ID。")
+    document_id: str = Field(description="所属文档 ID。")
+    seq: int = Field(ge=1, description="单调递增序号。")
+    snapshot_id: str = Field(description="关联的不可变快照 ID。")
+    label: str = Field(description="用户可读的动作标签。")
+    created_at: datetime = Field(default_factory=_now_utc, description="创建时间。")
+
+
+class EditHistorySummary(BaseModel):
+    can_undo: bool = Field(default=False, description="是否可撤销到上一版本。")
+    can_redo: bool = Field(default=False, description="是否可重做到下一版本。")
+    undo_label: str | None = Field(default=None, description="当前可撤销动作标签。")
+    redo_label: str | None = Field(default=None, description="当前可重做动作标签。")
+    cursor: int | None = Field(default=None, description="当前历史指针 seq。")
+    depth: int = Field(default=0, ge=0, description="当前历史栈总深度。")
 
 
 class DocumentSnapshot(BaseModel):
@@ -508,6 +527,21 @@ class DocumentSnapshot(BaseModel):
         return self
 
 
+RenderJobPhase = Literal[
+    "queued",
+    "loading_model",
+    "preparing_reference",
+    "rendering_segments",
+    "composing_audio",
+    "committing",
+    "completed",
+    "paused",
+    "cancelled",
+    "failed",
+]
+RenderJobProgressMode = Literal["indeterminate", "determinate"]
+
+
 class RenderJobResponse(BaseModel):
     job_id: str = Field(description="渲染作业 ID。")
     document_id: str = Field(description="该作业所属文档 ID。")
@@ -524,7 +558,15 @@ class RenderJobResponse(BaseModel):
         "completed",
         "failed",
     ] = Field(description="render job 当前状态。")
+    phase: RenderJobPhase = Field(default="queued", description="面向前端展示的细粒度作业阶段。")
+    progress_mode: RenderJobProgressMode = Field(
+        default="indeterminate",
+        description="进度条显示模式：indeterminate 或 determinate。",
+    )
     progress: float = Field(default=0.0, ge=0.0, le=1.0, description="当前作业进度，范围 0~1。")
+    completed_segments: int = Field(default=0, ge=0, description="当前阶段已完成的段数量。")
+    total_segments: int = Field(default=0, ge=0, description="当前阶段需要处理的段总数。")
+    current_segment_id: str | None = Field(default=None, description="当前正在处理的段 ID。")
     message: str = Field(default="", description="面向调用方的当前进度说明。")
     error_code: str | None = Field(default=None, description="Runtime 失败的稳定错误码。")
     runtime_error: dict[str, Any] | None = Field(default=None, description="Runtime 失败的安全结构化字段。")
@@ -935,12 +977,78 @@ class EditSessionSnapshotResponse(BaseModel):
     composition_audio_url: str | None = Field(default=None, description="兼容整条音频地址；未导出时为 null。")
     playable_sample_span: tuple[int, int] | None = Field(default=None, description="当前版本整体可播放 sample 区间。")
     active_job: RenderJobResponse | None = Field(default=None, description="当前活动作业；若无则为 null。")
+    history: EditHistorySummary = Field(
+        default_factory=EditHistorySummary,
+        description="当前文档的快照级 Undo/Redo 历史摘要。",
+    )
     preset_resolution_map: dict[str, dict[str, Any]] = Field(
         default_factory=dict,
         description="当前 head 快照中各 voice_binding 的预设解析状态映射。",
     )
     segments: list[EditableSegmentResponse] = Field(default_factory=list, description="内联返回的段列表；大文档时可能为空。")
     edges: list[EditableEdgeResponse] = Field(default_factory=list, description="内联返回的边列表；大文档时可能为空。")
+
+
+class ApplyDefaultConfigPatch(BaseModel):
+    render_profile: RenderProfilePatchRequest | None = Field(default=None, description="项目默认采样参数补丁。")
+    voice_binding: VoiceBindingPatchRequest | None = Field(default=None, description="项目默认模型/预设绑定补丁。")
+
+
+class ApplySegmentOp(BaseModel):
+    op: Literal["insert", "update", "delete"] = Field(description="段变更操作类型。")
+    local_id: str | None = Field(default=None, description="前端临时段 ID（insert 必填）。")
+    after_id: str | None = Field(default=None, description="插入锚点（可为已有 serverId 或同批 local_id；null 插在首位）。")
+    segment_id: str | None = Field(default=None, description="目标段 ID（update/delete 必填）。")
+    text: str | None = Field(default=None, description="段文本。")
+    text_language: str | None = Field(default=None, description="段文本语言。")
+    binding: VoiceBindingPatchRequest | None = Field(default=None, description="段级模型/预设覆盖。")
+    render_profile: RenderProfilePatchRequest | None = Field(default=None, description="段级采样参数覆盖。")
+    clear_binding_override: bool = Field(default=False, description="是否清除段级模型/预设覆盖并回退继承。")
+    clear_render_profile_override: bool = Field(default=False, description="是否清除段级采样参数覆盖并回退继承。")
+
+    @model_validator(mode="after")
+    def _validate_op_fields(self) -> "ApplySegmentOp":
+        if self.op == "insert":
+            if not self.local_id or not self.local_id.strip():
+                raise ValueError("insert op requires non-empty local_id.")
+            if self.text is None or not self.text.strip():
+                raise ValueError("insert op requires non-empty text.")
+        elif not self.segment_id or not self.segment_id.strip():
+            raise ValueError(f"{self.op} op requires non-empty segment_id.")
+        return self
+
+
+class ApplyEdgePatch(BaseModel):
+    left_id: str = Field(description="左侧段 ID（可为 serverId 或同批 local_id）。")
+    right_id: str = Field(description="右侧段 ID（可为 serverId 或同批 local_id）。")
+    pause_duration_seconds: float | None = Field(default=None, ge=0.0, le=10.0, description="新的段间停顿秒数。")
+    boundary_strategy: str | None = Field(default=None, description="新的边界策略。")
+
+    @model_validator(mode="after")
+    def _validate_patch_fields(self) -> "ApplyEdgePatch":
+        if self.pause_duration_seconds is None and self.boundary_strategy is None:
+            raise ValueError("ApplyEdgePatch requires pause_duration_seconds or boundary_strategy.")
+        return self
+
+
+class ApplyChangesRequest(BaseModel):
+    base_document_version: int = Field(ge=1, description="前端当前基于的文档版本号。")
+    default_config_patch: ApplyDefaultConfigPatch | None = Field(default=None, description="项目默认配置更新。")
+    apply_default_to_all: bool = Field(default=False, description="是否清除所有段覆盖并统一应用默认配置。")
+    segment_ops: list[ApplySegmentOp] = Field(default_factory=list, description="批段变更操作序列。")
+    ordered_ids: list[str] | None = Field(default=None, description="可选的新段顺序（支持 serverId 与同批 local_id 混排）。")
+    edge_patches: list[ApplyEdgePatch] = Field(default_factory=list, description="批边停顿/策略补丁。")
+    trigger_render: bool = Field(default=True, description="是否在提交后立即触发受影响段/边界渲染。")
+    target_segment_ids: list[str] | None = Field(default=None, description="可选显式指定额外重推理段 ID 列表。")
+    history_label: str | None = Field(default=None, description="历史栈展示标签。")
+
+
+class ApplyChangesResponse(BaseModel):
+    document_version: int = Field(ge=1, description="变更后的目标文档版本号。")
+    id_mapping: dict[str, str] = Field(default_factory=dict, description="insert 操作 local_id 到 server_id 的映射。")
+    job: RenderJobResponse | None = Field(default=None, description="若触发渲染，则返回已入队的渲染作业。")
+    snapshot: EditSessionSnapshotResponse | None = Field(default=None, description="若未触发渲染直接落盘，则返回最新快照。")
+    history: EditHistorySummary = Field(default_factory=EditHistorySummary, description="最新历史栈摘要。")
 
 
 class SegmentListResponse(BaseModel):

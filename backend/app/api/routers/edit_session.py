@@ -23,6 +23,8 @@ from backend.app.inference.editable_gateway import (
 from backend.app.repositories.voice_repository import VoiceRepository
 from backend.app.schemas.edit_session import (
     AppendSegmentsRequest,
+    ApplyChangesRequest,
+    ApplyChangesResponse,
     BaselineSnapshotResponse,
     BoundaryAssetResponse,
     CompositionExportRequest,
@@ -93,6 +95,11 @@ CONFLICT_RESPONSE = {
 GONE_RESPONSE = {
     410: {
         "description": "临时预览资源已过期，需要重新请求 preview。",
+    }
+}
+LOCKED_RESPONSE = {
+    423: {
+        "description": "当前工程处于只读或模型不兼容锁定状态，禁止写操作。",
     }
 }
 
@@ -574,6 +581,39 @@ def delete_session(request: Request) -> Response:
 )
 def restore_baseline(request: Request) -> RenderJobAcceptedResponse:
     return _build_render_job_service(request).create_restore_baseline_job()
+
+
+@router.post(
+    "/apply-changes",
+    response_model=ApplyChangesResponse,
+    summary="原子应用编辑变更",
+    description="将待处理段文本/参数/停顿批量操作原子提交到 edit-session；若包含需要重推理的变更则入队后台作业，仅改停顿或只增删空结果可直接即时提交。",
+    responses={**NOT_FOUND_RESPONSE, **CONFLICT_RESPONSE, **LOCKED_RESPONSE},
+)
+def apply_changes(request: Request, body: ApplyChangesRequest) -> ApplyChangesResponse:
+    return _build_render_job_service(request).apply_changes(body)
+
+
+@router.post(
+    "/undo",
+    response_model=EditSessionSnapshotResponse,
+    summary="撤销上一步编辑快照",
+    description="从快照栈恢复上一历史版本（O(1) 零重推理），若引用音频仍存在则直接还原。",
+    responses={**NOT_FOUND_RESPONSE, **CONFLICT_RESPONSE, **LOCKED_RESPONSE},
+)
+def undo_edit_session(request: Request) -> EditSessionSnapshotResponse:
+    return _build_render_job_service(request).undo()
+
+
+@router.post(
+    "/redo",
+    response_model=EditSessionSnapshotResponse,
+    summary="重做下一步编辑快照",
+    description="在快照栈中前进一步恢复历史版本（O(1) 零重推理）。",
+    responses={**NOT_FOUND_RESPONSE, **CONFLICT_RESPONSE, **LOCKED_RESPONSE},
+)
+def redo_edit_session(request: Request) -> EditSessionSnapshotResponse:
+    return _build_render_job_service(request).redo()
 
 
 @router.get(
@@ -1304,6 +1344,7 @@ def stream_render_job_events(request: Request, job_id: str) -> StreamingResponse
         try:
             if current_job is None and stored_job is not None:
                 payload = stored_job.model_dump(mode="json")
+                yield _encode_sse_event("job_progress", payload)
                 yield _encode_sse_event("job_state_changed", payload)
                 if _is_terminal_job_payload(stored_job.model_dump(mode="json")):
                     return
@@ -1312,9 +1353,17 @@ def stream_render_job_events(request: Request, job_id: str) -> StreamingResponse
                     envelope = subscriber.get(timeout=15)
                     event_type = envelope.get("event", "job_state_changed")
                     payload = envelope.get("data", {})
-                    yield _encode_sse_event(event_type, payload)
-                    if _should_close_live_event_stream(event_type, payload):
-                        return
+                    if event_type == "job_state_changed":
+                        if _should_close_live_event_stream(event_type, payload):
+                            yield _encode_sse_event("job_progress", payload)
+                            yield _encode_sse_event(event_type, payload)
+                            return
+                        yield _encode_sse_event(event_type, payload)
+                        yield _encode_sse_event("job_progress", payload)
+                    else:
+                        yield _encode_sse_event(event_type, payload)
+                        if _should_close_live_event_stream(event_type, payload):
+                            return
                 except queue.Empty:
                     yield ": keep-alive\n\n"
         finally:
