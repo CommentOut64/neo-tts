@@ -42,11 +42,23 @@ const isDirty = computed(() => {
   });
 });
 
+const isSelected = computed(() => {
+  const decorationStorage = (
+    props.editor.storage as unknown as {
+      segmentDecoration?: { state?: { selectedEdgeId?: string | null } };
+    }
+  ).segmentDecoration;
+  const edgeId =
+    typeof props.node.attrs.edgeId === "string" ? props.node.attrs.edgeId : null;
+  return Boolean(edgeId && decorationStorage?.state?.selectedEdgeId === edgeId);
+});
+
 const chipClass = computed(() => {
-  return resolvePauseBoundaryChipClass({
+  const base = resolvePauseBoundaryChipClass({
     isCrossBlock: isCrossBlock.value,
     isDirty: isDirty.value,
   });
+  return isSelected.value ? `${base} pause-boundary-selected` : base;
 });
 
 function handleClick(event: MouseEvent) {
@@ -65,6 +77,7 @@ function handleClick(event: MouseEvent) {
     :data-layout-mode="props.node.attrs.layoutMode"
     :data-cross-block="isCrossBlock ? 'true' : 'false'"
     :data-edge-dirty="isDirty ? 'true' : 'false'"
+    :data-edge-selected="isSelected ? 'true' : 'false'"
   >
     <button
       type="button"

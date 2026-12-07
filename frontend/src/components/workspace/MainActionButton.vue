@@ -1,221 +1,112 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, ref } from "vue";
 import { ElMessage } from "element-plus";
-import { useWorkspaceLightEdit } from "@/composables/useWorkspaceLightEdit";
-import { rerenderSegment, updateSegment } from "@/api/editSession";
+
+import { applyChanges, rerenderSegment } from "@/api/editSession";
 import { useEditSession, type SessionStatus } from "@/composables/useEditSession";
-import { useRuntimeState } from "@/composables/useRuntimeState";
-import { createSegmentRerenderQueue } from "./segmentRerenderQueue";
-import { resolveMainActionButtonState } from "./mainActionButtonState";
-import { resolveRerenderTargets } from "./rerenderTargets";
-import { useParameterPanel } from "@/composables/useParameterPanel";
 import { useProjectCapability } from "@/composables/useProjectLifecycle";
-import { useWorkspaceProcessing } from "@/composables/useWorkspaceProcessing";
-import { useWorkspaceReorderDraft } from "@/composables/useWorkspaceReorderDraft";
+import { useRuntimeState } from "@/composables/useRuntimeState";
 import { useSegmentSelection } from "@/composables/useSegmentSelection";
+import { useSegmentStore } from "@/composables/useSegmentStore";
+import { useWorkspaceProcessing } from "@/composables/useWorkspaceProcessing";
+import { resolveMainActionButtonState } from "./mainActionButtonState";
 
 const props = defineProps<{
   sessionStatus: SessionStatus;
 }>();
 
-const lightEdit = useWorkspaceLightEdit();
 const editSession = useEditSession();
-const parameterPanel = useParameterPanel();
-const {
-  refreshFormalSessionState,
-  appliedText,
-  backfillInputDraftFromAppliedText,
-} = editSession;
+const segmentStore = useSegmentStore();
+const { refreshFormalSessionState, appliedText, backfillInputDraftFromAppliedText } = editSession;
 const runtimeState = useRuntimeState();
 const workspaceProcessing = useWorkspaceProcessing();
 const projectCapability = useProjectCapability();
-const reorderDraft = useWorkspaceReorderDraft();
 const segmentSelection = useSegmentSelection();
-const rerenderTargets = computed(() =>
-  resolveRerenderTargets({
-    dirtyTextSegmentIds: lightEdit.rerenderSegmentIds.value,
-    segments: editSession.segments.value.map((segment) => ({
-      segment_id: segment.segment_id,
-      order_key: segment.order_key,
-      render_status: segment.render_status,
-    })),
-  }),
-);
-const randomDrawSegmentId = computed(() => {
-  if (
-    rerenderTargets.value.count !== 0 ||
-    parameterPanel.hasDirty.value ||
-    reorderDraft.hasDraft.value
-  ) {
-    return null;
-  }
+const isSubmittingApply = ref(false);
 
-  const selectedSegmentIds = Array.from(segmentSelection.selectedSegmentIds.value);
-  if (selectedSegmentIds.length !== 1) {
-    return null;
+const effectiveDirtyCount = computed(() => {
+  if (segmentStore.pendingRenderCount.value > 0) {
+    return segmentStore.pendingRenderCount.value;
   }
-
-  const segmentId = selectedSegmentIds[0];
-  return editSession.segments.value.some((segment) => segment.segment_id === segmentId)
-    ? segmentId
-    : null;
+  return segmentStore.hasPendingChanges.value ? 1 : 0;
 });
-const queue = createSegmentRerenderQueue({
-  submitSegmentUpdate: async (segmentId) => {
-    const draftText = lightEdit.getDraft(segmentId);
-    const targetSegment = editSession.segments.value.find(
-      (segment) => segment.segment_id === segmentId,
-    );
 
-    if (draftText === undefined && (!targetSegment || targetSegment.render_status === "ready")) {
-      return null;
-    }
+const randomDrawSegmentId = computed(() => {
+  if (segmentStore.hasPendingChanges.value) {
+    return null;
+  }
 
-    const textPatch = draftText !== undefined
-      ? {
-          stem: draftText.stem,
-          terminal_raw: draftText.terminal_raw,
-          terminal_closer_suffix: draftText.terminal_closer_suffix,
-          terminal_source: draftText.terminal_source,
-        }
-      : null;
+  const selectedIds = Array.from(segmentSelection.selectedSegmentIds.value);
+  if (selectedIds.length !== 1) {
+    return null;
+  }
 
-    const jobResponse = draftText !== undefined
-      ? await updateSegment(segmentId, { text_patch: textPatch ?? undefined })
-      : await rerenderSegment(segmentId);
-
-    runtimeState.trackJob(jobResponse, {
-      initialRendering: false,
-      lockedSegmentIds: [segmentId],
-      refreshSessionOnTerminal: false,
-    });
-
-    return {
-      jobId: jobResponse.job_id,
-      waitForTerminal: () => runtimeState.waitForJobTerminal(jobResponse.job_id),
-      cancel: () => runtimeState.cancelJob(),
-    };
-  },
-  clearDraft: (segmentId) => lightEdit.clearDraft(segmentId),
-  refreshSession: async () => {
-    await refreshFormalSessionState();
-  },
-  setLockedSegments: (segmentIds) => {
-    runtimeState.lockedSegmentIds.value = new Set(segmentIds);
-  },
-  onError: (error) => {
-    console.warn("Segment rerender queue failed", error);
-    if (error instanceof Error) {
-      ElMessage.error(error.message);
-    }
-  },
+  const targetId = selectedIds[0];
+  const seg = segmentStore.visibleSegments.value.find(
+    (item) => item.localId === targetId || item.serverId === targetId,
+  );
+  return seg?.serverId ?? null;
 });
 
 const buttonState = computed(() =>
   resolveMainActionButtonState({
     sessionStatus: props.sessionStatus,
-    dirtyCount: rerenderTargets.value.count,
-    hasReorderDraft: reorderDraft.hasDraft.value,
+    dirtyCount: effectiveDirtyCount.value,
+    hasReorderDraft: false,
     canRandomDraw: randomDrawSegmentId.value !== null,
     canInitialize: false,
     canMutate:
       runtimeState.canMutate.value &&
       !workspaceProcessing.isInteractionLocked.value &&
       projectCapability.canRender.value &&
-      !projectCapability.readOnly.value,
+      !projectCapability.readOnly.value &&
+      !isSubmittingApply.value,
   }),
 );
-const canShowDiscardBubble = computed(
-  () =>
-    buttonState.value.mode === "apply_reorder" &&
-    reorderDraft.hasDraft.value &&
-    !buttonState.value.disabled,
-);
-const discardBubbleVisible = ref(false);
 
-let showDiscardBubbleTimer: ReturnType<typeof setTimeout> | null = null;
-let hideDiscardBubbleTimer: ReturnType<typeof setTimeout> | null = null;
-
-function clearDiscardBubbleTimers() {
-  if (showDiscardBubbleTimer) {
-    clearTimeout(showDiscardBubbleTimer);
-    showDiscardBubbleTimer = null;
-  }
-  if (hideDiscardBubbleTimer) {
-    clearTimeout(hideDiscardBubbleTimer);
-    hideDiscardBubbleTimer = null;
-  }
-}
-
-function hideDiscardBubbleImmediately() {
-  clearDiscardBubbleTimers();
-  discardBubbleVisible.value = false;
-}
-
-function scheduleDiscardBubbleOpen() {
-  if (!canShowDiscardBubble.value) {
+async function handleApplyAndRender() {
+  if (isSubmittingApply.value) {
     return;
   }
-  if (hideDiscardBubbleTimer) {
-    clearTimeout(hideDiscardBubbleTimer);
-    hideDiscardBubbleTimer = null;
-  }
-  if (discardBubbleVisible.value || showDiscardBubbleTimer) {
-    return;
-  }
-  showDiscardBubbleTimer = setTimeout(() => {
-    showDiscardBubbleTimer = null;
-    discardBubbleVisible.value = true;
-  }, 120);
-}
+  isSubmittingApply.value = true;
+  try {
+    const requestBody = segmentStore.buildApplyChangesRequest({
+      triggerRender: true,
+    });
+    const response = await applyChanges(requestBody);
+    segmentStore.reconcileApplyResult(response);
 
-function scheduleDiscardBubbleClose() {
-  if (showDiscardBubbleTimer) {
-    clearTimeout(showDiscardBubbleTimer);
-    showDiscardBubbleTimer = null;
-  }
-  if (!discardBubbleVisible.value || hideDiscardBubbleTimer) {
-    return;
-  }
-  hideDiscardBubbleTimer = setTimeout(() => {
-    hideDiscardBubbleTimer = null;
-    discardBubbleVisible.value = false;
-  }, 220);
-}
-
-watch(
-  canShowDiscardBubble,
-  (nextValue) => {
-    if (!nextValue) {
-      hideDiscardBubbleImmediately();
+    if (response.job) {
+      runtimeState.trackJob(response.job, {
+        initialRendering: false,
+        refreshSessionOnTerminal: true,
+      });
+      const terminal = await runtimeState.waitForJobTerminal(response.job.job_id);
+      await refreshFormalSessionState();
+      if (terminal === "completed" && appliedText.value) {
+        backfillInputDraftFromAppliedText(appliedText.value);
+      }
+    } else {
+      await refreshFormalSessionState();
+      if (appliedText.value) {
+        backfillInputDraftFromAppliedText(appliedText.value);
+      }
     }
-  },
-  { immediate: true },
-);
-
-onBeforeUnmount(() => {
-  clearDiscardBubbleTimers();
-});
-
-const handleStart = async () => {
-  const dirtyIds = rerenderTargets.value.segmentIds;
-  if (dirtyIds.length === 0) return;
-  const result = await queue.run(dirtyIds);
-  if (
-    result?.completedAll &&
-    result.terminalStatus === "completed" &&
-    appliedText.value
-  ) {
-    backfillInputDraftFromAppliedText(appliedText.value);
+  } catch (error) {
+    console.warn("Apply changes render failed", error);
+    ElMessage.error(error instanceof Error ? error.message : "提交生成失败");
+  } finally {
+    isSubmittingApply.value = false;
   }
-};
+}
 
-const handleRandomDraw = async () => {
+async function handleRandomDraw() {
   const segmentId = randomDrawSegmentId.value;
-  if (!segmentId) {
+  if (!segmentId || isSubmittingApply.value) {
     return;
   }
 
+  isSubmittingApply.value = true;
   runtimeState.lockedSegmentIds.value = new Set([segmentId]);
   try {
     const jobResponse = await rerenderSegment(segmentId);
@@ -234,53 +125,26 @@ const handleRandomDraw = async () => {
     ElMessage.error(error instanceof Error ? error.message : "重新抽卡失败");
   } finally {
     runtimeState.lockedSegmentIds.value = new Set();
+    isSubmittingApply.value = false;
   }
-};
+}
 
-const onClick = async () => {
+async function onClick() {
   if (buttonState.value.disabled) {
     return;
   }
-
-  if (buttonState.value.mode === "apply_reorder") {
-    try {
-      await reorderDraft.requestApplyDraft();
-    } catch {
-      return;
-    }
-    return;
-  }
-
-  if (parameterPanel.hasDirty.value) {
-    parameterPanel.triggerFlash();
-    // “不能只起提醒作用”，除了高亮外还要阻止重推理以防用旧参数空跑
-    ElMessage.warning('请先提交或放弃暂存的参数配置');
-    return;
-  }
-
   if (buttonState.value.mode === "random_draw") {
     await handleRandomDraw();
     return;
   }
-
-  await handleStart();
-};
-
-function handleDiscardReorder() {
-  reorderDraft.requestDiscardDraft();
-  hideDiscardBubbleImmediately();
+  await handleApplyAndRender();
 }
 </script>
 
 <template>
-  <div
-    class="relative shrink-0"
-    @mouseenter="scheduleDiscardBubbleOpen"
-    @mouseleave="scheduleDiscardBubbleClose"
-  >
+  <div class="relative shrink-0">
     <button
       :disabled="buttonState.disabled"
-      @click="onClick"
       class="animate-fall flex justify-center items-center gap-2 px-4 h-16 rounded-card font-semibold transition-all duration-300 min-w-[140px] text-center shadow-card"
       :class="{
         'hover-state-layer': buttonState.mode !== 'rerender',
@@ -292,38 +156,9 @@ function handleDiscardReorder() {
           buttonState.mode === 'apply_reorder' && !buttonState.disabled,
         'bg-secondary/50 text-muted-fg cursor-not-allowed': buttonState.disabled,
       }"
+      @click="onClick"
     >
       {{ buttonState.label }}
     </button>
-
-    <transition name="reorder-discard-bubble">
-      <div
-        v-if="canShowDiscardBubble && discardBubbleVisible"
-        class="absolute bottom-full left-1/2 z-20 mb-3 -translate-x-1/2"
-      >
-        <button
-          type="button"
-          class="rounded-card border border-border/70 bg-card/95 px-4 py-2.5 text-xs font-medium text-muted-fg shadow-lg backdrop-blur whitespace-nowrap transition-colors hover:bg-secondary/60 hover:text-foreground"
-          @click="handleDiscardReorder"
-        >
-          放弃重排
-        </button>
-      </div>
-    </transition>
   </div>
 </template>
-
-<style scoped>
-.reorder-discard-bubble-enter-active,
-.reorder-discard-bubble-leave-active {
-  transition:
-    opacity 0.2s cubic-bezier(0.16, 1, 0.3, 1),
-    transform 0.2s cubic-bezier(0.16, 1, 0.3, 1);
-}
-
-.reorder-discard-bubble-enter-from,
-.reorder-discard-bubble-leave-to {
-  opacity: 0;
-  transform: translate(-50%, 12px) scale(0.95);
-}
-</style>

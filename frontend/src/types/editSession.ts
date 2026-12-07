@@ -24,11 +24,39 @@ export interface RuntimeErrorPayload {
   edge_id?: string | null
 }
 
+export type RenderJobPhase =
+  | 'queued'
+  | 'loading_model'
+  | 'preparing_reference'
+  | 'rendering_segments'
+  | 'composing_audio'
+  | 'committing'
+  | 'completed'
+  | 'paused'
+  | 'cancelled'
+  | 'failed'
+
+export type RenderJobProgressMode = 'indeterminate' | 'determinate'
+
+export interface EditHistorySummary {
+  can_undo: boolean
+  can_redo: boolean
+  undo_label?: string | null
+  redo_label?: string | null
+  cursor?: number | null
+  depth: number
+}
+
 export interface RenderJobSummary extends RenderJobCommitMetadata {
   job_id: string
   status: RenderJobStatus
+  phase?: RenderJobPhase
+  progress_mode?: RenderJobProgressMode
   progress: number
   message: string
+  completed_segments?: number
+  total_segments?: number
+  current_segment_id?: string | null
   error_code?: string | null
   runtime_error?: RuntimeErrorPayload | null
 }
@@ -55,6 +83,8 @@ export interface EditSessionSnapshot {
   total_segment_count: number
   total_edge_count?: number
   active_job: RenderJobSummary | null
+  history?: EditHistorySummary
+  preset_resolution_map?: Record<string, Record<string, unknown>>
   default_render_profile_id?: string | null
   default_voice_binding_id?: string | null
   segments: EditableSegment[]
@@ -68,7 +98,8 @@ export interface EditableSegment {
   previous_segment_id: string | null
   next_segment_id: string | null
   segment_kind: 'speech'
-  stem: string
+  text?: string
+  stem?: string
   text_language: string
   terminal_raw?: string
   terminal_closer_suffix?: string
@@ -340,8 +371,13 @@ export interface RenderJobResponse {
   job_id: string
   document_id: string
   status: RenderJobStatus
+  phase?: RenderJobPhase
+  progress_mode?: RenderJobProgressMode
   progress: number
   message: string
+  completed_segments?: number
+  total_segments?: number
+  current_segment_id?: string | null
   error_code?: string | null
   runtime_error?: RuntimeErrorPayload | null
   cancel_requested?: boolean
@@ -358,6 +394,51 @@ export interface RenderJobResponse {
   checkpoint_id?: string | null
   resume_token?: string | null
   updated_at?: string
+}
+
+export interface ApplyDefaultConfigPatch {
+  render_profile?: RenderProfilePatch | null
+  voice_binding?: VoiceBindingPatch | null
+}
+
+export interface ApplySegmentOp {
+  op: 'insert' | 'update' | 'delete'
+  local_id?: string | null
+  after_id?: string | null
+  segment_id?: string | null
+  text?: string | null
+  text_language?: string | null
+  binding?: VoiceBindingPatch | null
+  render_profile?: RenderProfilePatch | null
+  clear_binding_override?: boolean
+  clear_render_profile_override?: boolean
+}
+
+export interface ApplyEdgePatch {
+  left_id: string
+  right_id: string
+  pause_duration_seconds?: number | null
+  boundary_strategy?: string | null
+}
+
+export interface ApplyChangesRequest {
+  base_document_version: number
+  default_config_patch?: ApplyDefaultConfigPatch | null
+  apply_default_to_all?: boolean
+  segment_ops?: ApplySegmentOp[]
+  ordered_ids?: string[] | null
+  edge_patches?: ApplyEdgePatch[]
+  trigger_render?: boolean
+  target_segment_ids?: string[] | null
+  history_label?: string | null
+}
+
+export interface ApplyChangesResponse {
+  document_version: number
+  id_mapping: Record<string, string>
+  job: RenderJobResponse | null
+  snapshot: EditSessionSnapshot | null
+  history: EditHistorySummary
 }
 
 export interface RenderJobAcceptedResponse {
@@ -461,6 +542,7 @@ export interface PlaybackCursor {
 
 export type RenderJobEventType =
   | 'job_state_changed'
+  | 'job_progress'
   | 'segments_initialized'
   | 'segment_completed'
   | 'block_completed'

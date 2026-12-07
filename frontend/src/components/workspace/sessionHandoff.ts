@@ -27,7 +27,8 @@ interface ResolveWorkspaceEntryActionInput {
 
 interface SessionSegmentLike {
   segment_id: string;
-  stem: string;
+  text?: string;
+  stem?: string;
   order_key: number;
   text_language?: string | null;
   terminal_raw?: string;

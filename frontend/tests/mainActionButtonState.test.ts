@@ -133,9 +133,11 @@ describe("resolveMainActionButtonState", () => {
     });
   });
 
-  it("主按钮的待重推理统计应排除删空段草稿", () => {
-    expect(mainActionButtonSource).toContain("lightEdit.rerenderSegmentIds.value");
-    expect(mainActionButtonSource).not.toContain("dirtyTextSegmentIds: lightEdit.dirtySegmentIds.value");
+  it("主按钮接入 SegmentStore 与 applyChanges 单步同步", () => {
+    expect(mainActionButtonSource).toContain("useSegmentStore");
+    expect(mainActionButtonSource).toContain("buildApplyChangesRequest");
+    expect(mainActionButtonSource).toContain("reconcileApplyResult");
+    expect(mainActionButtonSource).not.toContain("请先提交或放弃暂存的参数配置");
   });
 
   it("主按钮应从单段选择解析重新抽卡目标，并用独立处理路径触发", () => {

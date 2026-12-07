@@ -36,7 +36,7 @@ const layoutTypesSource = readFileSync(
 const workspaceEditorHostSource = readFileSync(
   resolve(
     dirname(fileURLToPath(import.meta.url)),
-    "../src/components/workspace/WorkspaceEditorHost.vue",
+    "../src/components/workspace/WorkspaceCompositionSandbox.vue",
   ),
   "utf8",
 );

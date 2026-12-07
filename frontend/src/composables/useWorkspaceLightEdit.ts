@@ -1,19 +1,23 @@
 import { ref, computed } from "vue";
-import type { WorkspaceSegmentTextDraft } from "@/components/workspace/workspace-editor/terminalRegionModel";
 
-const draftTextBySegmentId = ref<Map<string, WorkspaceSegmentTextDraft>>(new Map());
+export interface SimpleSegmentTextDraft {
+  segmentId: string;
+  text: string;
+}
+
+const draftTextBySegmentId = ref<Map<string, SimpleSegmentTextDraft>>(new Map());
 const dirtySegmentIds = ref<Set<string>>(new Set());
 
 export function useWorkspaceLightEdit() {
   const replaceAllDrafts = (
-    drafts: Record<string, WorkspaceSegmentTextDraft> | Map<string, WorkspaceSegmentTextDraft>,
+    drafts: Record<string, SimpleSegmentTextDraft> | Map<string, SimpleSegmentTextDraft>,
   ) => {
     const nextDrafts = drafts instanceof Map ? new Map(drafts) : new Map(Object.entries(drafts));
     draftTextBySegmentId.value = nextDrafts;
     dirtySegmentIds.value = new Set(nextDrafts.keys());
   };
 
-  const setDraft = (segId: string, draft: WorkspaceSegmentTextDraft) => {
+  const setDraft = (segId: string, draft: SimpleSegmentTextDraft) => {
     const nextDrafts = new Map(draftTextBySegmentId.value);
     nextDrafts.set(segId, draft);
     replaceAllDrafts(nextDrafts);
@@ -29,7 +33,7 @@ export function useWorkspaceLightEdit() {
     replaceAllDrafts({});
   };
 
-  const getDraft = (segId: string): WorkspaceSegmentTextDraft | undefined => {
+  const getDraft = (segId: string): SimpleSegmentTextDraft | undefined => {
     return draftTextBySegmentId.value.get(segId);
   };
 
@@ -37,14 +41,14 @@ export function useWorkspaceLightEdit() {
     return dirtySegmentIds.value.has(segId);
   };
 
-  const exportSegmentTextDrafts = (): Record<string, WorkspaceSegmentTextDraft> => {
+  const exportSegmentTextDrafts = (): Record<string, SimpleSegmentTextDraft> => {
     return Object.fromEntries(
       Array.from(draftTextBySegmentId.value.entries()).map(([segId, draft]) => [segId, { ...draft }]),
     );
   };
 
   const restoreSegmentTextDrafts = (
-    drafts: Record<string, WorkspaceSegmentTextDraft> | Map<string, WorkspaceSegmentTextDraft> | null | undefined,
+    drafts: Record<string, SimpleSegmentTextDraft> | Map<string, SimpleSegmentTextDraft> | null | undefined,
   ): void => {
     if (!drafts) {
       replaceAllDrafts({});
@@ -60,7 +64,7 @@ export function useWorkspaceLightEdit() {
       () =>
         new Set(
           Array.from(draftTextBySegmentId.value.entries())
-            .filter(([, draft]) => draft.stem.length > 0)
+            .filter(([, draft]) => draft.text.trim().length > 0)
             .map(([segmentId]) => segmentId),
         ),
     ),

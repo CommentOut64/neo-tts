@@ -428,22 +428,26 @@ describe("workspace editor host layout mode helpers", () => {
     });
   });
 
-  it("展示态右键删段确认框会关闭 body 滚动条补偿，避免右侧留白", () => {
-    expect(workspaceEditorHostSource).toContain("lockScroll: false");
+  it("删段弹窗已收敛为 segmentDeletion 并关闭 body 滚动条补偿", () => {
+    const segmentDeletionSource = readFileSync(
+      resolve(
+        dirname(fileURLToPath(import.meta.url)),
+        "../src/components/workspace/segmentDeletion.ts",
+      ),
+      "utf8",
+    );
+    expect(segmentDeletionSource).toContain("lockScroll: false");
   });
 
-  it("会话正文默认以列表式打开", () => {
+  it("会话正文默认以列表式打开，先列表再组合", () => {
     expect(workspaceEditorHostSource).toContain(
       'const layoutMode = ref<WorkspaceEditorLayoutMode>("list");',
     );
-  });
-
-  it("布局切换按钮顺序应为列表式在前，组合式在后", () => {
     const listButtonIndex = workspaceEditorHostSource.indexOf(
-      '@click="requestNextLayoutMode(\'list\')"',
+      "@click=\"switchLayoutMode('list')\"",
     );
     const compositionButtonIndex = workspaceEditorHostSource.indexOf(
-      '@click="requestNextLayoutMode(\'composition\')"',
+      "@click=\"switchLayoutMode('composition')\"",
     );
 
     expect(listButtonIndex).toBeGreaterThan(-1);
@@ -451,175 +455,49 @@ describe("workspace editor host layout mode helpers", () => {
     expect(listButtonIndex).toBeLessThan(compositionButtonIndex);
   });
 
-  it("不再提供转到文本输入页继续编辑按钮", () => {
+  it("S5-3 不再包含终端标点胶囊提示，且正文区顶部展示撤销/重做与结束会话入口", () => {
+    expect(workspaceEditorHostSource).not.toContain("EditorSelectionHintBubble");
+    expect(workspaceEditorHostSource).not.toContain("句末标点不可修改");
     expect(workspaceEditorHostSource).not.toContain("转到文本输入页继续编辑");
-  });
-
-  it("不会再把 workspace working_text 实时回写到输入页", () => {
     expect(workspaceEditorHostSource).not.toContain("syncFromWorkspaceDraft");
-    expect(workspaceEditorHostSource).not.toContain("syncInputDraftToSessionText");
-  });
-
-  it("会在宿主层接入 Editor 内句尾保护提示气泡", () => {
-    expect(workspaceEditorHostSource).toContain("EditorSelectionHintBubble");
-    expect(workspaceEditorHostSource).toContain("showEditorSelectionHint");
-    expect(workspaceEditorHostSource).toContain("句末标点不可修改");
-  });
-
-  it("句尾保护提示气泡应提供渐入渐出过渡，避免显隐过于突兀", () => {
-    expect(editorSelectionHintBubbleSource).toContain('<Transition name="editor-selection-hint">');
-    expect(editorSelectionHintBubbleSource).toContain(".editor-selection-hint-enter-active");
-    expect(editorSelectionHintBubbleSource).toContain(".editor-selection-hint-leave-active");
-    expect(editorSelectionHintBubbleSource).toContain("opacity:");
-  });
-
-  it("正文区顶部入口应改成结束会话，而不是继续暴露清空会话语义", () => {
+    expect(workspaceEditorHostSource).toContain("data-undo-btn");
+    expect(workspaceEditorHostSource).toContain("data-redo-btn");
     expect(workspaceEditorHostSource).toContain("结束会话");
     expect(workspaceEditorHostSource).not.toContain("清空会话");
   });
 
-  it("停顿节点模板不再通过 align-middle 或 leading-none 做基线补偿", () => {
+  it("停顿节点模板不再通过 align-middle 或 leading-none 做基线补偿并透传 layoutMode", () => {
     expect(pauseBoundaryNodeViewSource).not.toContain("align-middle");
     expect(pauseBoundaryNodeViewSource).not.toContain("leading-none");
-  });
-
-  it("停顿节点会把 layoutMode 透传到 DOM", () => {
     expect(pauseBoundaryNodeViewSource).toContain(":data-layout-mode=");
   });
 
-  it("宿主层固定停顿节点当前高度，并把字号恢复到 11px", () => {
-    expect(workspaceEditorHostSource).toContain("[data-pause-boundary] button");
-    expect(workspaceEditorHostSource).toContain(
-      "font-size: 11px;",
+  it("纯 Vue List 主编辑器包含拖拽手柄、停顿胶囊与增删拆合入口", () => {
+    const workspaceListEditorSource = readFileSync(
+      resolve(
+        dirname(fileURLToPath(import.meta.url)),
+        "../src/components/workspace/WorkspaceListEditor.vue",
+      ),
+      "utf8",
     );
-    expect(workspaceEditorHostSource).toContain(
-      "line-height: normal;",
-    );
-    expect(workspaceEditorHostSource).toContain(
-      "height: 19.62px;",
-    );
-    expect(workspaceEditorHostSource).toContain(
-      "vertical-align: baseline;",
-    );
-  });
-
-  it("宿主层不再依赖旧 widget handle 和 paragraph padding-left 维持列表式 gutter", () => {
-    expect(workspaceEditorHostSource).not.toContain(
-      "editor.storage.listReorderHandleDecoration.state",
-    );
-    expect(workspaceEditorHostSource).not.toContain("padding-left: 38px;");
-    expect(workspaceEditorHostSource).toContain("segment-block-gutter");
-    expect(workspaceEditorHostSource).toContain("segment-block-content");
-    expect(workspaceEditorHostModelSource).toContain(
-      "[data-segment-block-handle]",
-    );
-    expect(workspaceEditorHostModelSource).not.toContain(
-      "[data-segment-handle-for]",
-    );
-  });
-
-  it("编辑态可隐藏 gutter 内容，但结构列宽必须保留", () => {
-    expect(workspaceEditorHostSource).toContain("segment-block-gutter");
-    expect(workspaceEditorHostSource).toMatch(
-      /segment-block-gutter[\s\S]*(width|min-width):/,
-    );
-    expect(workspaceEditorHostSource).toContain("showReorderHandle: canStartFreshReorder.value");
-    expect(workspaceEditorHostSource).toMatch(
-      /segment-line-editing[\s\S]*segment-reorder-line-number[\s\S]*opacity:\s*0/,
-    );
-  });
-
-  it("禁用重排时只隐藏 grip，不隐藏行序号", () => {
-    expect(workspaceEditorHostSource).toContain(
-      '.segment-reorder-handle[data-visible="false"] .segment-reorder-grip',
-    );
-    expect(workspaceEditorHostSource).not.toContain(
-      '.segment-reorder-handle[data-visible="false"] .segment-reorder-line-number',
-    );
-  });
-
-  it("编辑态全删时会先恢复段块，再提示至少保留一段", () => {
-    const patchIndex = workspaceEditorHostSource.indexOf(
-      "const patchedDoc = patchEditorDocForRestoredSegments(",
-    );
-    const setContentIndex = workspaceEditorHostSource.indexOf(
-      "editor.commands.setContent(patchedDoc);",
-    );
-    const warningIndex = workspaceEditorHostSource.indexOf(
-      'ElMessage.warning("至少保留一段");',
+    const contextMenuSource = readFileSync(
+      resolve(
+        dirname(fileURLToPath(import.meta.url)),
+        "../src/components/workspace/SegmentContextMenu.vue",
+      ),
+      "utf8",
     );
 
-    expect(patchIndex).toBeGreaterThan(-1);
-    expect(setContentIndex).toBeGreaterThan(-1);
-    expect(warningIndex).toBeGreaterThan(-1);
-    expect(patchIndex).toBeLessThan(warningIndex);
-    expect(setContentIndex).toBeLessThan(warningIndex);
-  });
-
-  it("宿主层待重推理统计应排除删空段草稿，避免编辑中误亮重推理", () => {
-    expect(workspaceEditorHostSource).toContain("lightEdit.rerenderSegmentIds.value");
-    expect(workspaceEditorHostSource).not.toContain(
-      "dirtyTextSegmentIds: lightEdit.dirtySegmentIds.value",
-    );
-  });
-
-  it("列表式左侧强调线改为装饰层绘制，避免 border-left 挤压正文布局", () => {
-    expect(workspaceEditorHostSource).toMatch(
-      /:deep\(\.ProseMirror \.segment-block\)::before/,
-    );
-    expect(workspaceEditorHostSource).toContain(
-      "--segment-block-accent-width: 3px;",
-    );
-    expect(workspaceEditorHostSource).toContain(
-      "--segment-block-accent-color: color-mix(in srgb, var(--color-accent) 58%, transparent);",
-    );
-    expect(workspaceEditorHostSource).not.toContain(
-      "border-left: 3px solid var(--color-warning);",
-    );
-    expect(workspaceEditorHostSource).not.toContain("border-left-color:");
-  });
-
-  it("结构编辑守卫在单段时允许插入/拆分但禁止删段，且草稿未落盘时阻断", () => {
-    const fn = (
-      workspaceEditorHostModel as typeof workspaceEditorHostModel & {
-        resolveSegmentStructuralMutationGuard?: (input: {
-          segmentCount: number;
-          requireMultipleSegments?: boolean;
-          canMutate: boolean;
-          isInteractionLocked: boolean;
-          hasTextDraft: boolean;
-          hasParameterDraft: boolean;
-          hasPendingRerender: boolean;
-          hasReorderDraft: boolean;
-        }) => unknown;
-      }
-    ).resolveSegmentStructuralMutationGuard;
-
-    expect(
-      fn?.({
-        segmentCount: 1,
-        requireMultipleSegments: false,
-        canMutate: true,
-        isInteractionLocked: false,
-        hasTextDraft: false,
-        hasParameterDraft: false,
-        hasPendingRerender: false,
-        hasReorderDraft: false,
-      }),
-    ).toEqual({ allowed: true, reason: null });
-
-    expect(
-      fn?.({
-        segmentCount: 1,
-        requireMultipleSegments: true,
-        canMutate: true,
-        isInteractionLocked: false,
-        hasTextDraft: false,
-        hasParameterDraft: false,
-        hasPendingRerender: false,
-        hasReorderDraft: false,
-      }),
-    ).toEqual({ allowed: false, reason: "至少保留一段" });
+    expect(workspaceListEditorSource).toContain("data-segment-block-handle");
+    expect(workspaceListEditorSource).toContain("data-pause-boundary");
+    expect(workspaceListEditorSource).toContain("+ 添加新段");
+    expect(workspaceListEditorSource).toContain("拖拽调整段顺序");
+    expect(contextMenuSource).toContain("在上方插入段");
+    expect(contextMenuSource).toContain("在下方插入段");
+    expect(contextMenuSource).toContain("拆分此段");
+    expect(contextMenuSource).toContain("与上一段合并");
+    expect(contextMenuSource).toContain("与下一段合并");
+    expect(contextMenuSource).toContain("删除此段");
   });
 
   it("suggestSplitSegmentTexts 优先按中点附近标点拆分，无标点时居中拆分", () => {
@@ -631,34 +509,6 @@ describe("workspace editor host layout mode helpers", () => {
 
     expect(fn?.("第一句来了，第二句继续。")).toEqual(["第一句来了，", "第二句继续。"]);
     expect(fn?.("春风吹拂山野")).toEqual(["春风吹", "拂山野"]);
-  });
-
-  it("右键菜单与拖拽手柄具备插入/拆分/合并入口与可见悬停提示", () => {
-    const contextMenuSource = readFileSync(
-      resolve(
-        dirname(fileURLToPath(import.meta.url)),
-        "../src/components/workspace/SegmentContextMenu.vue",
-      ),
-      "utf8",
-    );
-    const nodeViewSource = readFileSync(
-      resolve(
-        dirname(fileURLToPath(import.meta.url)),
-        "../src/components/workspace/workspace-editor/list/SegmentBlockNodeView.vue",
-      ),
-      "utf8",
-    );
-
-    expect(contextMenuSource).toContain("在上方插入段");
-    expect(contextMenuSource).toContain("在下方插入段");
-    expect(contextMenuSource).toContain("拆分此段");
-    expect(contextMenuSource).toContain("与上一段合并");
-    expect(contextMenuSource).toContain("与下一段合并");
-    expect(contextMenuSource).toContain("删除此段");
-    expect(nodeViewSource).toContain("拖拽调整段顺序");
-    expect(workspaceEditorHostSource).toContain(
-      ".segment-block:hover .segment-reorder-handle[data-visible=\"true\"] .segment-reorder-grip",
-    );
   });
 
 });

@@ -3,6 +3,7 @@ import { ElMessage } from "element-plus";
 import { getModelCatalogTree } from "@/api/modelCatalog";
 
 import {
+  applyChanges,
   commitSegmentRenderProfile,
   commitSegmentRenderProfileBatch,
   commitSegmentVoiceBinding,
@@ -23,6 +24,7 @@ import {
   useSegmentSelection,
   type SelectionSnapshot,
 } from "@/composables/useSegmentSelection";
+import { useSegmentStore } from "@/composables/useSegmentStore";
 import { useWorkspaceLightEdit } from "@/composables/useWorkspaceLightEdit";
 import { useWorkspaceProcessing } from "@/composables/useWorkspaceProcessing";
 import { createParameterPatchQueue } from "@/components/workspace/parameter-panel/submitParameterPatchQueue";
@@ -74,6 +76,8 @@ const lastStableResolvedValues = ref<ResolvedParameterPanelValues | null>(null);
 const availableVoices = ref<VoiceProfile[]>([]);
 const referenceSourceIntent = ref<"preset" | "custom" | null>(null);
 let voiceSelectionEpoch = 0;
+let edgeSyncDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+const EDGE_PAUSE_DEBOUNCE_MS = 300;
 
 type ParameterPanelResolvedStatus = "ready" | "resolving" | "unresolved";
 type ReferenceFieldKey =
@@ -211,6 +215,7 @@ export function useParameterPanel() {
   const lightEdit = useWorkspaceLightEdit();
   const workspaceProcessing = useWorkspaceProcessing();
   const selection = useSegmentSelection();
+  const segmentStore = useSegmentStore();
   const queue = createParameterPatchQueue();
 
   const desiredScopeContext = computed(() =>
@@ -301,16 +306,48 @@ export function useParameterPanel() {
 
   const displayValues = computed<ResolvedParameterPanelValues>(() => {
     const base = resolvedValues.value;
+    const storeSeg =
+      scopeContext.value.scope === "segment" && scopeContext.value.segmentIds[0]
+        ? segmentStore.segments.value.find(
+            (item) =>
+              item.localId === scopeContext.value.segmentIds[0] ||
+              item.serverId === scopeContext.value.segmentIds[0],
+          ) ?? null
+        : null;
+    const storeProfilePatch =
+      scopeContext.value.scope === "session"
+        ? segmentStore.projectDefaults.value.renderProfilePatch
+        : storeSeg?.renderProfileOverride ?? {};
+    const storeBindingPatch =
+      scopeContext.value.scope === "session"
+        ? segmentStore.projectDefaults.value.voiceBindingPatch
+        : storeSeg?.bindingOverride ?? {};
+    const storeEdge =
+      scopeContext.value.scope === "edge" && scopeContext.value.edgeId
+        ? segmentStore.edges.value.find(
+            (item) =>
+              item.edgeId === scopeContext.value.edgeId ||
+              `edge:${item.leftLocalId}->${item.rightLocalId}` === scopeContext.value.edgeId,
+          ) ?? null
+        : null;
+
     const displayBinding = {
       ...base.voiceBinding,
+      ...storeBindingPatch,
       ...draftPatch.value.voiceBinding,
     };
     const displayProfile = {
-      speed: draftPatch.value.renderProfile.speed ?? base.renderProfile.speed,
-      top_k: draftPatch.value.renderProfile.top_k ?? base.renderProfile.top_k,
-      top_p: draftPatch.value.renderProfile.top_p ?? base.renderProfile.top_p,
-      temperature: draftPatch.value.renderProfile.temperature ?? base.renderProfile.temperature,
-      noise_scale: draftPatch.value.renderProfile.noise_scale ?? base.renderProfile.noise_scale,
+      speed: draftPatch.value.renderProfile.speed ?? storeProfilePatch.speed ?? base.renderProfile.speed,
+      top_k: draftPatch.value.renderProfile.top_k ?? storeProfilePatch.top_k ?? base.renderProfile.top_k,
+      top_p: draftPatch.value.renderProfile.top_p ?? storeProfilePatch.top_p ?? base.renderProfile.top_p,
+      temperature:
+        draftPatch.value.renderProfile.temperature ??
+        storeProfilePatch.temperature ??
+        base.renderProfile.temperature,
+      noise_scale:
+        draftPatch.value.renderProfile.noise_scale ??
+        storeProfilePatch.noise_scale ??
+        base.renderProfile.noise_scale,
     };
 
     return {
@@ -329,13 +366,24 @@ export function useParameterPanel() {
       edge: base.edge
         ? {
             pause_duration_seconds:
-              draftPatch.value.edge?.pause_duration_seconds ?? base.edge.pause_duration_seconds,
+              draftPatch.value.edge?.pause_duration_seconds ??
+              storeEdge?.pauseDurationSeconds ??
+              base.edge.pause_duration_seconds,
             boundary_strategy:
-              draftPatch.value.edge?.boundary_strategy ?? base.edge.boundary_strategy,
+              draftPatch.value.edge?.boundary_strategy ??
+              storeEdge?.boundaryStrategy ??
+              base.edge.boundary_strategy,
             boundary_strategy_locked: base.edge.boundary_strategy_locked,
             effective_boundary_strategy: base.edge.effective_boundary_strategy,
           }
-        : null,
+        : storeEdge
+          ? {
+              pause_duration_seconds: storeEdge.pauseDurationSeconds,
+              boundary_strategy: storeEdge.boundaryStrategy,
+              boundary_strategy_locked: storeEdge.boundaryStrategyLocked,
+              effective_boundary_strategy: storeEdge.effectiveBoundaryStrategy,
+            }
+          : null,
     };
   });
 
@@ -359,17 +407,13 @@ export function useParameterPanel() {
         return;
       }
 
-      if (!hasDirty.value) {
-        scopeContext.value = cloneScopeContext(nextScope);
-        syncAcceptedSelection();
-        return;
-      }
-
-      if (!pendingDraftContinuation.value) {
-        pendingScopeContext.value = null;
-        pendingSelectionSnapshot.value = null;
-        confirmVisible.value = false;
-      }
+      // S5-3 单步提交与多段自由切换：切换作用域绝不弹确认拦截
+      clearDraftState();
+      scopeContext.value = cloneScopeContext(nextScope);
+      pendingScopeContext.value = null;
+      pendingSelectionSnapshot.value = null;
+      confirmVisible.value = false;
+      syncAcceptedSelection();
     },
     { deep: true, immediate: true },
   );
@@ -411,6 +455,17 @@ export function useParameterPanel() {
     } else {
       markDirty(fieldKey);
     }
+
+    if (scopeContext.value.scope === "session") {
+      segmentStore.setProjectDefaults({ renderProfile: { [key]: value } });
+    } else if (
+      scopeContext.value.scope === "segment" ||
+      scopeContext.value.scope === "batch"
+    ) {
+      for (const segId of scopeContext.value.segmentIds) {
+        segmentStore.setSegmentRenderProfileOverride(segId, { [key]: value });
+      }
+    }
   }
 
   function updateVoiceBindingField<K extends keyof VoiceBindingPatch>(
@@ -438,6 +493,17 @@ export function useParameterPanel() {
       clearDirty(fieldKey);
     } else {
       markDirty(fieldKey);
+    }
+
+    if (scopeContext.value.scope === "session") {
+      segmentStore.setProjectDefaults({ voiceBinding: { [key]: value } });
+    } else if (
+      scopeContext.value.scope === "segment" ||
+      scopeContext.value.scope === "batch"
+    ) {
+      for (const segId of scopeContext.value.segmentIds) {
+        segmentStore.setSegmentBindingOverride(segId, { [key]: value });
+      }
     }
   }
 
@@ -483,6 +549,18 @@ export function useParameterPanel() {
     }
     draftPatch.value = { ...draftPatch.value, voiceBinding: nextBinding };
     dirtyFieldSet.value = nextDirty;
+    if (Object.keys(nextBinding).length > 0) {
+      if (scopeContext.value.scope === "session") {
+        segmentStore.setProjectDefaults({ voiceBinding: nextBinding });
+      } else if (
+        scopeContext.value.scope === "segment" ||
+        scopeContext.value.scope === "batch"
+      ) {
+        for (const segId of scopeContext.value.segmentIds) {
+          segmentStore.setSegmentBindingOverride(segId, nextBinding);
+        }
+      }
+    }
     // Preserve an explicitly selected custom triple when its binding key changes.
     const mixedReference = [currentReference.source, currentReference.reference_audio_path,
       currentReference.reference_text, currentReference.reference_language].some(isMixedValue);
@@ -696,10 +774,100 @@ export function useParameterPanel() {
     } else {
       markDirty(fieldKey);
     }
+
+    const activeEdgeId = scopeContext.value.edgeId;
+    if (scopeContext.value.scope === "edge" && activeEdgeId) {
+      const targetEdge = segmentStore.edges.value.find(
+        (item) =>
+          item.edgeId === activeEdgeId ||
+          `edge:${item.leftLocalId}->${item.rightLocalId}` === activeEdgeId,
+      );
+      if (targetEdge) {
+        if (key === "pause_duration_seconds" && typeof value === "number") {
+          segmentStore.setEdgePause(targetEdge.leftLocalId, targetEdge.rightLocalId, value);
+        } else if (key === "boundary_strategy" && typeof value === "string") {
+          segmentStore.setEdgeBoundaryStrategy(
+            targetEdge.leftLocalId,
+            targetEdge.rightLocalId,
+            value,
+          );
+        }
+        const leftSeg = segmentStore.segments.value.find(
+          (item) => item.localId === targetEdge.leftLocalId,
+        );
+        const rightSeg = segmentStore.segments.value.find(
+          (item) => item.localId === targetEdge.rightLocalId,
+        );
+        const leftId = leftSeg?.serverId ?? targetEdge.leftLocalId;
+        const rightId = rightSeg?.serverId ?? targetEdge.rightLocalId;
+
+        if (edgeSyncDebounceTimer) {
+          clearTimeout(edgeSyncDebounceTimer);
+        }
+        const capturedPatch: EdgeUpdateBody = { ...nextEdge };
+        const capturedSummary = buildEdgeSummary();
+        edgeSyncDebounceTimer = setTimeout(async () => {
+          edgeSyncDebounceTimer = null;
+          if (!runtimeState.canMutate.value || workspaceProcessing.isInteractionLocked.value) {
+            return;
+          }
+          try {
+            const response = await applyChanges({
+              base_document_version: Math.max(1, segmentStore.baseDocumentVersion.value),
+              edge_patches: [
+                {
+                  left_id: leftId,
+                  right_id: rightId,
+                  ...(capturedPatch.pause_duration_seconds != null
+                    ? { pause_duration_seconds: capturedPatch.pause_duration_seconds }
+                    : {}),
+                  ...(capturedPatch.boundary_strategy != null
+                    ? { boundary_strategy: capturedPatch.boundary_strategy }
+                    : {}),
+                },
+              ],
+              trigger_render: true,
+              history_label: capturedSummary,
+            });
+            segmentStore.baseDocumentVersion.value = response.document_version;
+            segmentStore.backendHistory.value = response.history;
+            targetEdge.dirty = false;
+            targetEdge.originalPauseDurationSeconds = targetEdge.pauseDurationSeconds;
+            targetEdge.originalBoundaryStrategy = targetEdge.boundaryStrategy;
+            clearDirtyStateAfterEdgeSync();
+            if (response.job) {
+              runtimeState.trackJob(response.job, {
+                initialRendering: false,
+                refreshSessionOnTerminal: false,
+              });
+              await runtimeState.waitForJobTerminal(response.job.job_id);
+              await editSession.refreshTimeline();
+            } else if (response.snapshot) {
+              await editSession.refreshTimeline();
+            }
+          } catch (error) {
+            console.warn("Edge pause auto sync failed", error);
+          }
+        }, EDGE_PAUSE_DEBOUNCE_MS);
+      }
+    }
+  }
+
+  function clearDirtyStateAfterEdgeSync() {
+    draftPatch.value = {
+      ...draftPatch.value,
+      edge: {},
+    };
+    clearDirty("edge.pause_duration_seconds");
+    clearDirty("edge.boundary_strategy");
   }
 
   function discardDraft() {
     clearDraftState();
+    segmentStore.projectDefaults.value.renderProfilePatch = {};
+    segmentStore.projectDefaults.value.voiceBindingPatch = {};
+    segmentStore.projectDefaults.value.applyDefaultToAll = false;
+    segmentStore.projectDefaults.value.dirty = false;
   }
 
   function restoreDraftPatch(rawPatch: unknown) {

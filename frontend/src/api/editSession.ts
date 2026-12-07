@@ -25,6 +25,8 @@ import type {
   SegmentBatchVoiceBindingPatchBody,
   EdgeUpdateBody,
   ReorderSegmentsBody,
+  ApplyChangesRequest,
+  ApplyChangesResponse,
   ExportRequestBody,
   ExportJobResponse,
   ExportJobAcceptedResponse,
@@ -340,6 +342,26 @@ export async function commitEdgeConfig(
   return data
 }
 
+export async function applyChanges(
+  body: ApplyChangesRequest,
+): Promise<ApplyChangesResponse> {
+  const { data } = await axios.post<ApplyChangesResponse>(
+    '/v1/edit-session/apply-changes',
+    body,
+  )
+  return data
+}
+
+export async function undoEditSession(): Promise<EditSessionSnapshot> {
+  const { data } = await axios.post<EditSessionSnapshot>('/v1/edit-session/undo')
+  return data
+}
+
+export async function redoEditSession(): Promise<EditSessionSnapshot> {
+  const { data } = await axios.post<EditSessionSnapshot>('/v1/edit-session/redo')
+  return data
+}
+
 export interface RenderJobEventHandlers {
   onEvent?: (type: RenderJobEventType, payload: any) => void
   onError?: (err: Event) => void
@@ -354,6 +376,7 @@ export function subscribeRenderJobEvents(jobId: string, handlers: RenderJobEvent
 
   const eventTypes: RenderJobEventType[] = [
     'job_state_changed',
+    'job_progress',
     'segments_initialized',
     'segment_completed',
     'block_completed',

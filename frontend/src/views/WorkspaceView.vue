@@ -30,15 +30,16 @@ import { resolveInitializeReferenceAudioPath } from '@/utils/referenceAudioSelec
 import { useParameterPanel } from '@/composables/useParameterPanel'
 import { useWorkspaceDialogState } from '@/composables/useWorkspaceDialogState'
 import ExportDialog from '@/components/workspace/ExportDialog.vue'
-import ParameterDraftConfirm from '@/components/workspace/ParameterDraftConfirm.vue'
 import { resolveWorkspaceEntryAction } from '@/components/workspace/sessionHandoff'
 import { createRebuildPromptGate } from '@/components/workspace/rebuildPromptGate'
 import { buildTextLanguageResolutionDialogModel } from '@/utils/textLanguageResolution'
 import ReadOnlyCapabilityBanner from '@/components/project/ReadOnlyCapabilityBanner.vue'
 import { useProjectController } from '@/composables/useProjectController'
+import { useSegmentStore } from '@/composables/useSegmentStore'
 import { useWorkspaceDraftPersistence } from '@/composables/useWorkspaceDraftPersistence'
 import { useWorkspaceLightEdit } from '@/composables/useWorkspaceLightEdit'
 import { useWorkspaceReorderDraft } from '@/composables/useWorkspaceReorderDraft'
+import { buildSegmentDisplayText } from '@/utils/segmentTextDisplay'
 import type { ProjectPayload } from '@/types/projects'
 
 const route = useRoute()
@@ -80,6 +81,7 @@ watch(lastRuntimeError, (runtimeErr) => {
   }
 })
 const parameterPanel = useParameterPanel()
+const segmentStore = useSegmentStore()
 const workspaceDraftPersistence = useWorkspaceDraftPersistence()
 const lightEdit = useWorkspaceLightEdit()
 const reorderDraft = useWorkspaceReorderDraft()
@@ -100,9 +102,7 @@ const workspaceEntryAction = computed(() =>
     suppressRebuildPrompt: suppressRebuildPrompt.value,
   }),
 )
-const handoffConfirmVisible = ref(false)
 const promptedRebuildRevision = ref<number | null>(null)
-let pendingGuardedAction: (() => Promise<void>) | null = null
 const rebuildPromptGate = createRebuildPromptGate()
 const rebuildConfirmVisible = ref(false)
 const rebuildExplicitHandoff = ref(false)
@@ -116,8 +116,6 @@ function invalidateRebuildPrompt() {
   rebuildPromptGate.invalidate()
   rebuildTicket = null
   rebuildConfirmVisible.value = false
-  pendingGuardedAction = null
-  handoffConfirmVisible.value = false
 }
 
 interface WorkspaceInitParams {
@@ -308,7 +306,7 @@ function buildProjectPayload(): ProjectPayload {
     inputRevision: draftRevision.value,
     parameterPatch: parameterPanel.draftPatch.value as Record<string, unknown>,
     stagedOrder: reorderDraft.stagedOrder.value,
-    segmentTextDrafts: lightEdit.exportSegmentTextDrafts(),
+    segmentDiff: segmentStore.documentId.value === documentId ? segmentStore.exportDraftDiff() : null,
     inputDraft: {
       text: text.value,
       draftRevision: draftRevision.value,
@@ -358,13 +356,7 @@ function buildProjectPayload(): ProjectPayload {
         segment_id: segment.segment_id,
         position,
         group_id: segment.group_id,
-        text: {
-          stem: segment.stem,
-          terminal_raw: segment.terminal_raw ?? "",
-          terminal_closer_suffix: segment.terminal_closer_suffix ?? "",
-          terminal_source: segment.terminal_source ?? "synthetic",
-          text_language: segment.text_language,
-        },
+        text: segment.text ?? buildSegmentDisplayText(segment),
         binding: voiceBindings.value.find((binding) => binding.voice_binding_id === segment.voice_binding_id) ?? {},
         parameters: segment.inference_override,
         status: {
@@ -445,7 +437,7 @@ async function restoreProjectIntoWorkspace(
   }
   const hadLocalTextInput = text.value.trim().length > 0 && draftRevision.value > 0
   const hadLocalParameterDraft = parameterPanel.hasDirty.value
-  const hadLocalLightEditDraft = lightEdit.dirtyCount.value > 0
+  const hadLocalLightEditDraft = lightEdit.dirtyCount.value > 0 || segmentStore.hasPendingChanges.value
   const hadLocalReorderDraft = reorderDraft.hasDraft.value
   const rawDraft = project && typeof project.draft_payload === "object"
     ? project.draft_payload
@@ -488,11 +480,8 @@ async function restoreProjectIntoWorkspace(
       if (!hadLocalParameterDraft) {
         parameterPanel.restoreDraftPatch(restoredEnvelope.parameterPatch)
       }
-      if (!hadLocalLightEditDraft) {
-        const compatibleSegmentDrafts = Object.fromEntries(
-          Object.entries(restoredEnvelope.segmentTextDrafts).filter(([segId]) => segmentIdSet.has(segId)),
-        )
-        lightEdit.restoreSegmentTextDrafts(compatibleSegmentDrafts)
+      if (!hadLocalLightEditDraft && restoredEnvelope.segmentDiff) {
+        segmentStore.restoreDraftDiff(restoredEnvelope.segmentDiff)
       }
       if (!hadLocalReorderDraft && Array.isArray(restoredEnvelope.stagedOrder)) {
         const staged = restoredEnvelope.stagedOrder
@@ -535,6 +524,8 @@ watch(
     () => parameterPanel.draftPatch.value,
     () => lightEdit.draftTextBySegmentId.value,
     () => reorderDraft.stagedOrder.value,
+    () => segmentStore.hasPendingChanges.value,
+    () => segmentStore.undoDepth.value,
     sessionStatus,
   ],
   () => {
@@ -800,42 +791,7 @@ watch(
 )
 
 async function requestParameterDraftResolution(action: () => Promise<void>) {
-  if (pendingGuardedAction) return
-  if (!parameterPanel.hasDirty.value) {
-    await action()
-    return
-  }
-
-  pendingGuardedAction = action
-  handoffConfirmVisible.value = true
-}
-
-function clearPendingGuardedAction() {
-  pendingGuardedAction = null
-  handoffConfirmVisible.value = false
-}
-
-function cancelParameterDraftResolution() {
-  clearPendingGuardedAction()
-  invalidateRebuildPrompt()
-}
-
-async function runPendingGuardedAction() {
-  const action = pendingGuardedAction
-  clearPendingGuardedAction()
-  if (action) {
-    await action()
-  }
-}
-
-async function handleDiscardDraftAndContinue() {
-  parameterPanel.discardDraft()
-  await runPendingGuardedAction()
-}
-
-async function handleSubmitDraftAndContinue() {
-  await parameterPanel.submitDraft()
-  await runPendingGuardedAction()
+  await action()
 }
 
 const handleInit = async () => {
@@ -955,7 +911,6 @@ async function promptWorkspaceRebuild(
   currentRevision: number,
   options: { explicitHandoff?: boolean } = {},
 ) {
-  if (pendingGuardedAction) return
   const ticket = rebuildPromptGate.begin(rebuildContext())
   if (!ticket) return
   rebuildTicket = ticket
@@ -1141,10 +1096,4 @@ watch(
       <el-button type="primary" @click="confirmWorkspaceRebuild">重建会话</el-button>
     </template>
   </el-dialog>
-  <ParameterDraftConfirm
-    :visible="handoffConfirmVisible"
-    @cancel="cancelParameterDraftResolution"
-    @discard="handleDiscardDraftAndContinue"
-    @submit="handleSubmitDraftAndContinue"
-  />
 </template>

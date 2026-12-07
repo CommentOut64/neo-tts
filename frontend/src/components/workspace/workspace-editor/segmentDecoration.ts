@@ -21,6 +21,7 @@ export interface SegmentDecorationState {
   selectedIds: Set<string>
   dirtyIds: Set<string>
   dirtyEdgeIds: Set<string>
+  selectedEdgeId?: string | null
   isEditing: boolean
   draggingSegmentId?: string | null
   dropTargetSegmentId?: string | null

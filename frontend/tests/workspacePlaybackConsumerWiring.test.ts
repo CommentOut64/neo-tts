@@ -29,14 +29,13 @@ describe("workspace playback consumer wiring", () => {
     expect(source).toContain("if (!workspaceAutoplay.isAutoPlayEnabled.value)");
   });
 
-  it("SegmentListDisplay 渲染 dirty draft 时必须把语言元数据传给 structured terminal helper", () => {
+  it("SegmentListDisplay 渲染 dirty draft 时应直接展示扁平 text", () => {
     const source = readWorkspaceComponentSource(
       "../src/components/workspace/SegmentListDisplay.vue",
     );
 
-    expect(source).toContain("buildWorkspaceSegmentDisplayTextFromDraft({");
-    expect(source).toContain("detectedLanguage: sessionSegment?.detected_language ?? null");
-    expect(source).toContain("textLanguage: sessionSegment?.text_language ?? null");
+    expect(source).toContain("displayText = draftText.text;");
+    expect(source).not.toContain("buildWorkspaceSegmentDisplayTextFromDraft");
   });
 
   it("TransportControlBar 应接入 playbackCursorError 以禁用错误态播放", () => {

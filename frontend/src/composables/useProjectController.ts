@@ -18,6 +18,8 @@ import { useWorkspaceDraftPersistence } from "@/composables/useWorkspaceDraftPer
 import { registerWorkspaceExitHandlers, useWorkspaceExitBridge } from "@/composables/useWorkspaceExitBridge";
 import { useWorkspaceLightEdit } from "@/composables/useWorkspaceLightEdit";
 import { useWorkspaceReorderDraft } from "@/composables/useWorkspaceReorderDraft";
+import { useSegmentStore } from "@/composables/useSegmentStore";
+import { buildSegmentDisplayText } from "@/utils/segmentTextDisplay";
 import {
   buildSuggestedProjectFilename,
   chooseLegacySessionFile,
@@ -69,7 +71,7 @@ function buildFallbackProjectPayload(): ProjectPayload {
   const editSession = useEditSession();
   const inputDraft = useInputDraft();
   const parameterPanel = useParameterPanel();
-  const lightEdit = useWorkspaceLightEdit();
+  const segmentStore = useSegmentStore();
   const reorderDraft = useWorkspaceReorderDraft();
   const workspaceDraftPersistence = useWorkspaceDraftPersistence();
 
@@ -150,7 +152,7 @@ function buildFallbackProjectPayload(): ProjectPayload {
     inputRevision: inputDraft.draftRevision.value,
     parameterPatch: parameterPanel.draftPatch.value as Record<string, unknown>,
     stagedOrder: reorderDraft.stagedOrder.value,
-    segmentTextDrafts: lightEdit.exportSegmentTextDrafts(),
+    segmentDiff: segmentStore.documentId.value === documentId ? segmentStore.exportDraftDiff() : null,
     inputDraft: {
       text: inputDraft.text.value,
       draftRevision: inputDraft.draftRevision.value,
@@ -198,13 +200,7 @@ function buildFallbackProjectPayload(): ProjectPayload {
           segment_id: segment.segment_id,
           position,
           group_id: segment.group_id,
-          text: {
-            stem: segment.stem,
-            terminal_raw: segment.terminal_raw ?? "",
-            terminal_closer_suffix: segment.terminal_closer_suffix ?? "",
-            terminal_source: segment.terminal_source ?? "synthetic",
-            text_language: segment.text_language,
-          },
+          text: segment.text ?? buildSegmentDisplayText(segment),
           binding:
             voiceBindings.find(
               (binding) => binding.voice_binding_id === segment.voice_binding_id,

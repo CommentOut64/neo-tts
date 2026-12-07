@@ -540,8 +540,10 @@ describe("useParameterPanel", () => {
     });
     const { useSegmentSelection } = await import("../src/composables/useSegmentSelection");
     const { useWorkspaceLightEdit } = await import("../src/composables/useWorkspaceLightEdit");
+    const { useSegmentStore } = await import("../src/composables/useSegmentStore");
     useSegmentSelection().clearSelection();
     useWorkspaceLightEdit().clearAll();
+    useSegmentStore().reset();
     await nextTick();
   });
 
@@ -562,7 +564,7 @@ describe("useParameterPanel", () => {
     expect(panel.resolvedValues.value.voiceBinding.voice_id).toBe("voice-a");
   });
 
-  it("存在未提交参数草稿时，点击段只更新选择，不弹确认也不切换参数作用域", async () => {
+  it("存在参数改动时，点击段应自由切换参数作用域且不弹确认", async () => {
     const { useParameterPanel } = await import("../src/composables/useParameterPanel");
     const { useSegmentSelection } = await import("../src/composables/useSegmentSelection");
     const panel = useParameterPanel();
@@ -577,8 +579,8 @@ describe("useParameterPanel", () => {
     expect(Array.from(selection.selectedSegmentIds.value)).toEqual(["seg-1"]);
     expect(panel.confirmVisible.value).toBe(false);
     expect(panel.pendingScopeContext.value).toBeNull();
-    expect(panel.scopeContext.value.scope).toBe("session");
-    expect(panel.hasDirty.value).toBe(true);
+    expect(panel.scopeContext.value.scope).toBe("segment");
+    expect(panel.hasDirty.value).toBe(false);
   });
 
   it("存在未提交参数草稿时，进入正文编辑需要先提交或放弃参数", async () => {
@@ -920,7 +922,7 @@ describe("useParameterPanel", () => {
     expect(editSessionMock.refreshTimeline).not.toHaveBeenCalled();
   });
 
-  it("前端参数提交入口会把空选择的 session scope 作为全局参数提交确认", async () => {
+  it("前端参数面板宿主已移除 ParameterDraftBar/Confirm 二段提交并展示上下文作用域标题", async () => {
     const { readFileSync } = await import("node:fs");
     const { dirname, resolve } = await import("node:path");
     const { fileURLToPath } = await import("node:url");
@@ -938,21 +940,12 @@ describe("useParameterPanel", () => {
       ),
       "utf8",
     );
-    const parameterDraftBarSource = readFileSync(
-      resolve(
-        dirname(fileURLToPath(import.meta.url)),
-        "../src/components/workspace/ParameterDraftBar.vue",
-      ),
-      "utf8",
-    );
 
-    expect(parameterPanelHostSource).toContain("ElMessageBox.confirm");
-    expect(parameterPanelHostSource).toContain(
-      "您未选中任何段，是否对全局参数做出改动？",
-    );
+    expect(parameterPanelHostSource).not.toContain("ParameterDraftBar");
+    expect(parameterPanelHostSource).not.toContain("ParameterDraftConfirm");
+    expect(parameterPanelHostSource).toContain("项目默认配置");
+    expect(parameterPanelHostSource).toContain("当前选中段参数");
     expect(sessionParameterPanelSource).toContain('title="全局参数"');
-    expect(parameterDraftBarSource).toContain('return "全局参数";');
-    expect(parameterDraftBarSource).not.toContain('return "会话参数";');
   });
 
   it("影响脏段的 edge 提交会被拦截，并提示先重推理", async () => {
@@ -966,10 +959,7 @@ describe("useParameterPanel", () => {
     lightEdit.replaceAllDrafts({
       "seg-2": {
         segmentId: "seg-2",
-        stem: "第二句（未重推理）",
-        terminal_raw: "",
-        terminal_closer_suffix: "",
-        terminal_source: "synthetic",
+        text: "第二句（未重推理）。",
       },
     });
     selection.selectEdge("edge-1");
