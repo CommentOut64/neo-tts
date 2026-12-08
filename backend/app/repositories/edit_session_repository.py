@@ -18,6 +18,7 @@ from backend.app.schemas.edit_session import (
     EditHistorySummary,
     EditableEdge,
     EditableSegment,
+    EditorOperationReceipt,
     ExportJobRecord,
     RenderJobRecord,
 )
@@ -149,6 +150,24 @@ class EditSessionRepository:
 
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_edit_history_document_seq
                 ON edit_history_entries (document_id, seq);
+
+                CREATE TABLE IF NOT EXISTS editor_state (
+                    singleton_key TEXT PRIMARY KEY CHECK (singleton_key = 'active'),
+                    state_revision INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS editor_operations (
+                    client_request_id TEXT PRIMARY KEY,
+                    job_id TEXT,
+                    status TEXT NOT NULL,
+                    result_state_revision INTEGER,
+                    updated_at TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_editor_operations_job_id
+                ON editor_operations (job_id);
                 """
             )
             self._migrate_legacy_snapshot_tables(connection)
@@ -793,6 +812,98 @@ class EditSessionRepository:
                 "SELECT operation_token FROM project_install_marker WHERE singleton_key='active'",
             ).fetchone()
             return row is not None and row[0] == operation_token
+
+    def get_state_revision(self) -> int:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT state_revision FROM editor_state WHERE singleton_key = 'active'"
+            ).fetchone()
+        return int(row["state_revision"]) if row is not None else 0
+
+    def increment_state_revision(self) -> int:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT state_revision FROM editor_state WHERE singleton_key = 'active'"
+            ).fetchone()
+            next_revision = (int(row["state_revision"]) if row is not None else 0) + 1
+            connection.execute(
+                """
+                INSERT INTO editor_state(singleton_key, state_revision, updated_at)
+                VALUES ('active', ?, ?)
+                ON CONFLICT(singleton_key) DO UPDATE SET
+                    state_revision = excluded.state_revision,
+                    updated_at = excluded.updated_at
+                """,
+                (next_revision, now),
+            )
+        return next_revision
+
+    def get_operation_receipt(self, client_request_id: str) -> EditorOperationReceipt | None:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT payload FROM editor_operations WHERE client_request_id = ?",
+                (client_request_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return EditorOperationReceipt.model_validate_json(row["payload"])
+
+    def get_operation_receipt_by_job_id(self, job_id: str) -> EditorOperationReceipt | None:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT payload FROM editor_operations WHERE job_id = ? ORDER BY updated_at DESC LIMIT 1",
+                (job_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return EditorOperationReceipt.model_validate_json(row["payload"])
+
+    def upsert_operation_receipt(self, receipt: EditorOperationReceipt) -> None:
+        payload = self._dump_model(receipt)
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO editor_operations(
+                    client_request_id, job_id, status, result_state_revision, updated_at, payload
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(client_request_id) DO UPDATE SET
+                    job_id = excluded.job_id,
+                    status = excluded.status,
+                    result_state_revision = excluded.result_state_revision,
+                    updated_at = excluded.updated_at,
+                    payload = excluded.payload
+                """,
+                (
+                    receipt.client_request_id,
+                    receipt.job_id,
+                    receipt.status,
+                    receipt.result_state_revision,
+                    receipt.updated_at.isoformat(),
+                    payload,
+                ),
+            )
+
+    def list_pending_operation_receipts(self) -> list[EditorOperationReceipt]:
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                "SELECT payload FROM editor_operations WHERE status IN ('registered', 'accepted') ORDER BY updated_at ASC"
+            ).fetchall()
+        return [EditorOperationReceipt.model_validate_json(row["payload"]) for row in rows]
+
+    def prune_finished_operations_before_revision(self, min_revision: int) -> int:
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(
+                """
+                DELETE FROM editor_operations
+                WHERE status = 'finished'
+                  AND result_state_revision IS NOT NULL
+                  AND result_state_revision < ?
+                """,
+                (min_revision,),
+            )
+            return int(cursor.rowcount)
 
     @contextmanager
     def transaction(self):

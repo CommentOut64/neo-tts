@@ -628,6 +628,26 @@ class CurrentCheckpointResponse(BaseModel):
     checkpoint: CheckpointState | None = Field(default=None, description="当前可恢复 checkpoint；若不存在则为 null。")
 
 
+class MaterializeCheckpointRequest(BaseModel):
+    document_id: str = Field(min_length=1, description="目标文档 ID。")
+    base_document_version: int = Field(ge=1, description="预期当前文档版本号。")
+    working_snapshot_id: str = Field(min_length=1, description="预期 checkpoint 关联的工作快照 ID。")
+
+
+class MaterializeCheckpointResponse(BaseModel):
+    document_id: str = Field(description="目标文档 ID。")
+    document_version: int = Field(ge=1, description="物化提交后的新正式文档版本号。")
+    head_snapshot_id: str = Field(description="物化提交后的新 head 快照 ID。")
+    timeline_manifest_id: str | None = Field(default=None, description="新版本前缀时间线 ID；无已完成前缀时为 null。")
+    playback_coverage: Literal["none", "partial", "complete"] = Field(
+        default="none",
+        description="物化后的音频播放覆盖度。",
+    )
+    ready_segment_count: int = Field(default=0, description="已完成并保留 ready 的段数量。")
+    pending_segment_count: int = Field(default=0, description="保留内容且转为 pending 待渲染的段数量。")
+    history: EditHistorySummary = Field(default_factory=EditHistorySummary, description="最新历史栈摘要。")
+
+
 class PlaybackMapEntry(BaseModel):
     segment_id: str = Field(description="段 ID。")
     order_key: int = Field(description="段顺序。")
@@ -1032,6 +1052,7 @@ class ApplyEdgePatch(BaseModel):
 
 
 class ApplyChangesRequest(BaseModel):
+    document_id: str | None = Field(default=None, description="目标文档 ID（携带回执时用于校验目标文档）。")
     base_document_version: int = Field(ge=1, description="前端当前基于的文档版本号。")
     default_config_patch: ApplyDefaultConfigPatch | None = Field(default=None, description="项目默认配置更新。")
     apply_default_to_all: bool = Field(default=False, description="是否清除所有段覆盖并统一应用默认配置。")
@@ -1063,3 +1084,95 @@ class EdgeListResponse(BaseModel):
     document_version: int = Field(description="当前版本号。")
     items: list[EditableEdgeResponse] = Field(default_factory=list, description="当前页边列表。")
     next_cursor: int | None = Field(default=None, description="下一页游标；无下一页时为 null。")
+
+
+class CheckpointWorkingSnapshotProjection(BaseModel):
+    snapshot_id: str = Field(description="checkpoint 工作快照 ID。")
+    document_id: str = Field(description="所属文档 ID。")
+    document_version: int = Field(description="checkpoint 对应文档版本号。")
+    default_render_profile_id: str | None = Field(default=None, description="默认 render profile ID。")
+    default_voice_binding_id: str | None = Field(default=None, description="默认 voice binding ID。")
+    segments: list[EditableSegmentResponse] = Field(default_factory=list, description="完整工作快照段列表。")
+    edges: list[EditableEdgeResponse] = Field(default_factory=list, description="完整工作快照边列表。")
+    groups: list[SegmentGroup] = Field(default_factory=list, description="完整工作快照分组列表。")
+    render_profiles: list[RenderProfile] = Field(default_factory=list, description="完整工作快照参数配置列表。")
+    voice_bindings: list[VoiceBinding] = Field(default_factory=list, description="完整工作快照音色绑定列表。")
+    preset_resolution_map: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description="工作快照中各 voice_binding 的预设解析状态映射。",
+    )
+
+
+class EditorStateResponse(BaseModel):
+    state_revision: int = Field(default=0, description="工作区级单调递增修订围栏（阶段 3 启用严格递增）。")
+    project_id: str | None = Field(default=None, description="当前工作区项目 ID。")
+    workspace_id: str | None = Field(default=None, description="当前活动工作区 ID。")
+    session_status: Literal["empty", "initializing", "ready", "failed"] = Field(
+        default="empty",
+        description="当前编辑会话状态。",
+    )
+    document_id: str | None = Field(default=None, description="当前活动文档 ID。")
+    document_version: int | None = Field(default=None, description="当前 head 文档版本号。")
+    head_snapshot_id: str | None = Field(default=None, description="当前 head 快照 ID。")
+    snapshot: EditSessionSnapshotResponse = Field(
+        default_factory=EditSessionSnapshotResponse,
+        description="当前会话快照摘要。",
+    )
+    segments: list[EditableSegmentResponse] = Field(default_factory=list, description="当前正式 head 全量段列表。")
+    edges: list[EditableEdgeResponse] = Field(default_factory=list, description="当前正式 head 全量边列表。")
+    groups: list[SegmentGroup] = Field(default_factory=list, description="当前正式 head 全量分组列表。")
+    render_profiles: list[RenderProfile] = Field(default_factory=list, description="当前正式 head 全量参数配置列表。")
+    voice_bindings: list[VoiceBinding] = Field(default_factory=list, description="当前正式 head 全量音色绑定列表。")
+    timeline: TimelineManifest | None = Field(default=None, description="当前版本权威时间线；无播放范围时为 null。")
+    history: EditHistorySummary = Field(default_factory=EditHistorySummary, description="当前文档快照级历史摘要。")
+    active_job: RenderJobResponse | None = Field(default=None, description="当前活动作业；若无则为 null。")
+    checkpoint: CheckpointState | None = Field(default=None, description="当前文档最新 checkpoint（含 cancelled_partial）。")
+    checkpoint_working_snapshot: CheckpointWorkingSnapshotProjection | None = Field(
+        default=None,
+        description="存在合法 checkpoint 时的完整工作快照投影；无 checkpoint 时为 null。",
+    )
+    playback_coverage: Literal["none", "partial", "complete"] = Field(
+        default="none",
+        description="当前正式 head 的音频播放覆盖度。",
+    )
+
+
+class EditorOperationReceipt(BaseModel):
+    client_request_id: str = Field(min_length=1, description="客户端幂等请求 ID。")
+    action: str = Field(min_length=1, description="业务动作名。")
+    fingerprint: str = Field(min_length=1, description="规范化请求指纹。")
+    expected_state_revision: int | None = Field(default=None, description="请求预期的工作区修订。")
+    expected_document_id: str | None = Field(default=None, description="请求预期的文档 ID。")
+    expected_document_version: int | None = Field(default=None, description="请求预期的文档版本。")
+    expected_project_id: str | None = Field(default=None, description="请求预期的项目 ID。")
+    expected_workspace_id: str | None = Field(default=None, description="请求预期的工作区 ID。")
+    status: Literal["registered", "accepted", "finished"] = Field(
+        default="registered",
+        description="最小回执状态。",
+    )
+    outcome: str | None = Field(
+        default=None,
+        description="确定性结果标签（如 applied / not_applied / completed / paused / cancelled_partial / failed / pending_recovery）。",
+    )
+    job_id: str | None = Field(default=None, description="关联渲染作业 ID。")
+    id_mapping: dict[str, str] = Field(default_factory=dict, description="insert 精确 local_id -> server_id 映射。")
+    result_state_revision: int | None = Field(default=None, description="操作结果工作区修订。")
+    result_project_id: str | None = Field(default=None, description="操作结果项目 ID。")
+    result_workspace_id: str | None = Field(default=None, description="操作结果工作区 ID。")
+    result_document_id: str | None = Field(default=None, description="操作结果文档 ID。")
+    result_document_version: int | None = Field(default=None, description="操作结果文档版本号。")
+    result_snapshot_id: str | None = Field(default=None, description="操作结果快照 ID。")
+    result_checkpoint_id: str | None = Field(default=None, description="操作结果 checkpoint ID。")
+    committed: bool = Field(default=False, description="本次操作是否已产生正式提交。")
+    install_token: str | None = Field(default=None, description="关联工程安装日志 token。")
+    response_payload: dict[str, Any] | None = Field(default=None, description="重放返回的序列化业务响应。")
+    error_code: str | None = Field(default=None, description="结构化错误码。")
+    error_detail: str | None = Field(default=None, description="错误详情。")
+    created_at: datetime = Field(default_factory=_now_utc, description="创建时间。")
+    updated_at: datetime = Field(default_factory=_now_utc, description="更新时间。")
+
+
+class ResolveOperationRequest(BaseModel):
+    action: str = Field(min_length=1, description="原动作名。")
+    fingerprint: str = Field(min_length=1, description="原请求规范化指纹。")
+    expected_state_revision: int | None = Field(default=None, description="原请求预期工作区修订。")

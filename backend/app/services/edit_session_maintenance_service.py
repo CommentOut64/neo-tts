@@ -96,6 +96,9 @@ class EditSessionMaintenanceService:
                 )
             )
 
+        # 崩溃恢复后收敛残留的 registered / accepted 操作回执
+        self._reconcile_pending_operation_receipts()
+
         cleanup_report = self._run_cleanup_cycle(cleanup_orphan_previews=True)
         report = MaintenanceReport(
             recovered_document_id=recovered_document_id,
@@ -108,6 +111,65 @@ class EditSessionMaintenanceService:
         )
         self.last_periodic_report = report
         return report
+
+    def _reconcile_pending_operation_receipts(self) -> None:
+        """启动恢复时收敛未决操作回执：有终态作业/已提交证据据此恢复，否则记为 not_applied。"""
+        now = datetime.now(timezone.utc)
+        current_rev = self._repository.get_state_revision()
+        for receipt in self._repository.list_pending_operation_receipts():
+            if receipt.install_token and self._repository.project_install_committed(receipt.install_token):
+                self._repository.upsert_operation_receipt(
+                    receipt.model_copy(
+                        update={
+                            "status": "finished",
+                            "outcome": "applied",
+                            "committed": True,
+                            "result_state_revision": receipt.result_state_revision or current_rev,
+                            "updated_at": now,
+                        }
+                    )
+                )
+                continue
+            if receipt.job_id:
+                job = self._repository.get_render_job(receipt.job_id)
+                if job is not None and job.status in {"completed", "paused", "cancelled_partial", "failed"}:
+                    checkpoint = (
+                        self._repository.get_latest_checkpoint(job.document_id)
+                        if job.status in {"paused", "cancelled_partial"}
+                        else None
+                    )
+                    committed = job.committed_document_version is not None or job.status in {
+                        "completed",
+                        "paused",
+                        "cancelled_partial",
+                    }
+                    self._repository.upsert_operation_receipt(
+                        receipt.model_copy(
+                            update={
+                                "status": "finished",
+                                "outcome": job.status,
+                                "committed": committed,
+                                "result_document_id": job.document_id,
+                                "result_document_version": job.committed_document_version or job.result_document_version,
+                                "result_checkpoint_id": checkpoint.checkpoint_id if checkpoint is not None else None,
+                                "result_state_revision": current_rev,
+                                "updated_at": now,
+                            }
+                        )
+                    )
+                    continue
+            # 无提交证据且旧进程已终止，收敛为 not_applied
+            self._repository.upsert_operation_receipt(
+                receipt.model_copy(
+                    update={
+                        "status": "finished",
+                        "outcome": "not_applied",
+                        "committed": False,
+                        "result_state_revision": current_rev,
+                        "updated_at": now,
+                    }
+                )
+            )
 
     async def run_periodic_loop(self) -> None:
         while True:

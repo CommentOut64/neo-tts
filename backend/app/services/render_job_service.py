@@ -1105,6 +1105,25 @@ class RenderJobService:
                     snapshot=self._session_service.get_snapshot(),
                     history=summary,
                 )
+            if working.timeline_manifest_id is not None:
+                current_timeline = self._asset_store.load_timeline_manifest(working.timeline_manifest_id)
+                next_timeline = self._session_service._build_committed_timeline_manifest(  # noqa: SLF001
+                    current_timeline=current_timeline,
+                    snapshot=working,
+                    document_version=working.document_version,
+                )
+                self._asset_store.write_formal_json_atomic(
+                    f"timelines/{next_timeline.timeline_manifest_id}/manifest.json",
+                    next_timeline.model_dump(mode="json"),
+                )
+                working = working.model_copy(
+                    deep=True,
+                    update={
+                        "timeline_manifest_id": next_timeline.timeline_manifest_id,
+                        "block_ids": [entry.block_asset_id for entry in next_timeline.block_entries],
+                        "playback_map_version": working.document_version,
+                    },
+                )
             with self._repository.transaction():
                 self._repository.save_snapshot(working)
                 self._checkpoint_service.clear_document_checkpoint(active_session.document_id)
@@ -1406,7 +1425,7 @@ class RenderJobService:
             self._run_transaction(plan)
             completed_job = self._runtime.get_job(job_id)
             if completed_job is not None and completed_job.status != "completed":
-                self._runtime.update_job(
+                self._publish_terminal_job_state(
                     job_id,
                     status="completed",
                     phase="completed",
@@ -1422,7 +1441,6 @@ class RenderJobService:
                     current_block_index=len(plan.blocks),
                     total_block_count=len(plan.blocks),
                 )
-                self._persist_runtime_job(job_id)
         except _PartialRenderCommitted:
             self._persist_runtime_job(job_id)
         except (_CancelledJobError, InferenceCancelledError) as exc:
@@ -1494,7 +1512,7 @@ class RenderJobService:
             completed_job = self._runtime.get_job(job_id)
             if completed_job is not None and completed_job.status != "completed":
                 completed_count = len(plan.target_segment_ids) or len(plan.segments)
-                self._runtime.update_job(
+                self._publish_terminal_job_state(
                     job_id,
                     status="completed",
                     phase="completed",
@@ -1510,7 +1528,6 @@ class RenderJobService:
                     current_block_index=len(plan.blocks),
                     total_block_count=len(plan.blocks),
                 )
-                self._persist_runtime_job(job_id)
         except _PartialRenderCommitted:
             self._persist_runtime_job(job_id)
         except (_CancelledJobError, InferenceCancelledError) as exc:
@@ -2770,7 +2787,7 @@ class RenderJobService:
                 "changed_block_asset_ids": committed_block_asset_ids,
             },
         )
-        self._runtime.update_job(
+        self._publish_terminal_job_state(
             plan.job_id,
             status="completed",
             phase="completed",
@@ -2786,7 +2803,6 @@ class RenderJobService:
             current_block_index=len(plan.blocks),
             total_block_count=len(plan.blocks),
         )
-        self._persist_runtime_job(plan.job_id)
 
     def _commit_edit(self, plan: RenderPlan) -> None:
         active_session = self._session_service.require_active_session()
@@ -3355,7 +3371,7 @@ class RenderJobService:
         terminal_event = "job_paused" if status == "paused" else "job_cancelled_partial"
         terminal_message = "当前段已完成，作业已暂停并提交 partial head。" if status == "paused" else "当前段已完成，作业已取消并保留 partial head。"
         self._cancel_inference_tracking(plan, terminal_message)
-        self._runtime.update_job(
+        self._publish_terminal_job_state(
             plan.job_id,
             status=status,
             message=terminal_message,
@@ -3384,11 +3400,8 @@ class RenderJobService:
         if job is not None and job.cancel_requested:
             raise _CancelledJobError("Render job cancelled.")
 
-    def _persist_runtime_job(self, job_id: str) -> None:
-        job = self._runtime.get_job(job_id)
-        if job is None:
-            return
-        existing = self._repository.get_render_job(job_id)
+    def _persist_job_snapshot(self, job: RenderJobRecord | Any) -> None:
+        existing = self._repository.get_render_job(job.job_id)
         record = RenderJobRecord(
             job_id=job.job_id,
             document_id=job.document_id,
@@ -3417,11 +3430,63 @@ class RenderJobService:
             resume_token=job.resume_token,
             updated_at=job.updated_at,
         )
-        self._repository.save_render_job(record)
+        with self._repository.transaction():
+            self._repository.save_render_job(record)
+            if job.status in {"completed", "paused", "cancelled_partial", "failed"}:
+                receipt = self._repository.get_operation_receipt_by_job_id(job.job_id)
+                if receipt is not None and receipt.status != "finished":
+                    active_session = self._repository.get_active_session()
+                    committed = bool(
+                        job.committed_document_version is not None
+                        or job.status in {"completed", "paused", "cancelled_partial"}
+                    )
+                    error_code = job.error_code
+                    error_detail = job.message if job.status == "failed" else None
+                    self._repository.upsert_operation_receipt(
+                        receipt.model_copy(
+                            update={
+                                "status": "finished",
+                                "outcome": job.status,
+                                "committed": committed,
+                                "result_document_id": job.document_id,
+                                "result_document_version": job.committed_document_version or job.result_document_version,
+                                "result_snapshot_id": (
+                                    active_session.head_snapshot_id
+                                    if active_session is not None and active_session.document_id == job.document_id
+                                    else receipt.result_snapshot_id
+                                ),
+                                "result_checkpoint_id": job.checkpoint_id,
+                                "result_state_revision": self._repository.get_state_revision(),
+                                "error_code": error_code,
+                                "error_detail": error_detail,
+                                "updated_at": datetime.now(timezone.utc),
+                            }
+                        )
+                    )
+
+    def _persist_runtime_job(self, job_id: str) -> None:
+        job = self._runtime.get_job(job_id)
+        if job is None:
+            return
+        self._persist_job_snapshot(job)
+
+    def _publish_terminal_job_state(self, job_id: str, **updates: Any) -> None:
+        """先在同一事务中落盘作业终态与操作回执，再发布内存运行态，消除 completed/accepted 可观察窗口（F10）。"""
+        job = self._runtime.get_job(job_id)
+        if job is not None:
+            terminal_snapshot = job.model_copy(
+                update={**updates, "updated_at": datetime.now(timezone.utc)},
+            )
+            self._persist_job_snapshot(terminal_snapshot)
+        self._runtime.update_job(job_id, **updates)
 
     def _mark_terminal(self, job_id: str, *, status: str, message: str) -> None:
-        self._runtime.update_job(job_id, status=status, progress=1.0 if status == "completed" else 0.0, message=message)
-        self._persist_runtime_job(job_id)
+        self._publish_terminal_job_state(
+            job_id,
+            status=status,
+            progress=1.0 if status == "completed" else 0.0,
+            message=message,
+        )
 
     def _handle_runtime_failure(self, plan: RenderPlan, exc: RuntimeFailure) -> None:
         report_failure(None, exc)
@@ -3443,6 +3508,7 @@ class RenderJobService:
         if self._inference_runtime is not None and plan.inference_task_id is not None:
             self._inference_runtime.mark_failed(task_id=plan.inference_task_id, message=error["message"], runtime_error=error)
         self._runtime.update_job(plan.job_id, error_code=error["code"], runtime_error=error)
+        self._mark_terminal(plan.job_id, status="failed", message=error["message"])
         self._runtime.emit_event(plan.job_id, "runtime_error", error)
         self._runtime.emit_event(
             plan.job_id,
@@ -3454,7 +3520,6 @@ class RenderJobService:
                 "runtime_error": error,
             },
         )
-        self._mark_terminal(plan.job_id, status="failed", message=error["message"])
 
     def _handle_unexpected_failure(self, plan: RenderPlan, phase: str, exc: Exception) -> None:
         """S4-A3: 将后台作业中未分类 Exception 统一包装为 UNEXPECTED_RUNTIME_ERROR envelope。"""

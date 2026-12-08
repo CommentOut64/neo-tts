@@ -331,7 +331,7 @@ def test_undo_redo_zero_rerender_truncation_fifo_gc_and_neo_exclusion(test_app_s
         )
         protected_asset_id = final_snap["segments"][0]["render_asset_id"]
         report = asyncio.run(maintenance.reconcile_on_startup())
-        assert not any(protected_asset_id in p for p in report.formal_gc_report.deleted_asset_paths)
+        assert not any(protected_asset_id in str(p) for p in report.formal_gc_report.deleted_asset_paths)
 
         # .neo 存档导出不应打包 edit_history_entries 及非 head/baseline 历史中间快照
         live_state = app.state.project_session_service._augment_payload_from_edit_session(

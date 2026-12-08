@@ -18,7 +18,9 @@ class ActiveRenderJobConflictError(RuntimeError):
 
 
 class SnapshotStateError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class AssetNotFoundError(LookupError):
@@ -73,7 +75,10 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(SnapshotStateError)
     async def _snapshot_state_error_handler(_: Request, exc: SnapshotStateError) -> JSONResponse:
-        return JSONResponse(status_code=409, content={"detail": str(exc)})
+        content: dict[str, object] = {"detail": str(exc)}
+        if exc.code:
+            content["code"] = exc.code
+        return JSONResponse(status_code=409, content=content)
 
     @app.exception_handler(ExportBlockedPendingRenderError)
     async def _export_blocked_pending_render_handler(

@@ -168,6 +168,24 @@ class ProjectSessionService:
         diagnostics = meta.get("diagnostics")
         self.last_model_diagnostics = dict(diagnostics) if isinstance(diagnostics, dict) else {}
 
+    def current_identity(self) -> tuple[str | None, str | None]:
+        """返回当前活动工作区的 (project_id, workspace_id) 身份对。"""
+        with self._lock:
+            workspace_id = self.workspace_id
+            if not workspace_id:
+                return None, None
+            meta_path = self._workspace_path(workspace_id) / "workspace.json"
+            project_id: str | None = None
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    raw_project_id = meta.get("project_id")
+                    if isinstance(raw_project_id, str) and raw_project_id.strip():
+                        project_id = raw_project_id
+                except (OSError, json.JSONDecodeError):
+                    project_id = None
+            return project_id, workspace_id
+
     def _persist_last_project_pointer(self, workspace_id: str) -> None:
         payload = {
             "workspace_id": workspace_id,

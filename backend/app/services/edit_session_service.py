@@ -1,27 +1,43 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Callable
+import hashlib
+import json
+from typing import Any, Callable
 from uuid import uuid4
 
-from backend.app.core.exceptions import EditSessionNotFoundError, ProjectReadOnlyError
+from backend.app.core.exceptions import (
+    ActiveRenderJobConflictError,
+    EditSessionNotFoundError,
+    ProjectReadOnlyError,
+    SnapshotStateError,
+)
 from backend.app.repositories.edit_session_repository import EditSessionRepository
 from backend.app.schemas.edit_session import (
     ActiveDocumentState,
     BaselineSnapshotResponse,
+    CheckpointState,
+    CheckpointWorkingSnapshotProjection,
     ConfigurationCommitResponse,
     CurrentCheckpointResponse,
     DocumentSnapshot,
+    EditHistorySummary,
     EditSessionSnapshotResponse,
     EditableEdgeResponse,
     EditableSegmentResponse,
+    EditorOperationReceipt,
+    EditorStateResponse,
     GroupListResponse,
     InitializeEditSessionRequest,
+    MaterializeCheckpointRequest,
+    MaterializeCheckpointResponse,
     RenderProfileListResponse,
     RenderJobResponse,
+    ResolveOperationRequest,
     TimelineManifest,
     VoiceBindingListResponse,
 )
+from backend.app.services.checkpoint_service import CheckpointService, validate_checkpoint_snapshots
 from backend.app.services.edit_asset_store import EditAssetStore
 from backend.app.services.edit_session_runtime import EditSessionRuntime
 from backend.app.services.model_catalog import ModelCatalogService
@@ -41,6 +57,29 @@ def should_inline_segment_summary(total_segment_count: int) -> bool:
     return total_segment_count < 1000
 
 
+def compute_operation_fingerprint(
+    *,
+    method: str,
+    route: str,
+    target: dict[str, Any] | None = None,
+    body: Any = None,
+) -> str:
+    """计算规范化业务请求指纹（不含日志 request_id）。"""
+    canonical = json.dumps(
+        {
+            "method": method.upper(),
+            "route": route,
+            "target": target or {},
+            "body": body,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 class EditSessionService:
     def __init__(
         self,
@@ -53,6 +92,8 @@ class EditSessionService:
         capability_provider: Callable[[], dict[str, bool]] | None = None,
         model_catalog: ModelCatalogService | None = None,
         preset_snapshot_resolver: Callable[[str], FrozenPresetSnapshot | None] | None = None,
+        project_identity_provider: Callable[[], tuple[str | None, str | None]] | None = None,
+        state_revision_provider: Callable[[], int] | None = None,
     ) -> None:
         self._repository = repository
         self._asset_store = asset_store
@@ -64,6 +105,8 @@ class EditSessionService:
         self._capability_provider = capability_provider
         self._model_catalog = model_catalog
         self._preset_snapshot_resolver = preset_snapshot_resolver
+        self._project_identity_provider = project_identity_provider
+        self._state_revision_provider = state_revision_provider
 
     def _default_preset_snapshot_resolver(self, preset_revision: str) -> FrozenPresetSnapshot | None:
         assets_root = getattr(self._asset_store, "assets_root", None)
@@ -193,29 +236,35 @@ class EditSessionService:
         self._repository.upsert_active_session(session)
         return session, job
 
-    def get_snapshot(self) -> EditSessionSnapshotResponse:
-        active_session = self._repository.get_active_session()
-        if active_session is None:
-            return EditSessionSnapshotResponse(session_status="empty")
+    def _build_preset_resolution_map(self, snapshot: DocumentSnapshot | None) -> dict[str, dict[str, object]]:
+        if snapshot is None:
+            return {}
+        snapshot_resolver = self._preset_snapshot_resolver or self._default_preset_snapshot_resolver
+        return {
+            binding.voice_binding_id: classify_preset_resolution(
+                model_id=binding.model_id or binding.model_key,
+                model_revision=binding.model_revision,
+                preset_id=binding.preset_id,
+                preset_revision=binding.preset_revision,
+                model_catalog=self._model_catalog,
+                preset_snapshot_resolver=snapshot_resolver,
+            )
+            for binding in snapshot.voice_bindings
+        }
 
-        baseline_snapshot = (
-            self._repository.get_snapshot(active_session.baseline_snapshot_id)
-            if active_session.baseline_snapshot_id
-            else None
-        )
-        head_snapshot = (
-            self._repository.get_snapshot(active_session.head_snapshot_id)
-            if active_session.head_snapshot_id
-            else None
-        )
+    def _build_snapshot_response(
+        self,
+        *,
+        active_session: ActiveDocumentState,
+        baseline_snapshot: DocumentSnapshot | None,
+        head_snapshot: DocumentSnapshot | None,
+        timeline: TimelineManifest | None,
+        active_job: RenderJobResponse | None,
+        composition_manifest_id: str | None,
+        history: EditHistorySummary,
+        inline_entities: bool | None = None,
+    ) -> EditSessionSnapshotResponse:
         current_snapshot = head_snapshot or baseline_snapshot
-        timeline = self._load_timeline(current_snapshot)
-        active_job = (
-            self._runtime.get_job(active_session.active_job_id)
-            if active_session.active_job_id is not None
-            else None
-        )
-        composition_manifest_id = self._get_available_composition_manifest_id(current_snapshot)
         composition_audio_url = (
             f"/v1/edit-session/assets/compositions/{composition_manifest_id}/audio"
             if composition_manifest_id is not None
@@ -227,33 +276,18 @@ class EditSessionService:
         elif current_snapshot is not None:
             source_text = self._build_snapshot_source_text(current_snapshot)
         total_segment_count = len(current_snapshot.segments) if current_snapshot is not None else 0
-        inline_entities = should_inline_segment_summary(total_segment_count)
+        should_inline = should_inline_segment_summary(total_segment_count) if inline_entities is None else inline_entities
         segments = (
             [EditableSegmentResponse.model_validate(segment.model_dump()) for segment in current_snapshot.segments]
-            if current_snapshot is not None and inline_entities
+            if current_snapshot is not None and should_inline
             else []
         )
         edges = (
             [EditableEdgeResponse.model_validate(edge.model_dump()) for edge in current_snapshot.edges]
-            if current_snapshot is not None and inline_entities
+            if current_snapshot is not None and should_inline
             else []
         )
-        snapshot_resolver = self._preset_snapshot_resolver or self._default_preset_snapshot_resolver
-        preset_resolution_map = (
-            {
-                binding.voice_binding_id: classify_preset_resolution(
-                    model_id=binding.model_id or binding.model_key,
-                    model_revision=binding.model_revision,
-                    preset_id=binding.preset_id,
-                    preset_revision=binding.preset_revision,
-                    model_catalog=self._model_catalog,
-                    preset_snapshot_resolver=snapshot_resolver,
-                )
-                for binding in current_snapshot.voice_bindings
-            }
-            if current_snapshot is not None
-            else {}
-        )
+        preset_resolution_map = self._build_preset_resolution_map(current_snapshot)
         return EditSessionSnapshotResponse(
             session_status=active_session.session_status,
             document_id=active_session.document_id,
@@ -288,13 +322,227 @@ class EditSessionService:
                 else None
             ),
             active_job=active_job,
-            history=self._repository.get_history_summary(
-                active_session.document_id,
-                active_session.history_cursor,
-            ),
+            history=history,
             preset_resolution_map=preset_resolution_map,
             segments=segments,
             edges=edges,
+        )
+
+    def get_snapshot(self) -> EditSessionSnapshotResponse:
+        active_session = self._repository.get_active_session()
+        if active_session is None:
+            return EditSessionSnapshotResponse(session_status="empty")
+
+        baseline_snapshot = (
+            self._repository.get_snapshot(active_session.baseline_snapshot_id)
+            if active_session.baseline_snapshot_id
+            else None
+        )
+        head_snapshot = (
+            self._repository.get_snapshot(active_session.head_snapshot_id)
+            if active_session.head_snapshot_id
+            else None
+        )
+        current_snapshot = head_snapshot or baseline_snapshot
+        timeline = self._load_timeline(current_snapshot)
+        active_job = (
+            self._runtime.get_job(active_session.active_job_id)
+            if active_session.active_job_id is not None
+            else None
+        )
+        composition_manifest_id = self._get_available_composition_manifest_id(current_snapshot)
+        history = self._repository.get_history_summary(
+            active_session.document_id,
+            active_session.history_cursor,
+        )
+        return self._build_snapshot_response(
+            active_session=active_session,
+            baseline_snapshot=baseline_snapshot,
+            head_snapshot=head_snapshot,
+            timeline=timeline,
+            active_job=active_job,
+            composition_manifest_id=composition_manifest_id,
+            history=history,
+        )
+
+    def get_editor_state(self) -> EditorStateResponse:
+        """单次一致性读取编辑区所需的全部正式资源、时间线与完整 checkpoint 投影。"""
+        with self._runtime.lifecycle_lock:
+            project_id, workspace_id = (
+                self._project_identity_provider()
+                if self._project_identity_provider is not None
+                else (None, None)
+            )
+            state_revision = (
+                int(self._state_revision_provider())
+                if self._state_revision_provider is not None
+                else 0
+            )
+            with self._repository.transaction():
+                active_session = self._repository.get_active_session()
+                if active_session is None:
+                    return EditorStateResponse(
+                        state_revision=state_revision,
+                        project_id=project_id,
+                        workspace_id=workspace_id,
+                        session_status="empty",
+                        snapshot=EditSessionSnapshotResponse(session_status="empty"),
+                        playback_coverage="none",
+                    )
+                baseline_snapshot = (
+                    self._repository.get_snapshot(active_session.baseline_snapshot_id)
+                    if active_session.baseline_snapshot_id
+                    else None
+                )
+                head_snapshot = (
+                    self._repository.get_snapshot(active_session.head_snapshot_id)
+                    if active_session.head_snapshot_id
+                    else None
+                )
+                current_snapshot = head_snapshot or baseline_snapshot
+                checkpoint: CheckpointState | None = self._repository.get_latest_checkpoint(
+                    active_session.document_id
+                )
+                working_snapshot: DocumentSnapshot | None = (
+                    self._repository.get_snapshot(checkpoint.working_snapshot_id)
+                    if checkpoint is not None and checkpoint.working_snapshot_id
+                    else None
+                )
+                history = self._repository.get_history_summary(
+                    active_session.document_id,
+                    active_session.history_cursor,
+                )
+                composition_manifest_id = self._get_available_composition_manifest_id(current_snapshot)
+                active_job = (
+                    self._runtime.get_job(active_session.active_job_id)
+                    if active_session.active_job_id is not None
+                    else None
+                )
+
+        # 锁外执行文件解析与投影，避免慢磁盘读取阻塞生命周期锁
+        timeline = self._load_timeline(current_snapshot)
+        if (
+            timeline is not None
+            and current_snapshot is not None
+            and (
+                timeline.document_id != current_snapshot.document_id
+                or timeline.document_version != current_snapshot.document_version
+            )
+        ):
+            raise SnapshotStateError(
+                "Timeline manifest version does not match the current head snapshot.",
+                code="TIMELINE_VERSION_CONFLICT",
+            )
+
+        checkpoint_projection: CheckpointWorkingSnapshotProjection | None = None
+        if checkpoint is not None:
+            ordered_working_segments = validate_checkpoint_snapshots(
+                active_session=active_session,
+                checkpoint=checkpoint,
+                head_snapshot=head_snapshot,
+                working_snapshot=working_snapshot,
+                require_resumable=False,
+            )
+            assert working_snapshot is not None
+            checkpoint_projection = CheckpointWorkingSnapshotProjection(
+                snapshot_id=working_snapshot.snapshot_id,
+                document_id=working_snapshot.document_id,
+                document_version=working_snapshot.document_version,
+                default_render_profile_id=working_snapshot.default_render_profile_id,
+                default_voice_binding_id=working_snapshot.default_voice_binding_id,
+                segments=[
+                    EditableSegmentResponse.model_validate(segment.model_dump())
+                    for segment in ordered_working_segments
+                ],
+                edges=[
+                    EditableEdgeResponse.model_validate(edge.model_dump())
+                    for edge in working_snapshot.edges
+                ],
+                groups=[group.model_copy(deep=True) for group in working_snapshot.groups],
+                render_profiles=[profile.model_copy(deep=True) for profile in working_snapshot.render_profiles],
+                voice_bindings=[binding.model_copy(deep=True) for binding in working_snapshot.voice_bindings],
+                preset_resolution_map=self._build_preset_resolution_map(working_snapshot),
+            )
+
+        snapshot_response = self._build_snapshot_response(
+            active_session=active_session,
+            baseline_snapshot=baseline_snapshot,
+            head_snapshot=head_snapshot,
+            timeline=timeline,
+            active_job=active_job,
+            composition_manifest_id=composition_manifest_id,
+            history=history,
+        )
+
+        ordered_head_segments = (
+            sorted(current_snapshot.segments, key=lambda item: item.order_key)
+            if current_snapshot is not None
+            else []
+        )
+        segments_list = [
+            EditableSegmentResponse.model_validate(segment.model_dump())
+            for segment in ordered_head_segments
+        ]
+        edges_list = (
+            [EditableEdgeResponse.model_validate(edge.model_dump()) for edge in current_snapshot.edges]
+            if current_snapshot is not None
+            else []
+        )
+        groups_list = (
+            [group.model_copy(deep=True) for group in current_snapshot.groups]
+            if current_snapshot is not None
+            else []
+        )
+        profiles_list = (
+            [profile.model_copy(deep=True) for profile in current_snapshot.render_profiles]
+            if current_snapshot is not None
+            else []
+        )
+        bindings_list = (
+            [binding.model_copy(deep=True) for binding in current_snapshot.voice_bindings]
+            if current_snapshot is not None
+            else []
+        )
+
+        playback_coverage: str = "none"
+        if (
+            current_snapshot is not None
+            and len(ordered_head_segments) > 0
+            and timeline is not None
+            and len(timeline.segment_entries) > 0
+        ):
+            all_ready = all(
+                seg.render_status == "ready" and seg.render_asset_id is not None
+                for seg in ordered_head_segments
+            )
+            has_remaining_checkpoint = bool(
+                checkpoint is not None and len(checkpoint.remaining_segment_ids) > 0
+            )
+            if all_ready and not has_remaining_checkpoint and len(timeline.segment_entries) >= len(ordered_head_segments):
+                playback_coverage = "complete"
+            else:
+                playback_coverage = "partial"
+
+        return EditorStateResponse(
+            state_revision=state_revision,
+            project_id=project_id,
+            workspace_id=workspace_id,
+            session_status=active_session.session_status,
+            document_id=active_session.document_id,
+            document_version=current_snapshot.document_version if current_snapshot is not None else None,
+            head_snapshot_id=active_session.head_snapshot_id,
+            snapshot=snapshot_response,
+            segments=segments_list,
+            edges=edges_list,
+            groups=groups_list,
+            render_profiles=profiles_list,
+            voice_bindings=bindings_list,
+            timeline=timeline,
+            history=history,
+            active_job=active_job,
+            checkpoint=checkpoint,
+            checkpoint_working_snapshot=checkpoint_projection,
+            playback_coverage=playback_coverage,  # type: ignore[arg-type]
         )
 
     def commit_configuration_snapshot(
@@ -435,15 +683,222 @@ class EditSessionService:
             },
         )
 
-    def delete_session(self) -> None:
-        active_session = self._repository.get_active_session()
-        active_job_id = active_session.active_job_id if active_session is not None else None
-        if active_job_id is not None:
-            self._runtime.request_cancel(active_job_id)
-            self._runtime.wait_for_job_terminal(active_job_id)
-        self._repository.clear()
-        self._asset_store.clear_all()
-        self._runtime.reset()
+    def delete_session(
+        self,
+        *,
+        client_request_id: str | None = None,
+        expected_state_revision: int | None = None,
+        expected_document_id: str | None = None,
+        expected_document_version: int | None = None,
+        fingerprint: str | None = None,
+    ) -> int:
+        """带围栏与回执边界的结束会话：拒绝活动作业，先原子提交 DB 撤销与修订递增，再安全清理资产。"""
+        with self._runtime.lifecycle_lock:
+            now = datetime.now(timezone.utc)
+            if client_request_id is not None:
+                existing = self._repository.get_operation_receipt(client_request_id)
+                if existing is not None:
+                    if fingerprint is not None and existing.fingerprint != fingerprint:
+                        raise SnapshotStateError(
+                            "Request ID reused with a different payload.",
+                            code="REQUEST_ID_CONFLICT",
+                        )
+                    if existing.outcome == "not_applied":
+                        raise SnapshotStateError(
+                            "Request was already sealed as not_applied.",
+                            code="REQUEST_ALREADY_SEALED",
+                        )
+                    return existing.result_state_revision or self._repository.get_state_revision()
+
+                current_rev = self._repository.get_state_revision()
+                if expected_state_revision is not None and expected_state_revision != current_rev:
+                    raise SnapshotStateError(
+                        f"State revision mismatch: expected={expected_state_revision}, actual={current_rev}.",
+                        code="STATE_REVISION_CONFLICT",
+                    )
+
+            active_session = self._repository.get_active_session()
+            if expected_document_id is not None:
+                if active_session is None or active_session.document_id != expected_document_id:
+                    raise SnapshotStateError(
+                        "Target document_id does not match active session.",
+                        code="DOCUMENT_TARGET_CONFLICT",
+                    )
+            if expected_document_version is not None and active_session is not None:
+                head = (
+                    self._repository.get_snapshot(active_session.head_snapshot_id)
+                    if active_session.head_snapshot_id
+                    else None
+                )
+                if head is None or head.document_version != expected_document_version:
+                    raise SnapshotStateError(
+                        "Target document_version does not match active head.",
+                        code="DOCUMENT_TARGET_CONFLICT",
+                    )
+
+            active_job_id = active_session.active_job_id if active_session is not None else None
+            if active_job_id is not None:
+                active_job = self._runtime.get_job(active_job_id)
+                if active_job is not None and active_job.status not in {
+                    "completed",
+                    "failed",
+                    "paused",
+                    "cancelled_partial",
+                }:
+                    if client_request_id is not None:
+                        raise ActiveRenderJobConflictError(
+                            "Cannot end session while a render job is active."
+                        )
+                    # 兼容无回执旧路径
+                    self._runtime.request_cancel(active_job_id)
+                    self._runtime.wait_for_job_terminal(active_job_id)
+
+            prev_doc_id = active_session.document_id if active_session is not None else None
+            with self._repository.transaction():
+                self._repository.clear()
+                new_revision = self._repository.increment_state_revision()
+                if client_request_id is not None:
+                    self._repository.upsert_operation_receipt(
+                        EditorOperationReceipt(
+                            client_request_id=client_request_id,
+                            action="delete_session",
+                            fingerprint=fingerprint or "",
+                            expected_state_revision=expected_state_revision,
+                            expected_document_id=expected_document_id or prev_doc_id,
+                            expected_document_version=expected_document_version,
+                            status="finished",
+                            outcome="applied",
+                            result_state_revision=new_revision,
+                            result_document_id=None,
+                            committed=True,
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+            try:
+                self._asset_store.clear_all()
+            except Exception:
+                # 资产清理失败不把已提交的会话结束伪报为未结束
+                pass
+            self._runtime.reset()
+            return new_revision
+
+    def get_operation_receipt(self, client_request_id: str) -> EditorOperationReceipt:
+        receipt = self._repository.get_operation_receipt(client_request_id)
+        if receipt is None:
+            raise EditSessionNotFoundError(f"Operation receipt '{client_request_id}' not found.")
+        return receipt
+
+    def resolve_operation(
+        self,
+        client_request_id: str,
+        request: ResolveOperationRequest,
+    ) -> EditorOperationReceipt:
+        """仅封口未登记请求；已登记则原样返回当前回执，绝不重放或取消业务。"""
+        with self._runtime.lifecycle_lock:
+            with self._repository.transaction():
+                existing = self._repository.get_operation_receipt(client_request_id)
+                if existing is not None:
+                    return existing
+                now = datetime.now(timezone.utc)
+                sealed = EditorOperationReceipt(
+                    client_request_id=client_request_id,
+                    action=request.action,
+                    fingerprint=request.fingerprint,
+                    expected_state_revision=request.expected_state_revision,
+                    status="finished",
+                    outcome="not_applied",
+                    result_state_revision=self._repository.get_state_revision(),
+                    committed=False,
+                    created_at=now,
+                    updated_at=now,
+                )
+                self._repository.upsert_operation_receipt(sealed)
+                return sealed
+
+    def begin_fenced_operation(
+        self,
+        *,
+        client_request_id: str,
+        action: str,
+        fingerprint: str,
+        expected_state_revision: int | None,
+        expected_document_id: str | None = None,
+        expected_document_version: int | None = None,
+        expected_project_id: str | None = None,
+        expected_workspace_id: str | None = None,
+        check_project_identity: bool = False,
+    ) -> EditorOperationReceipt | None:
+        """在调用方已持有锁的边界内执行回执查重、指纹校验、修订/目标围栏校验与 registered 登记。
+        返回已有回执（表示应直接重放），或 None（表示新登记成功，可以执行业务）。
+        """
+        existing = self._repository.get_operation_receipt(client_request_id)
+        if existing is not None:
+            if existing.fingerprint != fingerprint:
+                raise SnapshotStateError(
+                    "Request ID reused with a different payload.",
+                    code="REQUEST_ID_CONFLICT",
+                )
+            if existing.outcome == "not_applied":
+                raise SnapshotStateError(
+                    "Request was already sealed as not_applied.",
+                    code="REQUEST_ALREADY_SEALED",
+                )
+            return existing
+
+        current_rev = self._repository.get_state_revision()
+        if expected_state_revision is not None and expected_state_revision != current_rev:
+            raise SnapshotStateError(
+                f"State revision mismatch: expected={expected_state_revision}, actual={current_rev}.",
+                code="STATE_REVISION_CONFLICT",
+            )
+
+        if check_project_identity and self._project_identity_provider is not None:
+            actual_project_id, actual_workspace_id = self._project_identity_provider()
+            if expected_project_id != actual_project_id or expected_workspace_id != actual_workspace_id:
+                raise SnapshotStateError(
+                    "Project/workspace identity mismatch.",
+                    code="STATE_REVISION_CONFLICT",
+                )
+
+        if expected_document_id is not None or expected_document_version is not None:
+            active_session = self._repository.get_active_session()
+            if expected_document_id is not None:
+                if active_session is None or active_session.document_id != expected_document_id:
+                    raise SnapshotStateError(
+                        "Target document_id does not match active session.",
+                        code="DOCUMENT_TARGET_CONFLICT",
+                    )
+            if expected_document_version is not None:
+                head = (
+                    self._repository.get_snapshot(active_session.head_snapshot_id)
+                    if active_session is not None and active_session.head_snapshot_id
+                    else None
+                )
+                if head is None or head.document_version != expected_document_version:
+                    raise SnapshotStateError(
+                        "Target document_version does not match active head.",
+                        code="DOCUMENT_TARGET_CONFLICT",
+                    )
+
+        now = datetime.now(timezone.utc)
+        self._repository.upsert_operation_receipt(
+            EditorOperationReceipt(
+                client_request_id=client_request_id,
+                action=action,
+                fingerprint=fingerprint,
+                expected_state_revision=expected_state_revision,
+                expected_document_id=expected_document_id,
+                expected_document_version=expected_document_version,
+                expected_project_id=expected_project_id,
+                expected_workspace_id=expected_workspace_id,
+                status="registered",
+                result_state_revision=current_rev,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        return None
 
     def get_baseline(self) -> BaselineSnapshotResponse:
         active_session = self._repository.get_active_session()
@@ -475,6 +930,37 @@ class EditSessionService:
         return CurrentCheckpointResponse(
             checkpoint=self._repository.get_latest_checkpoint(active_session.document_id),
         )
+
+    def materialize_checkpoint(
+        self,
+        checkpoint_id: str,
+        request: MaterializeCheckpointRequest,
+    ) -> MaterializeCheckpointResponse:
+        """在生命周期锁内互斥校验活动作业与编辑权限，将 checkpoint 物化为可编辑正式态。"""
+        with self._runtime.lifecycle_lock:
+            self._assert_editable()
+            active_session = self.require_active_session()
+            if active_session.active_job_id is not None:
+                active_job = self._runtime.get_job(active_session.active_job_id)
+                if active_job is not None and active_job.status not in {
+                    "completed",
+                    "failed",
+                    "paused",
+                    "cancelled_partial",
+                }:
+                    raise ActiveRenderJobConflictError(
+                        "Cannot materialize checkpoint while a render job is active."
+                    )
+            checkpoint_service = CheckpointService(
+                repository=self._repository,
+                asset_store=self._asset_store,
+                gateway=None,
+            )
+            return checkpoint_service.materialize_checkpoint(
+                checkpoint_id=checkpoint_id,
+                active_session=active_session,
+                request=request,
+            )
 
     def get_groups(self) -> GroupListResponse:
         snapshot = self.get_head_snapshot()

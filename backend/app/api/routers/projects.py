@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, HTTPException, Request, status
+from fastapi import APIRouter, Body, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 
+from backend.app.core.exceptions import SnapshotStateError
+from backend.app.schemas.edit_session import EditorOperationReceipt
+from backend.app.services.edit_session_service import compute_operation_fingerprint
 from backend.app.services.project_library_service import ProjectLibraryService
 from backend.app.services.project_session_service import CaptureToken, ProjectSessionService
 from backend.app.services.project_store import NeoError
@@ -116,6 +120,23 @@ def _project_error_response(exc: Exception, request: Request) -> JSONResponse:
     all project-file actions.
     """
     request_id = _request_id(request)
+    if isinstance(exc, SnapshotStateError):
+        code = exc.code or "STATE_REVISION_CONFLICT"
+        return JSONResponse(
+            status_code=409,
+            content={
+                "ok": False,
+                "code": code,
+                "detail": str(exc),
+                "error": {
+                    "code": code,
+                    "phase": "lifecycle",
+                    "retryable": False,
+                    "request_id": _request_id(request),
+                    "message": str(exc),
+                },
+            },
+        )
     if isinstance(exc, NeoError):
         code = exc.code
         if code == "READ_ONLY_DEGRADED":
@@ -217,35 +238,222 @@ def _raise_project_error(exc: Exception, request: Request) -> JSONResponse:
     return _project_error_response(exc, request)
 
 
+def _extract_project_fenced_headers(request: Request) -> tuple[str | None, int | None]:
+    raw_id = request.headers.get("x-client-request-id")
+    client_request_id = raw_id.strip() if raw_id and raw_id.strip() else None
+    raw_rev = request.headers.get("x-expected-state-revision")
+    expected_rev: int | None = None
+    if raw_rev is not None and raw_rev.strip() != "":
+        try:
+            expected_rev = int(raw_rev.strip())
+        except ValueError as exc:
+            raise ValueError("Invalid X-Expected-State-Revision header.") from exc
+    return client_request_id, expected_rev
+
+
+def _execute_fenced_project_op(
+    request: Request,
+    response: Response,
+    *,
+    service: ProjectSessionService,
+    action: str,
+    route: str,
+    body: dict[str, Any],
+    executor: Callable[[], dict[str, Any]],
+) -> dict[str, Any]:
+    repository = getattr(request.app.state, "edit_session_repository", None)
+    runtime = getattr(request.app.state, "edit_session_runtime", None)
+    client_request_id, expected_rev = _extract_project_fenced_headers(request)
+
+    if repository is None or runtime is None:
+        return executor()
+
+    if client_request_id is None:
+        result = executor()
+        new_rev = repository.increment_state_revision()
+        response.headers["X-State-Revision"] = str(new_rev)
+        return result
+
+    has_expected_project = "expected_project_id" in body
+    has_expected_workspace = "expected_workspace_id" in body
+    expected_project_id = body.get("expected_project_id")
+    expected_workspace_id = body.get("expected_workspace_id")
+    fingerprint = compute_operation_fingerprint(
+        method=request.method,
+        route=route,
+        target={
+            "expected_project_id": expected_project_id,
+            "expected_workspace_id": expected_workspace_id,
+        },
+        body=body,
+    )
+
+    # 严格遵守锁顺序：file_operation_lock -> runtime.lifecycle_lock -> repository
+    with service._file_operation_lock, runtime.lifecycle_lock:  # noqa: SLF001
+        existing = repository.get_operation_receipt(client_request_id)
+        if existing is not None:
+            if existing.fingerprint != fingerprint:
+                raise SnapshotStateError(
+                    "Request ID reused with a different payload.",
+                    code="REQUEST_ID_CONFLICT",
+                )
+            if existing.outcome == "not_applied":
+                raise SnapshotStateError(
+                    "Request was already sealed as not_applied.",
+                    code="REQUEST_ALREADY_SEALED",
+                )
+            response.headers["X-Client-Request-Id"] = client_request_id
+            response.headers["X-State-Revision"] = str(
+                existing.result_state_revision
+                if existing.result_state_revision is not None
+                else repository.get_state_revision()
+            )
+            if existing.response_payload is not None:
+                return dict(existing.response_payload)
+            raise SnapshotStateError(
+                f"Project operation '{client_request_id}' is still pending recovery.",
+                code="STATE_REVISION_CONFLICT",
+            )
+
+        current_rev = repository.get_state_revision()
+        if expected_rev is not None and expected_rev != current_rev:
+            raise SnapshotStateError(
+                f"State revision mismatch: expected={expected_rev}, actual={current_rev}.",
+                code="STATE_REVISION_CONFLICT",
+            )
+        if has_expected_project or has_expected_workspace:
+            actual_project_id, actual_workspace_id = service.current_identity()
+            if has_expected_project and expected_project_id != actual_project_id:
+                raise SnapshotStateError(
+                    "Expected project_id does not match current project.",
+                    code="STATE_REVISION_CONFLICT",
+                )
+            if has_expected_workspace and expected_workspace_id != actual_workspace_id:
+                raise SnapshotStateError(
+                    "Expected workspace_id does not match current workspace.",
+                    code="STATE_REVISION_CONFLICT",
+                )
+
+        now = datetime.now(timezone.utc)
+        repository.upsert_operation_receipt(
+            EditorOperationReceipt(
+                client_request_id=client_request_id,
+                action=action,
+                fingerprint=fingerprint,
+                expected_state_revision=expected_rev,
+                expected_project_id=expected_project_id,
+                expected_workspace_id=expected_workspace_id,
+                status="registered",
+                result_state_revision=current_rev,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        try:
+            result = executor()
+        except Exception:
+            # 受理前拒绝（如活动作业冲突）清除未提交占位
+            if not service._lifecycle_journal_path.exists():  # noqa: SLF001
+                with repository.transaction():
+                    with repository._lock, repository._connect() as conn:  # noqa: SLF001
+                        conn.execute(
+                            "DELETE FROM editor_operations WHERE client_request_id = ? AND status = 'registered'",
+                            (client_request_id,),
+                        )
+            raise
+
+        result_project_id, result_workspace_id = service.current_identity()
+        active_session = repository.get_active_session()
+        with repository.transaction():
+            new_rev = repository.increment_state_revision()
+            repository.upsert_operation_receipt(
+                EditorOperationReceipt(
+                    client_request_id=client_request_id,
+                    action=action,
+                    fingerprint=fingerprint,
+                    expected_state_revision=expected_rev,
+                    expected_project_id=expected_project_id,
+                    expected_workspace_id=expected_workspace_id,
+                    status="finished",
+                    outcome="applied",
+                    result_state_revision=new_rev,
+                    result_project_id=result_project_id or result.get("project_id"),
+                    result_workspace_id=result_workspace_id,
+                    result_document_id=active_session.document_id if active_session is not None else None,
+                    committed=True,
+                    response_payload=dict(result),
+                    created_at=now,
+                    updated_at=datetime.now(timezone.utc),
+                )
+            )
+        response.headers["X-Client-Request-Id"] = client_request_id
+        response.headers["X-State-Revision"] = str(new_rev)
+        return result
+
+
 @router.post("/new", status_code=status.HTTP_201_CREATED)
-def create_project(body: dict[str, Any], request: Request):
+def create_project(body: dict[str, Any], request: Request, response: Response):
     service = _service(request)
     try:
-        root = service.new_project(
-            project_id=body.get("project_id"),
-            workspace_id=body.get("workspace_id"),
+        return _execute_fenced_project_op(
+            request,
+            response,
+            service=service,
+            action="project_new",
+            route="/v1/projects/new",
+            body=body,
+            executor=lambda: _summary(
+                service,
+                root=service.new_project(
+                    project_id=body.get("project_id"),
+                    workspace_id=body.get("workspace_id"),
+                ),
+                project_id=body.get("project_id"),
+            ),
         )
-        return _summary(service, root=root, project_id=body.get("project_id"))
     except Exception as exc:
         return _raise_project_error(exc, request)
 
 
 @router.post("/open")
-def open_project(body: dict[str, Any], request: Request):
+def open_project(body: dict[str, Any], request: Request, response: Response):
     service = _service(request)
-    try:
+
+    def _run_open() -> dict[str, Any]:
         data = service.open_project(body["path"])
         return {**_summary(service), "project": data["project"]}
+
+    try:
+        return _execute_fenced_project_op(
+            request,
+            response,
+            service=service,
+            action="project_open",
+            route="/v1/projects/open",
+            body=body,
+            executor=_run_open,
+        )
     except Exception as exc:
         return _raise_project_error(exc, request)
 
 
 @router.post("/close")
-def close_project(request: Request):
+def close_project(
+    request: Request,
+    response: Response,
+    body: dict[str, Any] | None = Body(default=None),
+):
     service = _service(request)
     try:
-        service.close_project()
-        return _summary(service)
+        return _execute_fenced_project_op(
+            request,
+            response,
+            service=service,
+            action="project_close",
+            route="/v1/projects/close",
+            body=body or {},
+            executor=lambda: (service.close_project(), _summary(service))[1],
+        )
     except Exception as exc:
         return _raise_project_error(exc, request)
 
@@ -292,11 +500,22 @@ def save_project_as(body: dict[str, Any], request: Request):
 
 
 @router.post("/import-legacy", status_code=status.HTTP_201_CREATED)
-def import_legacy(body: dict[str, Any], request: Request):
+def import_legacy(body: dict[str, Any], request: Request, response: Response):
     service = _service(request)
     try:
-        root = service.import_legacy_session(body["path"], project_id=body.get("project_id"))
-        return _summary(service, root=root, project_id=body.get("project_id"))
+        return _execute_fenced_project_op(
+            request,
+            response,
+            service=service,
+            action="project_import_legacy",
+            route="/v1/projects/import-legacy",
+            body=body,
+            executor=lambda: _summary(
+                service,
+                root=service.import_legacy_session(body["path"], project_id=body.get("project_id")),
+                project_id=body.get("project_id"),
+            ),
+        )
     except Exception as exc:
         return _raise_project_error(exc, request)
 
