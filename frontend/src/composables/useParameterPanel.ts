@@ -1,7 +1,16 @@
 import { computed, ref } from "vue";
 import { ElMessage } from "element-plus";
 
-import { getModelCatalogTree } from "@/api/modelCatalog";
+import {
+  deleteModelPreset,
+  extractCatalogError,
+  getModelCatalogTree,
+  type CatalogTreeItem,
+} from "@/api/modelCatalog";
+import {
+  pickDefaultPreset,
+  resolvePresetsForModel,
+} from "@/features/modelPresetTree";
 import {
   MIXED_VALUE,
   type ResolvedParameterPanelValues,
@@ -36,6 +45,9 @@ type ReferenceFieldKey =
 const availableVoices = ref<VoiceProfile[]>([]);
 const isResolvingVoice = ref(false);
 const referenceSourceIntent = ref<"preset" | "custom" | null>(null);
+const presetTree = ref<CatalogTreeItem[]>([]);
+const isLoadingPresetTree = ref(false);
+const presetTreeError = ref<string | null>(null);
 
 function isMixedValue(value: unknown): value is typeof MIXED_VALUE {
   return value === MIXED_VALUE;
@@ -216,7 +228,65 @@ function setVoices(voices: VoiceProfile[]) {
 export function useParameterPanel() {
   const editor = useWorkspaceEditor();
 
-  const scopeContext = computed<ParameterPanelScopeContext>(() => {
+  async function loadPresetTree(force = false): Promise<void> {
+    if (isLoadingPresetTree.value) return;
+    if (!force && presetTree.value.length > 0) return;
+    isLoadingPresetTree.value = true;
+    presetTreeError.value = null;
+    try {
+      const nextTree = await getModelCatalogTree();
+      presetTree.value = nextTree;
+      editor.reconcileWorkingPresetsWithCatalog(nextTree);
+    } catch (error) {
+      presetTreeError.value = extractCatalogError(error).message;
+    } finally {
+      isLoadingPresetTree.value = false;
+    }
+  }
+
+  function refreshPresetTree(tree: CatalogTreeItem[]) {
+    presetTree.value = tree;
+    editor.reconcileWorkingPresetsWithCatalog(tree);
+  }
+
+  function applyPresetDefaultsToCurrentScope(
+    defaults: Record<string, unknown>,
+    historyLabel: string,
+  ) {
+    const patch: RenderProfilePatch = {};
+    for (const key of ["speed", "top_k", "top_p", "temperature", "noise_scale"] as const) {
+      const value = defaults[key];
+      if (typeof value === "number" && Number.isFinite(value)) {
+        patch[key] = value;
+      }
+    }
+    const hasProfilePatch = Object.keys(patch).length > 0;
+    if (scopeContext.value.scope === "session") {
+      const pauseLength =
+        typeof defaults.pause_length === "number" && Number.isFinite(defaults.pause_length)
+          ? defaults.pause_length
+          : undefined;
+      if (!hasProfilePatch && pauseLength === undefined) return false;
+      return editor.patchProjectDefaults(
+        {
+          ...(hasProfilePatch ? { renderProfilePatch: patch } : {}),
+          ...(pauseLength !== undefined ? { defaultPauseDurationSeconds: pauseLength } : {}),
+        },
+        { historyLabel },
+      );
+    }
+    if (scopeContext.value.scope === "segment" || scopeContext.value.scope === "batch") {
+      if (!hasProfilePatch) return false;
+      return editor.patchSegmentsConfig(
+        scopeContext.value.segmentIds,
+        { renderProfilePatch: patch },
+        { historyLabel },
+      );
+    }
+    return false;
+  }
+
+   const scopeContext = computed<ParameterPanelScopeContext>(() => {
     const sel = editor.selection.value;
     if (sel.kind === "edge") {
       return resolveParameterScope({ selectedSegmentIds: new Set(), selectedEdgeId: sel.edgeKey });
@@ -331,6 +401,11 @@ export function useParameterPanel() {
       voiceBinding: {
         voice_id: voiceId,
         model_key: modelKey,
+        // 段级/批量作用域也必须投影完整 catalog 身份，否则「模型 → 预设」无法回显当前选择
+        model_id: mergeField(bindings.map((b) => b?.model_id ?? null)),
+        model_revision: mergeField(bindings.map((b) => b?.model_revision ?? null)),
+        preset_id: mergeField(bindings.map((b) => b?.preset_id ?? null)),
+        preset_revision: mergeField(bindings.map((b) => b?.preset_revision ?? null)),
         sovits_path: mergeField(bindings.map((b) => b?.sovits_path ?? null)),
         gpt_path: mergeField(bindings.map((b) => b?.gpt_path ?? null)),
       },
@@ -500,6 +575,133 @@ export function useParameterPanel() {
     }
   }
 
+  function resolveCurrentModelPreset(): {
+    modelId: string | null;
+    presetId: string | null;
+  } {
+    const vb = displayValues.value.voiceBinding;
+    const rawModel = vb.model_id;
+    const rawPreset = vb.preset_id;
+    const rawVoice = vb.voice_id;
+
+    let modelId =
+      rawModel !== MIXED_VALUE && isConcreteString(rawModel) ? rawModel : null;
+    const presetId =
+      rawPreset !== MIXED_VALUE && isConcreteString(rawPreset) ? rawPreset : null;
+
+    // 兼容旧绑定：后端历史记录可能只带 voice_id/model_key 而无 model_id，
+    // 此时若 voice_id 恰好等于目录树中的模型标识，则用它回填以正确回显。
+    if (!modelId && rawVoice !== MIXED_VALUE && isConcreteString(rawVoice)) {
+      const matchesCatalog = presetTree.value.some(
+        (item) => item.model.model_id === rawVoice,
+      );
+      if (matchesCatalog) modelId = rawVoice;
+    }
+
+    return { modelId, presetId };
+  }
+
+  async function selectModelPreset(modelId: string, presetId: string) {
+    if (!modelId || !presetId || !editor.canWriteLocal.value) return;
+    const capturedEpoch = editor.bumpVoiceEpoch();
+    const capturedScope = {
+      ...scopeContext.value,
+      segmentIds: [...scopeContext.value.segmentIds],
+    };
+
+    isResolvingVoice.value = true;
+    try {
+      let tree = presetTree.value;
+      if (tree.length === 0) {
+        tree = await getModelCatalogTree();
+        presetTree.value = tree;
+      }
+      const item = tree.find((entry) => entry.model.model_id === modelId) ?? null;
+      if (!item) {
+        ElMessage.error("未找到该模型，无法切换预设。");
+        return;
+      }
+      const presets = resolvePresetsForModel(tree, modelId);
+      const preset = presets.find((p) => p.preset_id === presetId) ?? null;
+      if (!preset) {
+        ElMessage.error("该预设不属于当前模型，已取消切换。");
+        return;
+      }
+      if (capturedEpoch !== editor.getVoiceEpoch() || !editor.canWriteLocal.value) {
+        return;
+      }
+
+      const bindingPatch: VoiceBindingPatch = {
+        model_id: item.model.model_id,
+        model_revision: item.model.model_revision,
+        preset_id: preset.preset_id,
+        preset_revision: preset.preset_revision,
+        voice_id: item.model.model_id,
+        model_key: item.model.model_id,
+      };
+
+      referenceSourceIntent.value = null;
+      if (capturedScope.scope === "session") {
+        editor.patchProjectDefaults(
+          { voiceBindingPatch: bindingPatch },
+          { historyLabel: "切换默认预设", expectedVoiceEpoch: capturedEpoch },
+        );
+      } else if (capturedScope.scope === "segment" || capturedScope.scope === "batch") {
+        editor.patchSegmentsConfig(
+          capturedScope.segmentIds,
+          { voiceBindingPatch: bindingPatch },
+          { historyLabel: "切换段预设", expectedVoiceEpoch: capturedEpoch },
+        );
+      }
+    } catch (error) {
+      ElMessage.error(extractCatalogError(error).message);
+    } finally {
+      if (capturedEpoch === editor.getVoiceEpoch()) {
+        isResolvingVoice.value = false;
+      }
+    }
+  }
+
+  async function deletePresetInScope(modelId: string, presetId: string): Promise<boolean> {
+    try {
+      await deleteModelPreset(modelId, presetId);
+    } catch (error) {
+      ElMessage.error(extractCatalogError(error).message);
+      return false;
+    }
+    const remaining = resolvePresetsForModel(presetTree.value, modelId).filter(
+      (p) => p.preset_id !== presetId,
+    );
+    presetTree.value = presetTree.value.map((item) =>
+      item.model.model_id === modelId
+        ? { ...item, presets: remaining }
+        : item,
+    );
+    editor.reconcileWorkingPresetsWithCatalog(presetTree.value);
+    const current = resolveCurrentModelPreset();
+    if (current.modelId === modelId && current.presetId === presetId) {
+      const fallback = pickDefaultPreset(modelId, remaining);
+      if (fallback) {
+        await selectModelPreset(modelId, fallback.preset_id);
+      }
+    }
+    return true;
+  }
+
+  function applyPresetDefaultsOfCurrentPreset(): boolean {
+    const current = resolveCurrentModelPreset();
+    if (!current.modelId || !current.presetId) return false;
+    const preset =
+      resolvePresetsForModel(presetTree.value, current.modelId).find(
+        (p) => p.preset_id === current.presetId,
+      ) ?? null;
+    if (!preset?.defaults) return false;
+    return applyPresetDefaultsToCurrentScope(
+      preset.defaults as Record<string, unknown>,
+      "应用预设默认参数",
+    );
+  }
+
   function applyReferenceOverridePatch(overridePatch: ReferenceBindingOverridePatch, label: string) {
     const patch: RenderProfilePatch = { reference_override: overridePatch };
     if (scopeContext.value.scope === "session") {
@@ -646,11 +848,21 @@ export function useParameterPanel() {
     isSubmitting,
     isResolvingVoice,
     isMixedValue,
+    presetTree,
+    isLoadingPresetTree,
+    presetTreeError,
+    loadPresetTree,
+    refreshPresetTree,
+    resolveCurrentModelPreset,
     setVoices,
     beginParameterGesture,
     commitParameterGesture,
     updateRenderProfileField,
     selectVoice,
+    selectModelPreset,
+    deletePresetInScope,
+    applyPresetDefaultsOfCurrentPreset,
+    applyPresetDefaultsToCurrentScope,
     updateReferenceSource,
     updateReferenceField,
     applyUploadedReferenceAudio,

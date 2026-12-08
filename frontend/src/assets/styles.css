@@ -159,6 +159,23 @@ html.dark {
   outline-offset: 2px;
 }
 
+/*
+ * Element Plus 表单控件（select / input / textarea）自带圆角聚焦环（box-shadow），
+ * 全局方形 focus-visible 描边会叠成突兀的矩形边框，这里改为只保留组件自身聚焦样式。
+ */
+.el-select__wrapper:focus-visible,
+.el-select__wrapper.is-focused,
+.el-select__input:focus-visible,
+.el-select__input:focus,
+.el-input__wrapper:focus-visible,
+.el-input__wrapper.is-focus,
+.el-input__inner:focus-visible,
+.el-input__inner:focus,
+.el-textarea__inner:focus-visible,
+.el-textarea__inner:focus {
+  outline: none;
+}
+
 @keyframes audio-bars {
   0%, 100% { height: 20%; }
   50% { height: 80%; }
@@ -253,6 +270,34 @@ html.dark .el-slider__button:hover, html.dark .el-slider__button.hover { box-sha
 }
 .el-dialog {
   --el-dialog-bg-color: var(--color-window-bg) !important;
+}
+
+/* 预设编辑浮窗：使用不透明卡片底色，避免透出背后内容；统一圆角与内边距 */
+.el-dialog.preset-editor-dialog {
+  background-color: var(--color-card) !important;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-card-hover);
+  overflow: hidden;
+}
+
+.el-dialog.preset-editor-dialog .el-dialog__header {
+  margin-right: 0;
+  padding: 18px 20px 6px;
+}
+
+.el-dialog.preset-editor-dialog .el-dialog__title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--color-foreground);
+}
+
+.el-dialog.preset-editor-dialog .el-dialog__body {
+  padding: 12px 20px 8px;
+}
+
+.el-dialog.preset-editor-dialog .el-dialog__footer {
+  padding: 8px 20px 18px;
 }
 .el-drawer {
   --el-drawer-bg-color: var(--color-window-bg) !important;

@@ -3,7 +3,8 @@ import { ref, computed, watch, nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
 import type { VoiceProfile, AudioHistoryItem } from '@/types/tts'
 import { synthesizeSpeechWithMeta, deleteSynthesisResult } from '@/api/tts'
-import { fetchVoices } from '@/api/voices'
+import { getModelCatalogTree } from '@/api/modelCatalog'
+import { buildVoiceProfilesFromCatalog } from '@/features/catalogVoiceProfiles'
 import { useAudioQueue } from '@/composables/useAudioQueue'
 import VoiceSelect from '@/components/VoiceSelect.vue'
 import InferenceSettingsPanel from '@/components/InferenceSettingsPanel.vue'
@@ -21,9 +22,7 @@ const selectedVoice = computed(() =>
   voices.value.find(v => v.name === selectedVoiceName.value) ?? null
 )
 
-// Reference audio
-const refSource = ref<'preset' | 'custom'>('preset')
-const customRefFile = ref<File | null>(null)
+// Reference audio：统一由「模型 → 预设」提供，不再支持临时上传双轨
 const refText = ref('')
 const refLang = ref('auto')
 
@@ -84,8 +83,6 @@ watch(selectedVoice, (voice) => {
   }
   refText.value = voice.ref_text
   refLang.value = voice.ref_lang
-  refSource.value = 'preset'
-  customRefFile.value = null
 })
 
 function buildCachePayload(): Record<string, unknown> {
@@ -118,9 +115,6 @@ async function handleInference() {
       input: inputText.value,
       voice: selectedVoiceName.value,
       ...params.value,
-      ...(refSource.value === 'custom' && customRefFile.value
-        ? { ref_audio_file: customRefFile.value, ref_text: refText.value, ref_lang: refLang.value }
-        : {}),
     })
 
     const blobUrl = URL.createObjectURL(synthesis.blob)
@@ -210,7 +204,7 @@ async function handleDeleteResult(item: AudioHistoryItem) {
 // Init
 async function init() {
   try {
-    voices.value = await fetchVoices()
+    voices.value = buildVoiceProfilesFromCatalog(await getModelCatalogTree())
     if (voices.value.length === 0) return
 
     // 恢复缓存
@@ -289,46 +283,32 @@ init()
         <!-- Reference audio -->
         <section class="bg-card rounded-card p-4 shadow-card border border-border dark:border-transparent animate-fall">
           <h3 class="text-[13px] font-semibold text-foreground mb-3">参考音频</h3>
-          <el-radio-group v-model="refSource" class="mb-3">
-            <el-radio value="preset">模型预设</el-radio>
-            <el-radio value="custom">自定义上传</el-radio>
-          </el-radio-group>
-
-          <!-- Preset -->
-          <div v-if="refSource === 'preset' && selectedVoice" class="text-xs text-muted-fg">
+          <div v-if="selectedVoice" class="text-xs text-muted-fg">
             {{ selectedVoice.ref_audio.split('/').pop() }}
           </div>
+          <p v-else class="text-xs text-muted-fg">请先选择模型</p>
 
-          <!-- Custom -->
-          <div v-if="refSource === 'custom'">
-            <el-upload
-              :auto-upload="false" accept=".wav,.mp3,.flac" :limit="1" drag class="w-full"
-              :on-change="(f: any) => customRefFile = f.raw"
-            >
-              <p class="text-sm text-muted-fg">拖拽或点击上传参考音频</p>
-            </el-upload>
-          </div>
-
-          <!-- Reference text -->
           <div class="mt-3">
             <label class="text-[13px] font-semibold text-foreground block mb-1.5">参考文本</label>
             <el-input
               v-model="refText" type="textarea" :rows="2"
-              :readonly="refSource === 'preset'"
+              readonly
               placeholder="参考音频对应的文本"
             />
           </div>
 
-          <!-- Reference language -->
           <div class="mt-3 flex items-center gap-2">
             <label class="text-[13px] font-semibold text-foreground whitespace-nowrap">语言</label>
-            <el-select v-model="refLang" size="small" class="w-24">
+            <el-select v-model="refLang" size="small" class="w-24" disabled>
               <el-option value="auto" label="自动" />
               <el-option value="zh" label="中文" />
               <el-option value="en" label="英文" />
               <el-option value="ja" label="日文" />
             </el-select>
           </div>
+          <p class="mt-2 text-[11px] text-muted-fg">
+            参考音频与文本来自所选模型的预设，旧版临时上传路径已废止。
+          </p>
         </section>
 
         <!-- Inference params -->

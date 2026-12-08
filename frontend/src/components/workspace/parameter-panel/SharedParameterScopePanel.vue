@@ -1,26 +1,37 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
-import { ElMessage } from "element-plus";
+import { computed, onMounted, ref, watch } from "vue";
+import { ElMessage, ElMessageBox } from "element-plus";
 
-import { uploadEditSessionReferenceAudio } from "@/api/editSession";
-import VoiceSelect from "@/components/VoiceSelect.vue";
+import { getModelCatalogTree, type ModelPreset } from "@/api/modelCatalog";
+import { useGlobalInitConfig } from "@/composables/useGlobalInitConfig";
 import { useParameterPanel } from "@/composables/useParameterPanel";
+import { useWorkspaceEditor } from "@/composables/useWorkspaceEditor";
+import { pickDefaultPreset } from "@/features/modelPresetTree";
 import type { VoiceProfile } from "@/types/tts";
+import { countCustomizedSegments } from "@/utils/workspaceDocKernel";
 
-import RuntimeInferenceSettingsPanel from "./RuntimeInferenceSettingsPanel.vue";
+import GlobalParameterPanel from "./GlobalParameterPanel.vue";
 import { MIXED_VALUE } from "./resolveEffectiveParameters";
 
 const props = defineProps<{
   voices: VoiceProfile[];
-  title: string;
-  hint: string;
+  title?: string;
+  hint?: string;
 }>();
 
 const panel = useParameterPanel();
-const isUploadingReferenceAudio = ref(false);
+const editor = useWorkspaceEditor();
+const globalConfig = useGlobalInitConfig();
+
 const inputsDisabled = computed(
-  () => panel.isSubmitting.value || panel.isResolvingVoice.value || panel.resolvedStatus.value !== "ready",
+  () =>
+    panel.isSubmitting.value ||
+    panel.isResolvingVoice.value ||
+    panel.resolvedStatus.value !== "ready",
 );
+
+const isReadOnly = ref(false);
+
 const scopeStatusMessage = computed(() => {
   if (panel.resolvedStatus.value === "resolving") {
     return "正在同步当前作用域的正式参数，暂时不可编辑。";
@@ -28,7 +39,7 @@ const scopeStatusMessage = computed(() => {
   if (panel.resolvedStatus.value === "unresolved") {
     return "当前作用域的正式参数引用暂不可解析，请稍后重试或重新选择范围。";
   }
-  return null;
+  return panel.presetTreeError.value;
 });
 
 watch(
@@ -39,223 +50,255 @@ watch(
   { immediate: true, deep: true },
 );
 
-function isMixed(value: unknown): value is typeof MIXED_VALUE {
-  return value === MIXED_VALUE;
-}
-
-function asString(
-  value: string | typeof MIXED_VALUE | null | undefined,
-): string {
-  if (value === null || value === undefined || isMixed(value)) {
-    return "";
-  }
-  return value;
-}
-
-const selectedVoiceId = computed(() => {
-  return asString(panel.displayValues.value.voiceBinding.voice_id);
+onMounted(() => {
+  void panel.loadPresetTree(true);
 });
 
-const selectedVoice = computed(() => {
-  return (
-    props.voices.find((voice) => voice.name === selectedVoiceId.value) ?? null
+const currentIdentity = computed(() => panel.resolveCurrentModelPreset());
+
+const modelId = computed(() => currentIdentity.value.modelId ?? "");
+const presetId = computed(() => currentIdentity.value.presetId ?? "");
+
+const mixedModel = computed(
+  () => panel.displayValues.value.voiceBinding.model_id === MIXED_VALUE,
+);
+const mixedPreset = computed(
+  () => panel.displayValues.value.voiceBinding.preset_id === MIXED_VALUE,
+);
+const mixedMask = computed(
+  () =>
+    panel.displayValues.value.renderProfile.speed === MIXED_VALUE ||
+    panel.displayValues.value.renderProfile.temperature === MIXED_VALUE,
+);
+
+const customizedSegmentCount = computed(() =>
+  countCustomizedSegments(editor.working.value, editor.baseline.value),
+);
+
+async function handleModelChange(nextModelId: string) {
+  const modelItem = panel.presetTree.value.find(
+    (item) => item.model.model_id === nextModelId,
   );
-});
+  const target = pickDefaultPreset(nextModelId, modelItem?.presets ?? []);
+  if (!target) {
+    ElMessage.warning("该模型下没有可用预设，请先新建预设。");
+    return;
+  }
+  await panel.selectModelPreset(nextModelId, target.preset_id);
+}
 
-const referenceState = computed(() => panel.displayValues.value.reference);
-const refSource = computed<"preset" | "custom">({
-  get() {
-    return referenceState.value.source === "custom" ? "custom" : "preset";
-  },
-  set(value) {
-    panel.updateReferenceSource(value);
-  },
-});
+async function handlePresetChange(payload: {
+  modelId: string;
+  presetId: string;
+}) {
+  await panel.selectModelPreset(payload.modelId, payload.presetId);
+}
 
-async function updateVoice(voiceId: string) {
-  try {
-    await panel.selectVoice(voiceId);
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : "无法读取该音色的模型身份");
+function handleParam(payload: { field: string; value: number }) {
+  if (payload.field === "pause_length") {
+    handleDefaultPause(payload.value);
+    return;
+  }
+  panel.updateRenderProfileField(
+    payload.field as "speed" | "temperature" | "top_p" | "top_k" | "noise_scale",
+    payload.value,
+  );
+}
+
+function handleDefaultPause(value: number) {
+  if (panel.scopeContext.value.scope !== "session") {
+    ElMessage.info("段间停顿请在段与段之间的停顿胶囊上调整。");
+    return;
+  }
+  editor.patchProjectDefaults(
+    { defaultPauseDurationSeconds: value },
+    { historyLabel: "调整项目默认段间停顿" },
+  );
+}
+
+function handleGestureStart() {
+  panel.beginParameterGesture();
+}
+
+function handleGestureEnd() {
+  panel.commitParameterGesture();
+}
+
+function handleApplyPresetDefaults() {
+  const ok = panel.applyPresetDefaultsOfCurrentPreset();
+  if (!ok) {
+    ElMessage.info("当前预设未提供默认参数，或当前作用域暂不可写。");
   }
 }
 
-function handleRuntimeUpdate(
-  field: "speed" | "top_k" | "top_p" | "temperature" | "noise_scale",
-  value: number,
-) {
-  panel.updateRenderProfileField(field, value);
+async function handleDeletePreset(payload: {
+  modelId: string;
+  presetId: string;
+}) {
+  const ok = await panel.deletePresetInScope(payload.modelId, payload.presetId);
+  if (ok) {
+    globalConfig.refreshCatalogTree(panel.presetTree.value);
+    ElMessage.success("预设已删除。");
+  }
 }
 
-async function handleReferenceAudioUpload(file: { raw?: File }) {
-  if (inputsDisabled.value) {
-    return;
-  }
-  if (!(file.raw instanceof File)) {
-    return;
-  }
+async function refreshTree() {
+  const tree = await getModelCatalogTree();
+  panel.refreshPresetTree(tree);
+  globalConfig.refreshCatalogTree(tree);
+}
 
-  isUploadingReferenceAudio.value = true;
+async function handlePresetSaved(payload: {
+  preset: ModelPreset;
+  mode: "create" | "edit";
+}) {
   try {
-    const response = await uploadEditSessionReferenceAudio(file.raw);
-    panel.applyUploadedReferenceAudio(response);
-    ElMessage.success(`参考音频已上传：${response.filename}`);
-  } catch (error) {
-    ElMessage.error(
-      error instanceof Error
-        ? `参考音频上传失败: ${error.message}`
-        : "参考音频上传失败",
+    await refreshTree();
+  } catch {
+    // 若目录刷新失败，回退将返回预设写入本地树，避免后续自动选择失败
+    const nextTree = panel.presetTree.value.map((item) =>
+      item.model.model_id === payload.preset.model_id
+        ? {
+            ...item,
+            presets: [
+              ...item.presets.filter(
+                (preset) => preset.preset_id !== payload.preset.preset_id,
+              ),
+              payload.preset,
+            ],
+          }
+        : item,
     );
-  } finally {
-    isUploadingReferenceAudio.value = false;
+    panel.refreshPresetTree(nextTree);
+    globalConfig.refreshCatalogTree(nextTree);
+  }
+  const shouldSyncBinding =
+    payload.mode === "create" ||
+    (payload.mode === "edit" &&
+      currentIdentity.value.modelId === payload.preset.model_id &&
+      currentIdentity.value.presetId === payload.preset.preset_id);
+  if (shouldSyncBinding) {
+    // 新建后自动绑定，或编辑当前绑定预设后同步最新 preset_revision
+    await panel.selectModelPreset(payload.preset.model_id, payload.preset.preset_id);
   }
 }
+
+const projectDefaultsApplyPending = ref(false);
+
+async function handleApplyDefaultsToAll() {
+  if (customizedSegmentCount.value === 0) {
+    editor.applyDefaultsToAllSegments();
+    return;
+  }
+  projectDefaultsApplyPending.value = true;
+  try {
+    await ElMessageBox.confirm(
+      `将用「项目默认配置」覆盖全部 ${editor.working.value.segments.length} 段，其中 ${customizedSegmentCount.value} 段已有单独的自定义参数，覆盖后这些自定义会被清除。`,
+      "应用到全部段",
+      {
+        type: "warning",
+        confirmButtonText: "覆盖并应用",
+        cancelButtonText: "取消",
+      },
+    );
+  } catch {
+    return;
+  } finally {
+    projectDefaultsApplyPending.value = false;
+  }
+  const ok = editor.applyDefaultsToAllSegments();
+  if (ok) {
+    ElMessage.success("已应用到全部段（可 Ctrl+Z 撤销）。");
+  }
+}
+
+defineExpose({
+  isReadOnly,
+});
 </script>
 
 <template>
-  <p
-    v-if="scopeStatusMessage"
-    class="mb-3 rounded-card border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-muted-fg"
-  >
-    {{ scopeStatusMessage }}
-  </p>
-
-  <section class="bg-card rounded-card p-4 shadow-card border border-border dark:border-transparent animate-fall">
-    <h3 class="text-[13px] font-semibold text-foreground mb-3 flex items-center">
-      目标音色<span v-if="panel.dirtyFields.value.has('voiceBinding.voice_id')" class="text-red-500 font-bold ml-0.5">*</span>
-    </h3>
-    <VoiceSelect
-      :model-value="selectedVoiceId"
-      :voices="voices"
-      :disabled="inputsDisabled"
-      :placeholder="
-        isMixed(panel.displayValues.value.voiceBinding.voice_id)
-          ? '多个音色'
-          : '选择模型'
-      "
-      @update:model-value="updateVoice"
-    />
-    <p v-if="selectedVoice" class="text-[12px] text-muted-fg mt-2">
-      {{ selectedVoice.description }}
-    </p>
+  <div class="space-y-4">
     <p
-      v-else-if="isMixed(panel.displayValues.value.voiceBinding.voice_id)"
-      class="text-[12px] text-muted-fg mt-2"
+      v-if="scopeStatusMessage"
+      class="mb-1 rounded-card border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-muted-fg"
     >
-      当前选择包含多个音色，修改后将统一覆盖为同一音色。
+      {{ scopeStatusMessage }}
     </p>
-  </section>
 
-  <section class="bg-card rounded-card p-4 shadow-card border border-border dark:border-transparent animate-fall">
-    <h3 class="text-[13px] font-semibold text-foreground mb-3 flex items-center">
-      参考音频<span v-if="panel.dirtyFields.value.has('reference.source') || panel.dirtyFields.value.has('reference.reference_audio_path') || panel.dirtyFields.value.has('reference.reference_text') || panel.dirtyFields.value.has('reference.reference_language')" class="text-red-500 font-bold ml-0.5">*</span>
-    </h3>
-    <el-radio-group v-model="refSource" class="mb-3" :disabled="inputsDisabled">
-      <el-radio value="preset">模型预设</el-radio>
-      <el-radio value="custom">自定义上传</el-radio>
-    </el-radio-group>
+    <GlobalParameterPanel
+      :tree="panel.presetTree.value"
+      :model-id="modelId"
+      :preset-id="presetId"
+      :speed="
+        panel.displayValues.value.renderProfile.speed === MIXED_VALUE
+          ? null
+          : panel.displayValues.value.renderProfile.speed
+      "
+      :temperature="
+        panel.displayValues.value.renderProfile.temperature === MIXED_VALUE
+          ? null
+          : panel.displayValues.value.renderProfile.temperature
+      "
+      :top-p="
+        panel.displayValues.value.renderProfile.top_p === MIXED_VALUE
+          ? null
+          : panel.displayValues.value.renderProfile.top_p
+      "
+      :top-k="
+        panel.displayValues.value.renderProfile.top_k === MIXED_VALUE
+          ? null
+          : panel.displayValues.value.renderProfile.top_k
+      "
+      :noise-scale="
+        panel.displayValues.value.renderProfile.noise_scale === MIXED_VALUE
+          ? null
+          : panel.displayValues.value.renderProfile.noise_scale
+      "
+      :pause-length="editor.projectDefaults.value.defaultPauseDurationSeconds"
+      :disabled="inputsDisabled"
+      :loading="panel.isLoadingPresetTree.value"
+      :mixed-model="mixedModel"
+      :mixed-preset="mixedPreset"
+      :mixed-mask="mixedMask"
+      :show-pause="panel.scopeContext.value.scope === 'session'"
+      :show-crud="true"
+      :show-apply-preset-defaults="true"
+      :apply-preset-defaults-disabled="inputsDisabled"
+      @update:model="handleModelChange"
+      @update:preset="handlePresetChange"
+      @update:param="handleParam"
+      @gesture-start="handleGestureStart"
+      @gesture-end="handleGestureEnd"
+      @apply-preset-defaults="handleApplyPresetDefaults"
+      @delete-preset="handleDeletePreset"
+      @preset-saved="handlePresetSaved"
+    />
 
-    <div
-      v-if="refSource === 'preset' && referenceState.preset_audio_path"
-      class="text-xs text-muted-fg"
+    <section
+      v-if="panel.scopeContext.value.scope === 'session'"
+      class="bg-card rounded-card p-4 shadow-card border border-border dark:border-transparent animate-fall"
     >
-      {{ asString(referenceState.preset_audio_path).split("/").pop() }}
-    </div>
-
-    <div v-if="refSource === 'custom'" class="mb-3">
-      <el-upload
-        :auto-upload="false"
-        accept=".wav,.mp3,.flac"
-        :limit="1"
-        drag
-        class="w-full"
-        :show-file-list="false"
-        :on-change="handleReferenceAudioUpload"
-        :disabled="inputsDisabled || isUploadingReferenceAudio"
-      >
-        <p class="text-sm text-muted-fg">
-          {{
-            isUploadingReferenceAudio
-              ? "正在上传参考音频..."
-              : "拖拽或点击上传参考音频"
-          }}
-        </p>
-      </el-upload>
-
-      <div class="mt-3">
-        <label class="text-[13px] font-semibold text-foreground block mb-1.5 flex items-center"
-          >参考音频路径<span v-if="panel.dirtyFields.value.has('reference.reference_audio_path')" class="text-red-500 font-bold ml-0.5">*</span></label
-        >
-        <el-input
-          :model-value="asString(referenceState.reference_audio_path)"
-          :readonly="true"
-          :disabled="inputsDisabled"
-          :placeholder="
-            isMixed(referenceState.reference_audio_path)
-              ? '多个值'
-              : '例如：voices/demo.wav'
-          "
-        />
-      </div>
-    </div>
-
-    <div class="mt-3 space-y-3">
-      <div>
-        <label class="text-[13px] font-semibold text-foreground block mb-1.5 flex items-center"
-          >参考文本<span v-if="panel.dirtyFields.value.has('reference.reference_text')" class="text-red-500 font-bold ml-0.5">*</span></label
-        >
-        <el-input
-          :model-value="asString(referenceState.reference_text)"
-          type="textarea"
-          :rows="2"
-          :readonly="refSource === 'preset' || inputsDisabled"
-          :disabled="inputsDisabled"
-          :placeholder="
-            isMixed(referenceState.reference_text)
-              ? '多个值'
-              : '参考音频对应的文本'
-          "
-          @update:model-value="
-            panel.updateReferenceField('reference_text', $event || null)
-          "
-        />
-      </div>
-
-      <div class="flex flex-col gap-1.5 self-start">
-        <label class="text-[13px] font-semibold text-foreground flex items-center"
-          >参考语言<span v-if="panel.dirtyFields.value.has('reference.reference_language')" class="text-red-500 font-bold ml-0.5">*</span></label
-        >
-        <el-select
-          :model-value="asString(referenceState.reference_language)"
-          :disabled="inputsDisabled"
+      <div class="flex items-start justify-between gap-3">
+        <div class="min-w-0">
+          <h3 class="text-[13px] font-semibold text-foreground">应用到全部段</h3>
+          <p class="mt-1 text-[11px] text-muted-fg">
+            将当前「项目默认配置」应用到全部 {{ editor.working.value.segments.length }} 段。
+            <template v-if="customizedSegmentCount > 0">
+              其中 {{ customizedSegmentCount }} 段已有单独的自定义参数，覆盖后可 Ctrl+Z 撤销。
+            </template>
+          </p>
+        </div>
+        <el-button
           size="small"
-          class="!w-min"
-          style="min-width: 90px"
-          :placeholder="
-            isMixed(referenceState.reference_language)
-              ? '多个值'
-              : '选择语言'
-          "
-          @update:model-value="
-            panel.updateReferenceField('reference_language', $event || null)
-          "
+          plain
+          :loading="projectDefaultsApplyPending"
+          :disabled="inputsDisabled"
+          @click="handleApplyDefaultsToAll"
         >
-          <el-option value="auto" label="自动" />
-          <el-option value="zh" label="中文" />
-          <el-option value="en" label="英文" />
-          <el-option value="ja" label="日文" />
-        </el-select>
+          应用到全部段
+        </el-button>
       </div>
-    </div>
-  </section>
-
-  <RuntimeInferenceSettingsPanel
-    :values="panel.displayValues.value.renderProfile"
-    :status="panel.resolvedStatus.value"
-    :disabled="inputsDisabled"
-    :dirty-fields="new Set(panel.dirtyFields.value)"
-    @gesture-start="panel.beginParameterGesture()"
-    @gesture-end="panel.commitParameterGesture()"
-    @update="handleRuntimeUpdate"
-  />
+    </section>
+  </div>
 </template>

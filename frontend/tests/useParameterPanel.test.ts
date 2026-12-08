@@ -186,4 +186,50 @@ describe("useParameterPanel (Phase 5 projection + editor intent)", () => {
     panel.updateEdgeField("pause_duration_seconds", 0.55);
     expect(panel.displayValues.value.edge?.pause_duration_seconds).toBe(0.55);
   });
+
+  it("session 作用域应用预设默认参数时同步更新默认停顿，segment/batch 作用域不修改项目停顿", async () => {
+    const state = makeReadyState(1, 1);
+    editorApiMock.getEditorState.mockResolvedValue(state);
+
+    const { useWorkspaceEditor } = await import("../src/composables/useWorkspaceEditor");
+    const { useParameterPanel } = await import("../src/composables/useParameterPanel");
+    const editor = useWorkspaceEditor();
+    const panel = useParameterPanel();
+    await editor.hydrateFromSession();
+
+    // 1. session 作用域仅含 pause_length 也能生效
+    expect(panel.scopeContext.value.scope).toBe("session");
+    expect(panel.applyPresetDefaultsToCurrentScope({ pause_length: 0.55 }, "仅应用停顿")).toBe(true);
+    expect(editor.projectDefaults.value.defaultPauseDurationSeconds).toBe(0.55);
+
+    // 2. session 作用域同时含采样参数和 pause_length
+    expect(
+      panel.applyPresetDefaultsToCurrentScope(
+        { speed: 1.25, pause_length: 0.45 },
+        "应用完整预设默认",
+      ),
+    ).toBe(true);
+    expect(panel.displayValues.value.renderProfile.speed).toBe(1.25);
+    expect(editor.projectDefaults.value.defaultPauseDurationSeconds).toBe(0.45);
+
+    // 3. segment 作用域忽略仅含 pause_length，且不改项目停顿
+    editor.selectSegment("seg-1", { autoPlay: false });
+    expect(panel.scopeContext.value.scope).toBe("segment");
+    expect(panel.applyPresetDefaultsToCurrentScope({ pause_length: 0.8 }, "段作用域停顿")).toBe(false);
+    expect(editor.projectDefaults.value.defaultPauseDurationSeconds).toBe(0.45);
+    expect(
+      panel.applyPresetDefaultsToCurrentScope(
+        { speed: 1.4, pause_length: 0.9 },
+        "段作用域预设默认",
+      ),
+    ).toBe(true);
+    expect(panel.displayValues.value.renderProfile.speed).toBe(1.4);
+    expect(editor.projectDefaults.value.defaultPauseDurationSeconds).toBe(0.45);
+
+    // 4. batch 作用域同样不改项目停顿
+    editor.toggleSelectSegment("seg-2");
+    expect(panel.scopeContext.value.scope).toBe("batch");
+    expect(panel.applyPresetDefaultsToCurrentScope({ pause_length: 1.1 }, "批量停顿")).toBe(false);
+    expect(editor.projectDefaults.value.defaultPauseDurationSeconds).toBe(0.45);
+  });
 });
