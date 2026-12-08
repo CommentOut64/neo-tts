@@ -1,3 +1,5 @@
+import type { CatalogTreeItem, ModelPreset } from "@/api/modelCatalog";
+import { pickDefaultPreset, resolvePresetsForModel } from "@/features/modelPresetTree";
 import type {
   ApplyChangesRequest,
   ApplyEdgePatch,
@@ -200,7 +202,7 @@ function resolveEffectiveBindingForBaselineSegment(
 
 function hasSegmentOwnProfileOverride(
   baseline: CommittedBaseline,
-  segBase: CommittedSegmentBaseline,
+  segBase: Pick<CommittedSegmentBaseline, "renderProfileId">,
 ): boolean {
   if (!segBase.renderProfileId) return false;
   const profile = baseline.renderProfilesById[segBase.renderProfileId];
@@ -209,7 +211,7 @@ function hasSegmentOwnProfileOverride(
 
 function hasSegmentOwnBindingOverride(
   baseline: CommittedBaseline,
-  segBase: CommittedSegmentBaseline,
+  segBase: Pick<CommittedSegmentBaseline, "voiceBindingId">,
 ): boolean {
   if (!segBase.voiceBindingId) return false;
   const binding = baseline.voiceBindingsById[segBase.voiceBindingId];
@@ -238,6 +240,13 @@ function pruneProfilePatchAgainstEffective(
   return Object.keys(next).length > 0 ? (next as RenderProfilePatch) : null;
 }
 
+const CATALOG_IDENTITY_FIELDS = [
+  "model_id",
+  "model_revision",
+  "preset_id",
+  "preset_revision",
+] as const;
+
 function pruneBindingPatchAgainstEffective(
   patch: VoiceBindingPatch | null | undefined,
   effective: VoiceBinding | null,
@@ -254,7 +263,24 @@ function pruneBindingPatchAgainstEffective(
     }
     next[key] = value;
   }
-  return Object.keys(next).length > 0 ? (next as VoiceBindingPatch) : null;
+  if (Object.keys(next).length === 0) {
+    return null;
+  }
+  // 后端 VoiceBindingIdentityResolver 要求 catalog 身份字段成对原子提交；
+  // 同模型切预设时不能只保留变更的 preset_* 而剪掉未变的 model_id/model_revision。
+  const hasCatalogDiff = CATALOG_IDENTITY_FIELDS.some((field) => field in next);
+  if (hasCatalogDiff) {
+    const patchRec = patch as Record<string, unknown>;
+    const effRec = effective as unknown as Record<string, unknown> | null;
+    for (const field of CATALOG_IDENTITY_FIELDS) {
+      if (next[field] !== undefined) continue;
+      const candidate = patchRec[field] !== undefined ? patchRec[field] : effRec?.[field];
+      if (typeof candidate === "string" && candidate.length > 0) {
+        next[field] = candidate;
+      }
+    }
+  }
+  return next as VoiceBindingPatch;
 }
 
 export function resolveUid(working: WorkingDraft, idOrUid: string | null | undefined): string | null {
@@ -1293,6 +1319,69 @@ export function patchProjectDefaults(
   };
 }
 
+export function countCustomizedSegments(
+  working: WorkingDraft,
+  baseline: CommittedBaseline | null = null,
+): number {
+  let count = 0;
+  for (const seg of working.segments) {
+    const base =
+      seg.serverId && baseline ? baseline.segmentsByServerId[seg.serverId] ?? seg : seg;
+    const hasLocalBinding = Boolean(
+      seg.bindingOverride && Object.keys(seg.bindingOverride).length > 0,
+    );
+    const hasLocalProfile = Boolean(
+      seg.renderProfileOverride && Object.keys(seg.renderProfileOverride).length > 0,
+    );
+    const hasCommittedBinding = Boolean(
+      baseline && !seg.clearBindingOverride && hasSegmentOwnBindingOverride(baseline, base),
+    );
+    const hasCommittedProfile = Boolean(
+      baseline && !seg.clearRenderProfileOverride && hasSegmentOwnProfileOverride(baseline, base),
+    );
+    if (hasLocalBinding || hasLocalProfile || hasCommittedBinding || hasCommittedProfile) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function applyDefaultsToAllSegments(
+  working: WorkingDraft,
+  selection: SelectionState,
+  editingUid: string | null,
+  historyLabel = "将项目默认配置应用到全部段",
+): LocalMutationResult {
+  const next = cloneWorkingDraft(working);
+  let changed = false;
+
+  if (!next.projectDefaults.applyDefaultToAll) {
+    next.projectDefaults.applyDefaultToAll = true;
+    changed = true;
+  }
+
+  for (const seg of next.segments) {
+    if (seg.bindingOverride !== null || !seg.clearBindingOverride) {
+      seg.bindingOverride = null;
+      seg.clearBindingOverride = true;
+      changed = true;
+    }
+    if (seg.renderProfileOverride !== null || !seg.clearRenderProfileOverride) {
+      seg.renderProfileOverride = null;
+      seg.clearRenderProfileOverride = true;
+      changed = true;
+    }
+  }
+
+  return {
+    nextWorking: changed ? next : working,
+    nextSelection: selection,
+    nextEditingUid: editingUid,
+    historyLabel,
+    changed,
+  };
+}
+
 export function patchEdge(
   working: WorkingDraft,
   selection: SelectionState,
@@ -1407,12 +1496,16 @@ export function buildApplyChangesRequest(
       });
     } else if (syncState === "modified" && seg.serverId) {
       const base = baseline.segmentsByServerId[seg.serverId];
+      const effBinding = resolveEffectiveBindingForBaselineSegment(baseline, base);
+      const bindingToSend = seg.bindingOverride
+        ? pruneBindingPatchAgainstEffective(seg.bindingOverride, effBinding)
+        : null;
       segmentOps.push({
         op: "update",
         segment_id: seg.serverId,
         ...(seg.text !== base?.text ? { text: seg.text } : {}),
         ...(seg.textLanguage !== base?.textLanguage ? { text_language: seg.textLanguage } : {}),
-        ...(seg.bindingOverride ? { binding: seg.bindingOverride } : {}),
+        ...(bindingToSend ? { binding: bindingToSend } : {}),
         ...(seg.renderProfileOverride ? { render_profile: seg.renderProfileOverride } : {}),
         ...(seg.clearBindingOverride ? { clear_binding_override: true } : {}),
         ...(seg.clearRenderProfileOverride ? { clear_render_profile_override: true } : {}),
@@ -1441,13 +1534,20 @@ export function buildApplyChangesRequest(
     });
   }
 
+  const defaultBaseBinding = baseline.defaultVoiceBindingId
+    ? baseline.voiceBindingsById[baseline.defaultVoiceBindingId] ?? null
+    : null;
+  const effectiveDefaultBinding = pruneBindingPatchAgainstEffective(
+    working.projectDefaults.voiceBindingPatch,
+    defaultBaseBinding,
+  );
   const hasDefaultProfile = Object.keys(working.projectDefaults.renderProfilePatch).length > 0;
-  const hasDefaultBinding = Object.keys(working.projectDefaults.voiceBindingPatch).length > 0;
+  const hasDefaultBinding = Boolean(effectiveDefaultBinding && Object.keys(effectiveDefaultBinding).length > 0);
   const defaultConfigPatch =
     hasDefaultProfile || hasDefaultBinding
       ? {
           ...(hasDefaultProfile ? { render_profile: working.projectDefaults.renderProfilePatch } : {}),
-          ...(hasDefaultBinding ? { voice_binding: working.projectDefaults.voiceBindingPatch } : {}),
+          ...(hasDefaultBinding && effectiveDefaultBinding ? { voice_binding: effectiveDefaultBinding } : {}),
         }
       : null;
 
@@ -1633,4 +1733,149 @@ export function normalizeLegacyEnvelopeToWorking(
     next = res.nextWorking;
   }
   return next;
+}
+
+function toCatalogBindingPatch(modelId: string, modelRevision: string, preset: ModelPreset): VoiceBindingPatch {
+  return {
+    model_id: modelId,
+    model_revision: modelRevision,
+    preset_id: preset.preset_id,
+    preset_revision: preset.preset_revision,
+    voice_id: modelId,
+    model_key: modelId,
+  };
+}
+
+/**
+ * 将本地 working 草稿与最新模型预设目录树对账：
+ * 1. 清理尚未推理（未提交）却指向已删除预设的 projectDefaults / bindingOverride；
+ * 2. 若某段处于 pending/新建态且其有效预设已失效，回退到同模型可用预设；
+ * 3. 已就绪且未改动的旧预设段保持原状，不强行污染。
+ */
+export function reconcileWorkingPresetsWithCatalog(
+  baseline: CommittedBaseline | null,
+  working: WorkingDraft,
+  catalogTree: CatalogTreeItem[],
+): { nextWorking: WorkingDraft; changed: boolean } {
+  if (!baseline || catalogTree.length === 0) {
+    return { nextWorking: working, changed: false };
+  }
+
+  const modelNodeById = new Map<string, CatalogTreeItem>();
+  for (const item of catalogTree) {
+    modelNodeById.set(item.model.model_id, item);
+  }
+
+  const isCatalogModel = (modelId: string | null | undefined): modelId is string =>
+    Boolean(modelId && modelId !== "gpt-sovits-v2" && modelNodeById.has(modelId));
+
+  const hasPreset = (modelId: string, presetId: string | null | undefined): boolean => {
+    if (!presetId || !isCatalogModel(modelId)) return false;
+    return resolvePresetsForModel(catalogTree, modelId).some((p) => p.preset_id === presetId);
+  };
+
+  const resolveFallbackPatch = (modelId: string): VoiceBindingPatch | null => {
+    const node = modelNodeById.get(modelId);
+    if (!node) return null;
+    const fallback = pickDefaultPreset(modelId, node.presets);
+    if (!fallback) return null;
+    return toCatalogBindingPatch(modelId, node.model.model_revision, fallback);
+  };
+
+  const next = cloneWorkingDraft(working);
+  let changed = false;
+
+  const baseDefaultBinding = baseline.defaultVoiceBindingId
+    ? baseline.voiceBindingsById[baseline.defaultVoiceBindingId] ?? null
+    : null;
+
+  // 1. 清理 projectDefaults.voiceBindingPatch 中指向已删预设的未提交补丁
+  const defaultPatch = next.projectDefaults.voiceBindingPatch;
+  if (typeof defaultPatch.preset_id === "string" && defaultPatch.preset_id.length > 0) {
+    const targetModelId =
+      (typeof defaultPatch.model_id === "string" && defaultPatch.model_id) ||
+      baseDefaultBinding?.model_id ||
+      baseDefaultBinding?.model_key ||
+      "";
+    if (isCatalogModel(targetModelId) && !hasPreset(targetModelId, defaultPatch.preset_id)) {
+      const baseDefaultPresetId = baseDefaultBinding?.preset_id ?? null;
+      const baseDefaultModelId = baseDefaultBinding?.model_id ?? baseDefaultBinding?.model_key ?? "";
+      if (isCatalogModel(baseDefaultModelId) && hasPreset(baseDefaultModelId, baseDefaultPresetId)) {
+        next.projectDefaults.voiceBindingPatch = {};
+      } else {
+        next.projectDefaults.voiceBindingPatch = resolveFallbackPatch(targetModelId) ?? {};
+      }
+      changed = true;
+    }
+  }
+
+  const effectiveDefaultPatch = pruneBindingPatchAgainstEffective(
+    next.projectDefaults.voiceBindingPatch,
+    baseDefaultBinding,
+  );
+  const effectiveDefaultModelId =
+    (typeof effectiveDefaultPatch?.model_id === "string" && effectiveDefaultPatch.model_id) ||
+    baseDefaultBinding?.model_id ||
+    baseDefaultBinding?.model_key ||
+    "";
+  const effectiveDefaultPresetId =
+    (typeof effectiveDefaultPatch?.preset_id === "string" && effectiveDefaultPatch.preset_id) ||
+    baseDefaultBinding?.preset_id ||
+    "";
+
+  // 2. 清理或修复段级未提交绑定与待推理段
+  for (const seg of next.segments) {
+    const segBase = seg.serverId ? baseline.segmentsByServerId[seg.serverId] : undefined;
+    const effBaseBinding = resolveEffectiveBindingForBaselineSegment(baseline, segBase);
+
+    if (seg.bindingOverride && typeof seg.bindingOverride.preset_id === "string" && seg.bindingOverride.preset_id.length > 0) {
+      const overrideModelId =
+        (typeof seg.bindingOverride.model_id === "string" && seg.bindingOverride.model_id) ||
+        effBaseBinding?.model_id ||
+        effBaseBinding?.model_key ||
+        "";
+      if (isCatalogModel(overrideModelId) && !hasPreset(overrideModelId, seg.bindingOverride.preset_id)) {
+        const baseModelId = effBaseBinding?.model_id ?? effBaseBinding?.model_key ?? "";
+        const basePresetId = effBaseBinding?.preset_id ?? "";
+        if (isCatalogModel(baseModelId) && hasPreset(baseModelId, basePresetId)) {
+          seg.bindingOverride = null;
+        } else if (seg.audioState === "ready" && seg.renderAssetId && !seg.clearBindingOverride) {
+          seg.bindingOverride = null;
+        } else {
+          seg.bindingOverride = resolveFallbackPatch(overrideModelId);
+        }
+        changed = true;
+      }
+    }
+
+    // 必须参与重推理的段（新建/pending/缺音频/待生成）不能残留指向已删预设的继承绑定
+    const needsRender = !seg.serverId || seg.audioState !== "ready" || !seg.renderAssetId;
+    if (!needsRender) continue;
+
+    const hasExplicitOverride = Boolean(seg.bindingOverride && Object.keys(seg.bindingOverride).length > 0);
+    if (hasExplicitOverride) continue;
+
+    const inheritedModelId =
+      next.projectDefaults.applyDefaultToAll || !segBase || !hasSegmentOwnBindingOverride(baseline, segBase)
+        ? effectiveDefaultModelId
+        : (effBaseBinding?.model_id ?? effBaseBinding?.model_key ?? "");
+    const inheritedPresetId =
+      next.projectDefaults.applyDefaultToAll || !segBase || !hasSegmentOwnBindingOverride(baseline, segBase)
+        ? effectiveDefaultPresetId
+        : (effBaseBinding?.preset_id ?? "");
+
+    if (isCatalogModel(inheritedModelId) && inheritedPresetId && !hasPreset(inheritedModelId, inheritedPresetId)) {
+      const fallback = resolveFallbackPatch(inheritedModelId);
+      if (fallback) {
+        seg.bindingOverride = fallback;
+        seg.clearBindingOverride = false;
+        changed = true;
+      }
+    }
+  }
+
+  return {
+    nextWorking: changed ? next : working,
+    changed,
+  };
 }

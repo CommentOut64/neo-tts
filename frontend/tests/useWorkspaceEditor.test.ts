@@ -319,4 +319,107 @@ describe("useWorkspaceEditor (local editing, history, autoplay, voiceEpoch)", ()
     expect(editor.hasPendingChanges.value).toBe(true);
     expect(editor.canUndoLocal.value).toBe(true);
   });
+
+  it("重推理期间按 SSE 逐段实时更新生成中与已完成状态，而不是等作业结束一起更新", async () => {
+    const state1 = makeReadyState(1, 1);
+    const state2 = makeReadyState(2, 2);
+    state2.segments[0].stem = "改第一句";
+    state2.segments[0].render_asset_id = "asset-1-v2";
+    state2.segments[1].stem = "改第二句";
+    state2.segments[1].render_asset_id = "asset-2-v2";
+
+    let emitEvent:
+      | ((event: { type: any; payload: any; jobId: string | null }) => void)
+      | null = null;
+    let resolveTerminal!: (status: "completed" | "failed" | "paused" | "cancelled_partial") => void;
+
+    const deps = createMockDeps(state1);
+    (deps.api.getEditorState as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce(state1)
+      .mockResolvedValueOnce(state2);
+    (deps.api.applyChanges as ReturnType<typeof vi.fn>).mockResolvedValue({
+      document_version: 2,
+      id_mapping: {},
+      job: {
+        job_id: "job-stream",
+        document_id: "doc-1",
+        status: "queued",
+        progress: 0,
+        message: "queued",
+        cancel_requested: false,
+        pause_requested: false,
+        updated_at: new Date().toISOString(),
+      },
+      snapshot: null,
+      history: null,
+    });
+    deps.runtime.onRenderJobEvent = vi.fn((listener) => {
+      emitEvent = listener;
+      return () => {
+        emitEvent = null;
+      };
+    });
+    deps.runtime.waitForJobTerminal = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveTerminal = resolve;
+        }),
+    );
+
+    const editor = createWorkspaceEditor(deps);
+    await editor.hydrateFromSession();
+    editor.updateSegmentText("seg-1", "改第一句。");
+    editor.updateSegmentText("seg-2", "改第二句。");
+    const submitPromise = editor.submitApplyChanges();
+    await vi.waitFor(() => expect(emitEvent).not.toBeNull());
+
+    // 第 1 段开始推理 -> 仅第 1 段显示 rendering
+    emitEvent!({
+      jobId: "job-stream",
+      type: "job_state_changed",
+      payload: {
+        job_id: "job-stream",
+        status: "rendering",
+        phase: "rendering_segments",
+        current_segment_id: "seg-1",
+      },
+    });
+    expect(editor.segments.value[0].audioState).toBe("rendering");
+    expect(editor.segments.value[1].audioState).toBe("ready");
+
+    // 第 1 段完成 -> 第 1 段立即更新为新资产并标为流式已完成，第 2 段接续 rendering
+    emitEvent!({
+      jobId: "job-stream",
+      type: "segment_completed",
+      payload: {
+        segment_id: "seg-1",
+        order_key: 1,
+        render_asset_id: "asset-1-v2",
+        render_status: "ready",
+        effective_duration_samples: 1500,
+      },
+    });
+    emitEvent!({
+      jobId: "job-stream",
+      type: "job_state_changed",
+      payload: {
+        job_id: "job-stream",
+        status: "rendering",
+        phase: "rendering_segments",
+        current_segment_id: "seg-2",
+      },
+    });
+    expect(editor.segments.value[0].audioState).toBe("ready");
+    expect(editor.segments.value[0].renderAssetId).toBe("asset-1-v2");
+    expect(editor.streamingCompletedByUid.value["seg-1"]).toBeTruthy();
+    expect(editor.segments.value[1].audioState).toBe("rendering");
+    expect(editor.streamingCompletedByUid.value["seg-2"]).toBeUndefined();
+
+    // 作业终态收敛后清理流式临时覆盖态并同步正式基线
+    resolveTerminal("completed");
+    expect(await submitPromise).toBe(true);
+    expect(editor.streamingCompletedByUid.value).toEqual({});
+    expect(editor.streamingRenderingUid.value).toBeNull();
+    expect(editor.segments.value[1].renderAssetId).toBe("asset-2-v2");
+  });
 });

@@ -30,7 +30,17 @@ const parameterPanel = useParameterPanel();
 const projectCapability = useProjectCapability();
 const workspaceProcessing = useWorkspaceProcessing();
 
-const layoutMode = computed(() => editor.layoutMode.value);
+const isGenerating = computed(
+  () =>
+    editSession.sessionStatus.value === "initializing" ||
+    !runtimeState.canMutate.value ||
+    workspaceProcessing.isInteractionLocked.value ||
+    editor.isBusy.value,
+);
+// 生成期间禁止进入组合视图，保持编辑列表视图流式呈现
+const layoutMode = computed(() =>
+  isGenerating.value ? "list" : editor.layoutMode.value,
+);
 const isAutoPlayEnabled = computed(() => editor.autoPlayEnabled.value);
 const endSessionDialogVisible = ref(false);
 const endSessionDialogMode = ref<EndSessionGuard>("confirm_plain");
@@ -258,7 +268,7 @@ onBeforeUnmount(() => {
     <header class="flex h-12 shrink-0 items-center justify-between border-b border-border/70 px-4 dark:border-border/30">
       <div class="flex min-w-0 items-center gap-2">
         <h3 class="text-sm font-semibold leading-none text-foreground">
-          会话正文
+          项目正文
         </h3>
         <div class="inline-flex overflow-hidden rounded border border-border">
           <button
@@ -272,9 +282,14 @@ onBeforeUnmount(() => {
           </button>
           <button
             type="button"
-            class="px-2.5 py-1 text-xs transition-colors"
+            class="px-2.5 py-1 text-xs transition-colors disabled:pointer-events-none disabled:opacity-40"
             :class="layoutMode === 'composition' ? 'bg-blue-500 text-white' : 'bg-transparent text-foreground'"
-            title="组合式连读视图（仅支持段内微调；增删/拆合/调序请切回列表模式）"
+            :disabled="isGenerating"
+            :title="
+              isGenerating
+                ? '音频生成中暂不支持切换组合视图'
+                : '组合式连读视图（仅支持段内微调；增删/拆合/调序请切回列表模式）'
+            "
             data-layout-mode-btn="composition"
             @click="switchLayoutMode('composition')"
           >
@@ -325,7 +340,7 @@ onBeforeUnmount(() => {
           :disabled="isEndingSession"
           @click="requestEndSession"
         >
-          结束会话
+          结束工作区
         </button>
       </div>
     </header>

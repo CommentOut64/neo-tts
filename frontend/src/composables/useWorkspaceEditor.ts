@@ -30,6 +30,7 @@ import type {
   FencedOperationMeta,
   MaterializeCheckpointRequest,
   MaterializeCheckpointResponse,
+  RenderJobEventType,
   RenderJobResponse,
   RenderJobStatus,
   RenderProfilePatch,
@@ -52,6 +53,7 @@ import {
   type WorkspaceDraftDiff,
 } from "@/types/workspaceEditor";
 import {
+  applyDefaultsToAllSegments as kernelApplyDefaultsToAllSegments,
   applyWorkspaceDraftDiff,
   buildApplyChangesRequest,
   buildPausedWorkingDraft,
@@ -70,6 +72,7 @@ import {
   patchProjectDefaults as kernelPatchProjectDefaults,
   patchSegmentsConfig as kernelPatchSegmentsConfig,
   pushHistoryCheckpoint,
+  reconcileWorkingPresetsWithCatalog as kernelReconcileWorkingPresetsWithCatalog,
   redoLocalHistory,
   reorderSegments as kernelReorderSegments,
   resolveEdgeKey,
@@ -81,6 +84,7 @@ import {
   updateSegmentText as kernelUpdateSegmentText,
   type SegmentConfigPatchInput,
 } from "@/utils/workspaceDocKernel";
+import type { CatalogTreeItem } from "@/api/modelCatalog";
 import {
   WORKSPACE_DRAFT_SCHEMA_VERSION,
   type WorkspaceDraftMode,
@@ -117,6 +121,13 @@ export interface WorkspaceEditorDeps {
     clearPausedCheckpointState: () => void;
     resetSessionRuntime: () => void;
     installRecoverableCheckpoint: (cp: EditorStateResponse["checkpoint"]) => void;
+    onRenderJobEvent?: (
+      listener: (event: {
+        type: RenderJobEventType;
+        payload: any;
+        jobId: string | null;
+      }) => void,
+    ) => () => void;
   };
   playback: {
     pause: () => void;
@@ -185,6 +196,10 @@ export function createWorkspaceEditor(deps: WorkspaceEditorDeps) {
   const pendingOp = shallowRef<PendingRemoteOperationContext | null>(null);
   const lastError = ref<string | null>(null);
   const lastStateRevision = ref<number>(0);
+  const streamingRenderingUid = ref<string | null>(null);
+  const streamingCompletedByUid = ref<
+    Record<string, { renderAssetId: string; effectiveDurationSamples: number | null }>
+  >({});
 
   let txEpoch = 0;
   let localMutationSeq = 0;
@@ -207,7 +222,33 @@ export function createWorkspaceEditor(deps: WorkspaceEditorDeps) {
 
   const baseline = computed<CommittedBaseline | null>(() => doc.value.baseline);
   const working = computed<WorkingDraft>(() => doc.value.working);
-  const segments = computed(() => doc.value.working.segments);
+  const segments = computed(() => {
+    const rawSegments = doc.value.working.segments;
+    const activeUid = streamingRenderingUid.value;
+    const completedMap = streamingCompletedByUid.value;
+    if (activeUid === null && Object.keys(completedMap).length === 0) {
+      return rawSegments;
+    }
+    return rawSegments.map((seg) => {
+      const completed = completedMap[seg.uid];
+      if (completed) {
+        return {
+          ...seg,
+          audioState: "ready" as const,
+          renderAssetId: completed.renderAssetId,
+          effectiveDurationSamples:
+            completed.effectiveDurationSamples ?? seg.effectiveDurationSamples,
+        };
+      }
+      if (activeUid === seg.uid) {
+        return {
+          ...seg,
+          audioState: "rendering" as const,
+        };
+      }
+      return seg;
+    });
+  });
   const edges = computed(() => doc.value.working.edges);
   const projectDefaults = computed(() => doc.value.working.projectDefaults);
 
@@ -881,6 +922,22 @@ export function createWorkspaceEditor(deps: WorkspaceEditorDeps) {
     );
   }
 
+  function applyDefaultsToAllSegments(
+    options: { historyLabel?: string } = {},
+  ): boolean {
+    if (!canWriteLocal.value) return false;
+    return applyImmediateLocalMutation(
+      () =>
+        kernelApplyDefaultsToAllSegments(
+          doc.value.working,
+          selection.value,
+          editingUid.value,
+          options.historyLabel,
+        ),
+      { rescheduleEdgeSync: false },
+    );
+  }
+
   function patchEdge(
     edgeIdOrKey: string,
     patch: { pauseDurationSeconds?: number; boundaryStrategy?: string },
@@ -930,7 +987,89 @@ export function createWorkspaceEditor(deps: WorkspaceEditorDeps) {
     return voiceEpoch;
   }
 
+  function reconcileWorkingPresetsWithCatalog(catalogTree: CatalogTreeItem[]): boolean {
+    const base = doc.value.baseline;
+    if (!base || catalogTree.length === 0) return false;
+    const res = kernelReconcileWorkingPresetsWithCatalog(base, doc.value.working, catalogTree);
+    if (!res.changed) return false;
+    doc.value = {
+      ...doc.value,
+      working: res.nextWorking,
+    };
+    localMutationSeq += 1;
+    selection.value = sanitizeSelection(res.nextWorking, selection.value);
+    scheduleDraftSave();
+    return true;
+  }
+
   // ---------- 水合 ----------
+
+  function clearStreamingSegmentOverlay() {
+    streamingRenderingUid.value = null;
+    if (Object.keys(streamingCompletedByUid.value).length > 0) {
+      streamingCompletedByUid.value = {};
+    }
+  }
+
+  async function waitForJobWithStreamingProgress(
+    jobId: string,
+    idMapping: Record<string, string>,
+  ): Promise<"completed" | "failed" | "paused" | "cancelled_partial"> {
+    clearStreamingSegmentOverlay();
+    const uidByServerId = new Map<string, string>();
+    for (const seg of doc.value.working.segments) {
+      if (seg.serverId) {
+        uidByServerId.set(seg.serverId, seg.uid);
+      }
+    }
+    for (const [localUid, serverId] of Object.entries(idMapping)) {
+      if (localUid && serverId) {
+        uidByServerId.set(serverId, localUid);
+      }
+    }
+
+    const unsubscribe = deps.runtime.onRenderJobEvent?.((event) => {
+      if (event.jobId !== jobId) return;
+      if (event.type === "job_state_changed") {
+        const phase = event.payload?.phase;
+        const status = event.payload?.status;
+        if (phase === "rendering_segments" || status === "rendering") {
+          const serverSegId = event.payload?.current_segment_id;
+          const uid = typeof serverSegId === "string" ? uidByServerId.get(serverSegId) ?? null : null;
+          if (uid && !streamingCompletedByUid.value[uid]) {
+            streamingRenderingUid.value = uid;
+          }
+        } else if (phase === "composing_audio" || phase === "committing") {
+          streamingRenderingUid.value = null;
+        }
+      } else if (event.type === "segment_completed") {
+        const serverSegId = event.payload?.segment_id;
+        const uid = typeof serverSegId === "string" ? uidByServerId.get(serverSegId) ?? null : null;
+        if (!uid) return;
+        const renderAssetId =
+          typeof event.payload?.render_asset_id === "string"
+            ? event.payload.render_asset_id
+            : "";
+        const effectiveDurationSamples =
+          typeof event.payload?.effective_duration_samples === "number"
+            ? event.payload.effective_duration_samples
+            : null;
+        streamingCompletedByUid.value = {
+          ...streamingCompletedByUid.value,
+          [uid]: { renderAssetId, effectiveDurationSamples },
+        };
+        if (streamingRenderingUid.value === uid) {
+          streamingRenderingUid.value = null;
+        }
+      }
+    });
+
+    try {
+      return await deps.runtime.waitForJobTerminal(jobId);
+    } finally {
+      unsubscribe?.();
+    }
+  }
 
   function applyEditorStateToDoc(
     state: EditorStateResponse,
@@ -939,11 +1078,13 @@ export function createWorkspaceEditor(deps: WorkspaceEditorDeps) {
       restoreLocalDraft?: boolean;
     } = {},
   ) {
+    clearStreamingSegmentOverlay();
     lastStateRevision.value = state.state_revision;
     deps.onSessionStateSynced?.(state);
 
     if (state.session_status !== "ready" || !state.document_id || state.document_version === null) {
-      doc.value = createEmptyDocState();
+      clearStreamingSegmentOverlay();
+    doc.value = createEmptyDocState();
       selection.value = { kind: "global" };
       editingUid.value = null;
       pausedSubmission.value = null;
@@ -1085,7 +1226,10 @@ export function createWorkspaceEditor(deps: WorkspaceEditorDeps) {
         if (state.active_job && state.active_job.job_id === receipt.job_id) {
           if (!isTerminalStatus(state.active_job.status)) {
             deps.runtime.trackJob(state.active_job, { refreshSessionOnTerminal: false });
-            const settled = await deps.runtime.waitForJobTerminal(receipt.job_id);
+            const settled = await waitForJobWithStreamingProgress(
+              receipt.job_id,
+              receipt.id_mapping,
+            );
             if (capturedEpoch !== txEpoch) return false;
             return await convergeAfterJobTerminal(
               settled,
@@ -1110,7 +1254,10 @@ export function createWorkspaceEditor(deps: WorkspaceEditorDeps) {
             if (capturedEpoch !== txEpoch) return false;
             if (!isTerminalStatus(job.status)) {
               deps.runtime.trackJob(job, { refreshSessionOnTerminal: false });
-              const settled = await deps.runtime.waitForJobTerminal(receipt.job_id);
+              const settled = await waitForJobWithStreamingProgress(
+                receipt.job_id,
+                receipt.id_mapping,
+              );
               if (capturedEpoch !== txEpoch) return false;
               return await convergeAfterJobTerminal(
                 settled,
@@ -1293,6 +1440,7 @@ export function createWorkspaceEditor(deps: WorkspaceEditorDeps) {
     };
 
     if (settledStatus === "failed") {
+      clearStreamingSegmentOverlay();
       try {
         const fresh = await deps.api.getEditorState();
         if (capturedEpoch !== txEpoch) return false;
@@ -1460,7 +1608,10 @@ export function createWorkspaceEditor(deps: WorkspaceEditorDeps) {
 
     if (response.job) {
       deps.runtime.trackJob(response.job, { refreshSessionOnTerminal: false });
-      const settled = await deps.runtime.waitForJobTerminal(response.job.job_id);
+      const settled = await waitForJobWithStreamingProgress(
+        response.job.job_id,
+        idMapping,
+      );
       if (capturedEpoch !== txEpoch) return false;
       return await convergeAfterJobTerminal(settled, idMapping, { ...ctx, jobId: response.job.job_id, idMapping }, capturedEpoch);
     }
@@ -1579,7 +1730,7 @@ export function createWorkspaceEditor(deps: WorkspaceEditorDeps) {
       });
       if (capturedEpoch !== txEpoch) return false;
       deps.runtime.trackJob(job, { refreshSessionOnTerminal: false });
-      const settled = await deps.runtime.waitForJobTerminal(job.job_id);
+      const settled = await waitForJobWithStreamingProgress(job.job_id, {});
       if (capturedEpoch !== txEpoch) return false;
       return await convergeAfterJobTerminal(settled, {}, { ...ctx, jobId: job.job_id }, capturedEpoch);
     } catch (error) {
@@ -1730,10 +1881,14 @@ export function createWorkspaceEditor(deps: WorkspaceEditorDeps) {
       });
       if (capturedEpoch !== txEpoch) return false;
       deps.runtime.trackJob(job, { refreshSessionOnTerminal: false });
-      const settled = await deps.runtime.waitForJobTerminal(job.job_id);
+      const settled = await waitForJobWithStreamingProgress(
+        job.job_id,
+        prevPaused.idMapping,
+      );
       if (capturedEpoch !== txEpoch) return false;
 
       if (settled === "failed") {
+        clearStreamingSegmentOverlay();
         // 续跑失败：回到原暂停上下文，继续只读，不解锁！
         pausedSubmission.value = prevPaused;
         deps.runtime.installRecoverableCheckpoint(cp);
@@ -1894,6 +2049,7 @@ export function createWorkspaceEditor(deps: WorkspaceEditorDeps) {
     deps.runtime.resetSessionRuntime();
     // 事务所有者同步完成最终发布、递增 epoch 并释放，不依赖通用 finally
     txEpoch += 1;
+    clearStreamingSegmentOverlay();
     doc.value = createEmptyDocState();
     selection.value = { kind: "global" };
     editingUid.value = null;
@@ -2020,6 +2176,7 @@ export function createWorkspaceEditor(deps: WorkspaceEditorDeps) {
       clearTimeout(typingTimer);
       typingTimer = null;
     }
+    clearStreamingSegmentOverlay();
     doc.value = createEmptyDocState();
     localMutationSeq += 1;
     selection.value = { kind: "global" };
@@ -2052,6 +2209,8 @@ export function createWorkspaceEditor(deps: WorkspaceEditorDeps) {
     isBusy,
     lastStateRevision,
     lastError,
+    streamingRenderingUid,
+    streamingCompletedByUid,
     activePausedCheckpoint,
     pausedSubmission,
     pendingOp,
@@ -2096,9 +2255,11 @@ export function createWorkspaceEditor(deps: WorkspaceEditorDeps) {
     commitSliderGesture,
     patchSegmentsConfig,
     patchProjectDefaults,
+    applyDefaultsToAllSegments,
     patchEdge,
     bumpVoiceEpoch,
     getVoiceEpoch,
+    reconcileWorkingPresetsWithCatalog,
     flushAllPendingHistory,
 
     // 历史与远程动作
@@ -2154,6 +2315,7 @@ export function useWorkspaceEditor() {
         clearPausedCheckpointState: () => runtime.clearPausedCheckpointState(),
         resetSessionRuntime: () => runtime.resetSessionRuntime(),
         installRecoverableCheckpoint: (cp) => runtime.installRecoverableCheckpoint(cp),
+        onRenderJobEvent: (listener) => runtime.onRenderJobEvent(listener),
       },
       playback: {
         pause: () => playback.pause(),

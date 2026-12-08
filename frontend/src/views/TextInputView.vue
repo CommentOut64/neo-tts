@@ -1,15 +1,17 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { onActivated, onMounted } from "vue";
 
-import TextInputArea from '@/components/text-input/TextInputArea.vue'
-import FileImportZone from '@/components/text-input/FileImportZone.vue'
-import SegmentPreviewList from '@/components/text-input/SegmentPreviewList.vue'
-import SendToWorkspaceBar from '@/components/text-input/SendToWorkspaceBar.vue'
-import { useInputDraft, type InputTextLanguage } from '@/composables/useInputDraft'
-import { useStandardizationPreview } from '@/composables/useStandardizationPreview'
-import { countNonPunctuationCharacters } from '@/utils/textStats'
+import TextInputArea from "@/components/text-input/TextInputArea.vue";
+import SegmentPreviewList from "@/components/text-input/SegmentPreviewList.vue";
+import SendToWorkspaceBar from "@/components/text-input/SendToWorkspaceBar.vue";
+import GlobalParameterPanel from "@/components/workspace/parameter-panel/GlobalParameterPanel.vue";
+import { deleteModelPreset, extractCatalogError } from "@/api/modelCatalog";
+import { useGlobalInitConfig } from "@/composables/useGlobalInitConfig";
+import { useInputDraft, type InputTextLanguage } from "@/composables/useInputDraft";
+import { useStandardizationPreview } from "@/composables/useStandardizationPreview";
+import { ElMessage } from "element-plus";
 
-const { text, textLanguage, setTextLanguage } = useInputDraft()
+const { text, textLanguage } = useInputDraft();
 const {
   segments,
   totalSegments,
@@ -19,85 +21,98 @@ const {
   analysisStage,
   hasMore,
   loadMore,
-} = useStandardizationPreview(text, textLanguage)
+} = useStandardizationPreview(text, textLanguage);
 
-const totalCharacters = computed(() => Array.from(text.value).length)
-const nonPunctuationCharacters = computed(() =>
-  countNonPunctuationCharacters(text.value),
-)
+const globalConfig = useGlobalInitConfig();
+const { config } = globalConfig;
 
 function handleTextLanguageChange(nextLanguage: InputTextLanguage) {
-  setTextLanguage(nextLanguage)
+  globalConfig.updateTextLanguage(nextLanguage);
 }
+
+function handleModelChange(modelId: string) {
+  globalConfig.selectModel(modelId);
+}
+
+function handlePresetChange(payload: { modelId: string; presetId: string }) {
+  globalConfig.selectPreset(payload.modelId, payload.presetId);
+}
+
+function handleParam(payload: { field: string; value: number }) {
+  globalConfig.updateParam(
+    payload.field as
+      | "speed"
+      | "temperature"
+      | "top_p"
+      | "top_k"
+      | "noise_scale"
+      | "pause_length",
+    payload.value,
+  );
+}
+
+function handlePresetSaved() {
+  void globalConfig.hydrateCatalogAndConfig({ force: true });
+}
+
+async function handleDeletePreset(payload: {
+  modelId: string;
+  presetId: string;
+}) {
+  try {
+    await deleteModelPreset(payload.modelId, payload.presetId);
+  } catch (error) {
+    ElMessage.error(extractCatalogError(error).message);
+    return;
+  }
+  ElMessage.success("预设已删除。");
+  await globalConfig.hydrateCatalogAndConfig({ force: true });
+}
+
+onMounted(() => {
+  void globalConfig.hydrateCatalogAndConfig();
+});
+
+onActivated(() => {
+  void globalConfig.hydrateCatalogAndConfig({ force: true });
+});
 </script>
 
 <template>
-  <div class="max-w-[1440px] mx-auto px-4 lg:px-8 py-6 h-[calc(100vh-3.5rem)] flex flex-col md:grid md:grid-cols-[35%_minmax(0,1fr)] lg:grid-cols-[30%_minmax(0,1fr)] md:grid-rows-[auto_minmax(0,1fr)] gap-6">
-    
-    <!-- 左上：拖曳上传区 -->
-    <div class="w-full min-w-0 bg-card rounded-card p-4 shadow-card border border-border dark:border-transparent animate-fall flex flex-col self-stretch">
-      <h3 class="text-[13px] font-semibold text-foreground mb-3 shrink-0">文件导入</h3>
-      <div class="flex-1 min-h-[160px] flex flex-col">
-        <FileImportZone class="file-import-zone-stretch flex-1 w-full" />
-      </div>
-    </div>
+  <div
+    class="max-w-[1440px] mx-auto px-4 lg:px-8 py-6 h-[calc(100vh-3.5rem)] flex flex-col md:flex-row gap-6"
+  >
+    <!-- 左栏：与语音合成完全一致的项目默认配置栏 -->
+    <aside
+      class="w-full md:w-[35%] lg:w-[30%] md:max-h-[calc(100vh-6.5rem)] md:overflow-y-auto space-y-5 scrollbar-thin scrollbar-thumb-border scrollbar-track-transparent pr-1"
+    >
+      <GlobalParameterPanel
+        :tree="globalConfig.catalogTree.value"
+        :model-id="config.model_id"
+        :preset-id="config.preset_id"
+        :speed="config.speed"
+        :temperature="config.temperature"
+        :top-p="config.top_p"
+        :top-k="config.top_k"
+        :noise-scale="config.noise_scale"
+        :pause-length="config.pause_length"
+        :loading="globalConfig.isLoadingCatalog.value"
+        :show-pause="true"
+        @update:model="handleModelChange"
+        @update:preset="handlePresetChange"
+        @update:param="handleParam"
+        @apply-preset-defaults="globalConfig.applyPresetDefaults()"
+        @preset-saved="handlePresetSaved"
+        @delete-preset="handleDeletePreset"
+      />
+    </aside>
 
-    <!-- 右上：输入稿正文 -->
-    <div class="w-full min-w-0 flex flex-col self-stretch">
-      <TextInputArea class="w-full flex-1" />
-    </div>
+    <!-- 右栏：输入文本 + 切分预览 + 动作条 -->
+    <main
+      class="w-full md:w-[65%] lg:w-[70%] flex flex-col min-w-0 min-h-0 overflow-hidden relative gap-3"
+    >
+      <TextInputArea class="w-full shrink-0" />
 
-    <!-- 左下：文本统计与参数调整 -->
-    <div class="w-full flex flex-col gap-5 min-h-0 overflow-y-auto pr-1">
-      <section class="bg-card rounded-card p-4 shadow-card border border-border dark:border-transparent animate-fall">
-        <h3 class="text-[13px] font-semibold text-foreground mb-3">文本统计</h3>
-        <div class="space-y-3 text-[13px] text-foreground">
-          <div class="flex items-center justify-between gap-4">
-            <span class="text-muted-fg">总字符数</span>
-            <span>{{ totalCharacters }}</span>
-          </div>
-          <div class="flex items-center justify-between gap-4">
-            <span class="text-muted-fg">非标点字符</span>
-            <span>{{ nonPunctuationCharacters }}</span>
-          </div>
-          <div class="flex items-center justify-between gap-4">
-            <span class="text-muted-fg">总段数</span>
-            <span v-if="text.trim() && !isLoading">
-              {{ totalSegments }}
-            </span>
-            <span v-else-if="text.trim()" class="text-muted-fg">分析中</span>
-            <span v-else class="text-muted-fg">0</span>
-          </div>
-        </div>
-      </section>
-
-      <section class="bg-card rounded-card p-4 shadow-card border border-border dark:border-transparent animate-fall flex-1 flex flex-col">
-        <div class="shrink-0 mb-3">
-          <h3 class="text-[13px] font-semibold text-foreground">参数调整</h3>
-        </div>
-        <div class="flex flex-col gap-1.5 shrink-0">
-          <label class="text-[13px] font-semibold text-foreground">文本语言</label>
-          <el-select
-            :model-value="textLanguage"
-            size="small"
-            class="!w-min"
-            style="min-width: 120px"
-            @update:model-value="handleTextLanguageChange"
-          >
-            <el-option value="auto" label="自动" />
-            <el-option value="zh" label="中文" />
-            <el-option value="en" label="英文" />
-            <el-option value="ja" label="日文" />
-          </el-select>
-          <p class="text-xs text-muted-fg mt-1">
-            该设置会复用到 workspace 初始化请求；标准化预览仅对支持的显式语言生效。
-          </p>
-        </div>
-      </section>
-    </div>
-
-    <!-- 右下：切分预览与动作条 -->
-    <div class="w-full flex flex-col gap-5 min-w-0 min-h-0 overflow-hidden">
       <SegmentPreviewList
         class="flex-1 min-h-[120px]"
         :text="text"
@@ -111,33 +126,11 @@ function handleTextLanguageChange(nextLanguage: InputTextLanguage) {
         :load-more="loadMore"
       />
 
-      <SendToWorkspaceBar class="shrink-0" />
-    </div>
+      <SendToWorkspaceBar
+        class="shrink-0"
+        :text-language="textLanguage"
+        @update:text-language="handleTextLanguageChange"
+      />
+    </main>
   </div>
 </template>
-
-<style scoped>
-:deep(.file-import-zone-stretch),
-:deep(.file-import-zone-stretch .el-upload),
-:deep(.file-import-zone-stretch .el-upload-dragger) {
-  height: 100%;
-}
-:deep(.file-import-zone-stretch .el-upload-dragger) {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  align-items: center;
-}
-/* 解决 element-plus 组件默认无法 100% 高度 */
-:deep(.file-import-zone-stretch) {
-  display: flex !important;
-  flex-direction: column;
-}
-:deep(.file-import-zone-stretch > .el-upload) {
-  flex: 1;
-}
-:deep(.file-import-zone-stretch .el-upload .el-upload-dragger) {
-  flex: 1;
-  width: 100%;
-}
-</style>

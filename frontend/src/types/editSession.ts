@@ -257,6 +257,10 @@ export interface InitializeRequest {
   raw_text: string
   text_language?: string
   voice_id: string
+  model_id?: string
+  model_revision?: string
+  preset_id?: string | null
+  preset_revision?: string
   reference_source?: 'preset' | 'custom'
   reference_audio_path?: string
   reference_text?: string

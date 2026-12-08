@@ -30,6 +30,7 @@ describe("WorkspaceListEditor & WorkspaceCompositionSandbox (S5-3)", () => {
     expect(listSrc).toContain("editor.splitSegmentAt");
     expect(listSrc).toContain("editor.mergeWithNextSegment");
     expect(listSrc).toContain("+ 添加新段");
+    expect(listSrc).toContain("progressiveSegments");
     expect(listSrc).not.toContain("data-segment-play-btn");
     expect(listSrc).not.toContain("data-segment-rerender-btn");
     expect(listSrc).not.toContain("data-insert-after-btn");
@@ -43,6 +44,7 @@ describe("WorkspaceListEditor & WorkspaceCompositionSandbox (S5-3)", () => {
 
     expect(hostSrc).toContain('<WorkspaceListEditor v-if="layoutMode === \'list\'" />');
     expect(hostSrc).toContain("<WorkspaceCompositionSandbox v-else />");
+    expect(hostSrc).toContain(":disabled=\"isGenerating\"");
     expect(hostSrc).toContain("editor.selectAllSegments()");
     expect(sandboxSrc).toContain("useWorkspaceEditor");
     expect(sandboxSrc).toContain("isCompositionEditing");

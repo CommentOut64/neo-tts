@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 
+import { useEditSession } from "@/composables/useEditSession";
 import { usePlayback } from "@/composables/usePlayback";
 import { useProjectCapability } from "@/composables/useProjectLifecycle";
 import { useRuntimeState } from "@/composables/useRuntimeState";
@@ -9,6 +10,7 @@ import { useWorkspaceEditor } from "@/composables/useWorkspaceEditor";
 import { useWorkspaceListReorder } from "@/composables/useWorkspaceListReorder";
 import { useWorkspaceProcessing } from "@/composables/useWorkspaceProcessing";
 import type { WorkingEdge, WorkingSegment } from "@/types/workspaceEditor";
+import { buildSegmentDisplayText } from "@/utils/segmentTextDisplay";
 import { edgePairKey } from "@/utils/workspaceDocKernel";
 import {
   formatEdgeBoundaryStrategyLabel,
@@ -25,6 +27,7 @@ function findReorderHandleTarget(target: Element | null): string | null {
 type ListSegmentView = WorkingSegment & { localId: string };
 type ListEdgeView = WorkingEdge & { leftLocalId: string; rightLocalId: string; dirty: boolean };
 
+const editSession = useEditSession();
 const editor = useWorkspaceEditor();
 const { currentCursor } = usePlayback();
 const runtimeState = useRuntimeState();
@@ -48,9 +51,66 @@ const contextMenu = reactive({
   segmentId: null as string | null,
 });
 
-const visibleSegments = computed<ListSegmentView[]>(() =>
-  editor.segments.value.map((seg) => ({ ...seg, localId: seg.uid })),
-);
+const visibleSegments = computed<ListSegmentView[]>(() => {
+  if (editSession.sessionStatus.value === "initializing") {
+    return runtimeState.progressiveSegments.value
+      .filter((seg) => seg.renderStatus === "completed")
+      .map((seg) => ({
+        uid: seg.segmentId,
+        localId: seg.segmentId,
+        serverId: seg.segmentId,
+        text: seg.displayText || seg.rawText,
+        textLanguage: "auto",
+        detectedLanguage: null,
+        inferenceExclusionReason: null,
+        audioState: "ready",
+        renderAssetId: seg.renderAssetId,
+        renderVersion: 1,
+        segmentRevision: 1,
+        effectiveDurationSamples: null,
+        groupId: null,
+        renderProfileId: null,
+        voiceBindingId: null,
+        bindingOverride: null,
+        renderProfileOverride: null,
+        clearBindingOverride: false,
+        clearRenderProfileOverride: false,
+        frozenSnapshotStatus: "none",
+        lastError: null,
+      }));
+  }
+  if (
+    editSession.sessionStatus.value === "ready" &&
+    editor.baseline.value === null &&
+    editSession.segments.value.length > 0
+  ) {
+    // 初始化刚转入 ready 尚未完成 editor 水合的瞬间，无缝承接正式段列表避免闪烁
+    return editSession.segments.value.map((seg) => ({
+      uid: seg.segment_id,
+      localId: seg.segment_id,
+      serverId: seg.segment_id,
+      text: buildSegmentDisplayText(seg),
+      textLanguage: seg.text_language || "auto",
+      detectedLanguage: seg.detected_language ?? null,
+      inferenceExclusionReason: seg.inference_exclusion_reason ?? null,
+      audioState: seg.render_status === "ready" && seg.render_asset_id ? "ready" : "pending",
+      renderAssetId: seg.render_asset_id ?? null,
+      renderVersion: seg.render_version ?? 0,
+      segmentRevision: seg.segment_revision ?? 0,
+      effectiveDurationSamples: seg.effective_duration_samples ?? null,
+      groupId: seg.group_id ?? null,
+      renderProfileId: seg.render_profile_id ?? null,
+      voiceBindingId: seg.voice_binding_id ?? null,
+      bindingOverride: null,
+      renderProfileOverride: null,
+      clearBindingOverride: false,
+      clearRenderProfileOverride: false,
+      frozenSnapshotStatus: "none",
+      lastError: null,
+    }));
+  }
+  return editor.segments.value.map((seg) => ({ ...seg, localId: seg.uid }));
+});
 
 const edges = computed<ListEdgeView[]>(() =>
   editor.edges.value.map((edge) => {
@@ -250,6 +310,9 @@ function isSegmentPlaying(seg: ListSegmentView): boolean {
 }
 
 function isSegmentDirty(seg: ListSegmentView): boolean {
+  if (editor.streamingCompletedByUid.value[seg.uid]) {
+    return false;
+  }
   const syncState = editor.derivedDiff.value.syncStateByUid[seg.uid];
   return (
     (syncState !== undefined && syncState !== "synced") ||

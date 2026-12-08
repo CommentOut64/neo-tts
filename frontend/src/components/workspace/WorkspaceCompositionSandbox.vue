@@ -73,7 +73,9 @@ function buildCurrentCompositionDoc(): JSONContent {
       orderKey: index,
       text: seg.text,
       renderStatus: seg.audioState === "ready" ? "completed" : "pending",
-      isDirty: diff.syncStateByUid[seg.uid] !== "synced",
+      isDirty:
+        !workspaceEditor.streamingCompletedByUid.value[seg.uid] &&
+        diff.syncStateByUid[seg.uid] !== "synced",
     })),
     edges: edges.map((edge) => ({
       edgeId: edgePairKey(edge.leftUid, edge.rightUid),

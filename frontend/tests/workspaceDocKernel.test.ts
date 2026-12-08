@@ -18,6 +18,7 @@ import {
   patchProjectDefaults,
   patchSegmentsConfig,
   pushHistoryCheckpoint,
+  reconcileWorkingPresetsWithCatalog,
   redoLocalHistory,
   reorderSegments,
   splitSegmentAt,
@@ -410,5 +411,206 @@ describe("workspaceDocKernel", () => {
         null,
       ),
     ).toBe("Hello world.");
+  });
+
+  it("目录树变更后自动对账清理未推理旧预设草稿，并保护已就绪旧预设段且修正待推理段", () => {
+    const baseState = createEditorStateFixture();
+    baseState.voice_bindings = [
+      {
+        voice_binding_id: "bind-session",
+        scope: "session",
+        voice_id: "m1",
+        model_key: "m1",
+        model_id: "m1",
+        model_revision: "rev-m1",
+        preset_id: "m1:default",
+        preset_revision: "pr-default",
+        sovits_path: null,
+        gpt_path: null,
+        speaker_meta: {},
+      },
+    ];
+    const doc = hydrateFromEditorState(baseState);
+
+    // 场景 1（旧预设未推理）：全局与段 1 选中 old-preset 但未推理，随后 old-preset 被删除
+    const patchedDefault = patchProjectDefaults(doc.baseline, doc.working, { kind: "global" }, null, {
+      voiceBindingPatch: {
+        model_id: "m1",
+        model_revision: "rev-m1",
+        preset_id: "old-preset",
+        preset_revision: "pr-old",
+      },
+    });
+    const patchedSeg1 = patchSegmentsConfig(
+      doc.baseline,
+      patchedDefault.nextWorking,
+      { kind: "global" },
+      null,
+      ["seg-1"],
+      {
+        voiceBindingPatch: {
+          model_id: "m1",
+          model_revision: "rev-m1",
+          preset_id: "old-preset",
+          preset_revision: "pr-old",
+        },
+      },
+    );
+    const catalogAfterDelete = [
+      {
+        model: {
+          model_id: "m1",
+          model_revision: "rev-m1",
+          version_status: "supported",
+          gpt_path_hint: "g.ckpt",
+          sovits_path_hint: "s.pth",
+          gpt_content_sha256: "g",
+          sovits_content_sha256: "s",
+          source: "managed",
+          capabilities: [],
+        },
+        presets: [
+          {
+            preset_id: "m1:default",
+            preset_revision: "pr-default",
+            metadata_revision: 1,
+            model_id: "m1",
+            model_revision: "rev-m1",
+            source: "managed",
+            is_default: true,
+            name: "默认",
+            speaker_reference_audio_path: "a.wav",
+            speaker_reference_audio_sha256: "sha",
+            speaker_reference_text: "默认",
+            speaker_reference_language: "zh",
+            defaults: {},
+            status: "ready",
+            speaker_audio_url: "/audio",
+          },
+        ],
+      },
+    ];
+    const reconciled = reconcileWorkingPresetsWithCatalog(
+      doc.baseline,
+      patchedSeg1.nextWorking,
+      catalogAfterDelete as never,
+    );
+    expect(reconciled.changed).toBe(true);
+    expect(reconciled.nextWorking.projectDefaults.voiceBindingPatch).toEqual({});
+    expect(reconciled.nextWorking.segments[0].bindingOverride).toBeNull();
+    expect(deriveEditorDiff(doc.baseline, reconciled.nextWorking).hasPendingChanges).toBe(false);
+
+    // 场景 2（旧预设已推理）：基线就是 old-preset，段 1 已就绪，新增待推理段 seg-new 继承 old-preset
+    const renderedOldState = createEditorStateFixture();
+    renderedOldState.voice_bindings = [
+      {
+        voice_binding_id: "bind-session",
+        scope: "session",
+        voice_id: "m1",
+        model_key: "m1",
+        model_id: "m1",
+        model_revision: "rev-m1",
+        preset_id: "old-preset",
+        preset_revision: "pr-old",
+        sovits_path: null,
+        gpt_path: null,
+        speaker_meta: {},
+      },
+    ];
+    const docOld = hydrateFromEditorState(renderedOldState);
+    const inserted = insertSegmentAfter(docOld.baseline, docOld.working, { kind: "global" }, "seg-3", "新句。");
+    const reconciledOld = reconcileWorkingPresetsWithCatalog(
+      docOld.baseline,
+      inserted.nextWorking,
+      catalogAfterDelete as never,
+    );
+    expect(reconciledOld.changed).toBe(true);
+    // 已就绪旧段保持原状不被污染
+    expect(reconciledOld.nextWorking.segments[0].bindingOverride).toBeNull();
+    // 新增待推理段回落到 m1:default
+    expect(reconciledOld.nextWorking.segments[3].bindingOverride?.preset_id).toBe("m1:default");
+  });
+
+  it("同模型切换预设时保留完整的 model_id/model_revision 与 preset_id/preset_revision 身份锁", () => {
+    const state = createEditorStateFixture();
+    state.voice_bindings = [
+      {
+        voice_binding_id: "bind-session",
+        scope: "session",
+        voice_id: "m1",
+        model_key: "m1",
+        model_id: "m1",
+        model_revision: "rev-m1",
+        preset_id: "old-preset",
+        preset_revision: "pr-old",
+        sovits_path: null,
+        gpt_path: null,
+        speaker_meta: {},
+      },
+    ];
+    const doc = hydrateFromEditorState(state);
+
+    // 全局同模型切换预设
+    const globalSwitch = patchProjectDefaults(doc.baseline, doc.working, { kind: "global" }, null, {
+      voiceBindingPatch: {
+        model_id: "m1",
+        model_revision: "rev-m1",
+        preset_id: "new-preset",
+        preset_revision: "pr-new",
+        voice_id: "m1",
+        model_key: "m1",
+      },
+    });
+    expect(globalSwitch.nextWorking.projectDefaults.voiceBindingPatch).toEqual({
+      model_id: "m1",
+      model_revision: "rev-m1",
+      preset_id: "new-preset",
+      preset_revision: "pr-new",
+    });
+
+    const req = buildApplyChangesRequest(
+      doc.baseline!,
+      globalSwitch.nextWorking,
+      deriveEditorDiff(doc.baseline, globalSwitch.nextWorking),
+    );
+    expect(req.default_config_patch?.voice_binding).toEqual({
+      model_id: "m1",
+      model_revision: "rev-m1",
+      preset_id: "new-preset",
+      preset_revision: "pr-new",
+    });
+
+    // 段级同模型切换预设
+    const segSwitch = patchSegmentsConfig(doc.baseline, doc.working, { kind: "global" }, null, ["seg-1"], {
+      voiceBindingPatch: {
+        model_id: "m1",
+        model_revision: "rev-m1",
+        preset_id: "new-preset",
+        preset_revision: "pr-new",
+      },
+    });
+    const segReq = buildApplyChangesRequest(
+      doc.baseline!,
+      segSwitch.nextWorking,
+      deriveEditorDiff(doc.baseline, segSwitch.nextWorking),
+    );
+    expect(segReq.segment_ops[0]?.binding).toEqual({
+      model_id: "m1",
+      model_revision: "rev-m1",
+      preset_id: "new-preset",
+      preset_revision: "pr-new",
+    });
+
+    // 切回基线预设仍能完全消脏
+    const reverted = patchProjectDefaults(doc.baseline, globalSwitch.nextWorking, { kind: "global" }, null, {
+      voiceBindingPatch: {
+        model_id: "m1",
+        model_revision: "rev-m1",
+        preset_id: "old-preset",
+        preset_revision: "pr-old",
+      },
+    });
+    expect(reverted.nextWorking.projectDefaults.voiceBindingPatch).toEqual({});
+    expect(deriveEditorDiff(doc.baseline, reverted.nextWorking).hasPendingChanges).toBe(false);
   });
 });
