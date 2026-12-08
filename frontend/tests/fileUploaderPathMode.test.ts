@@ -10,5 +10,8 @@ describe("FileUploader path mode", () => {
 
     expect(source).toContain("selectAbsolutePathForFile");
     expect(source).toContain("当前运行环境不支持通过拖拽解析绝对路径，请点击选择文件");
+    // 可选降级：无原生路径桥接时把拖入文件交给父组件改为托管上传
+    expect(source).toContain("pathFallbackToFile");
+    expect(source).toContain("handleFallbackFile");
   });
 });

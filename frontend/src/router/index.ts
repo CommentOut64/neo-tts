@@ -41,16 +41,16 @@ const router = createRouter({
       meta: { title: '语音合成', icon: 'Microphone' },
     },
     {
+      path: '/models',
+      name: 'ModelLibrary',
+      component: () => import('@/views/ModelLibraryView.vue'),
+      meta: { title: '模型库', icon: 'Collection' },
+    },
+    {
       path: '/studio',
       name: 'TtsStudio',
       component: () => import('@/views/TtsStudioView.vue'),
       meta: { title: '旧版合成', icon: 'Microphone' },
-    },
-    {
-      path: '/voices',
-      name: 'VoiceAdmin',
-      component: () => import('@/views/VoiceAdminView.vue'),
-      meta: { title: '模型管理', icon: 'Setting' },
     },
   ],
 })
