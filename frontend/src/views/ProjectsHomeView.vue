@@ -636,7 +636,7 @@ function formatTimeSummary(item: ProjectListItem): string {
           :disabled="isUpdatingPref"
           size="small"
         />
-        <span>没有未结束会话时，启动应用默认显示此项目启动台</span>
+        <span>没有未结束工作区时，启动应用默认显示此项目启动台</span>
       </label>
 
       <button
