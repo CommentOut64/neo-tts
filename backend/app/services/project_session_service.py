@@ -1102,11 +1102,18 @@ class ProjectSessionService:
             )
         ]
         project = dict(payload.get("project", {}))
+        draft_payload = dict(project.get("draft_payload")) if isinstance(project.get("draft_payload"), dict) else {}
+        if active.initialize_request is not None:
+            if isinstance(active.initialize_request.raw_text, str) and active.initialize_request.raw_text:
+                draft_payload["session_source_text"] = active.initialize_request.raw_text
+            if isinstance(active.initialize_request.text_language, str) and active.initialize_request.text_language:
+                draft_payload["session_text_language"] = active.initialize_request.text_language
         project.update(
             {
                 "project_id": active.document_id,
                 "head_snapshot_id": active.head_snapshot_id,
                 "baseline_snapshot_id": active.baseline_snapshot_id,
+                "draft_payload": draft_payload,
             }
         )
         identity, used_models, used_presets = self._collect_project_model_and_preset_identities(snapshots)
@@ -3692,10 +3699,10 @@ class ProjectSessionService:
         # A paused head contains only completed segments; its working root owns
         # the full input needed by resume and subsequent draft comparisons.
         source_snapshot = next((item for item in converted if item.snapshot_id == project.get("checkpoint_working_id")), head_snapshot)
-        raw_text = "\n".join(segment.display_text for segment in source_snapshot.segments)
+        raw_text, text_language = self._resolve_restored_initialize_source(project, source_snapshot)
         initialize_request = InitializeEditSessionRequest(
             raw_text=raw_text,
-            text_language="auto",
+            text_language=text_language,
             voice_id=binding.voice_id if binding is not None else "",
             model_id=(binding.model_id or binding.model_key) if binding is not None else "gpt-sovits-v2",
             model_revision=binding.model_revision if binding is not None else "",
@@ -3732,6 +3739,36 @@ class ProjectSessionService:
                     continue
                 checkpoint_state = CheckpointState.model_validate_json(raw_bytes.decode("utf-8"))
                 repository.save_checkpoint(checkpoint_state)
+
+    @staticmethod
+    def _resolve_restored_initialize_source(
+        project: dict[str, Any],
+        source_snapshot: DocumentSnapshot,
+    ) -> tuple[str, str]:
+        """还原工程打开后的 initialize raw_text 与语言，避免把各段强行按 \\n 拼接。"""
+        raw_draft = project.get("draft_payload")
+        draft_payload = raw_draft if isinstance(raw_draft, dict) else {}
+        saved_source_text = draft_payload.get("session_source_text")
+        saved_text_language = draft_payload.get("session_text_language")
+        text_language = (
+            saved_text_language.strip()
+            if isinstance(saved_text_language, str) and saved_text_language.strip()
+            else "auto"
+        )
+        if isinstance(saved_source_text, str) and saved_source_text:
+            return saved_source_text, text_language
+
+        # 兼容历史 .neo 文件：仅当 inputDraft.text 与快照段文本一致时保留其原始换行
+        input_draft = draft_payload.get("inputDraft")
+        draft_text = input_draft.get("text") if isinstance(input_draft, dict) else None
+        joined_segments = "".join(segment.display_text for segment in source_snapshot.segments)
+        if isinstance(draft_text, str) and draft_text:
+            normalized_draft = "".join(line.strip() for line in draft_text.replace("\r\n", "\n").split("\n"))
+            normalized_segments = "".join(segment.display_text.strip() for segment in source_snapshot.segments)
+            if normalized_draft == normalized_segments:
+                return draft_text, text_language
+
+        return joined_segments, text_language
 
     def _rewrite_reference_overrides(
         self,
@@ -4585,6 +4622,15 @@ class ProjectSessionService:
                         "preset_id": init_req.get("preset_id") or init_req.get("voice_id"),
                         "preset_revision": init_req.get("preset_revision") or "",
                     }
+            legacy_draft_payload: dict[str, Any] = {}
+            init_req = (active or {}).get("initialize_request")
+            if isinstance(init_req, dict):
+                raw_source_text = init_req.get("raw_text")
+                if isinstance(raw_source_text, str) and raw_source_text:
+                    legacy_draft_payload["session_source_text"] = raw_source_text
+                raw_text_language = init_req.get("text_language")
+                if isinstance(raw_text_language, str) and raw_text_language:
+                    legacy_draft_payload["session_text_language"] = raw_text_language
             return {
                 "project": {
                     "project_id": document_id,
@@ -4593,7 +4639,7 @@ class ProjectSessionService:
                     "timeline_manifest_id": timeline_id,
                     "checkpoint_partial_id": checkpoint.head_snapshot_id if checkpoint else None,
                     "checkpoint_working_id": checkpoint.working_snapshot_id if checkpoint else None,
-                    "draft_payload": {},
+                    "draft_payload": legacy_draft_payload,
                     "model_identity": model_identity,
                     "workspace_id": None,
                 },

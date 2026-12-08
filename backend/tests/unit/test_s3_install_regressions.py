@@ -73,7 +73,7 @@ def test_import_restores_checkpoint_managed_reference_and_materials_to_single_ac
     restored = repository.get_active_session()
     assert restored.head_snapshot_id == active.head_snapshot_id
     assert repository.get_latest_checkpoint(active.document_id) == checkpoint
-    assert len(restored.initialize_request.raw_text.splitlines()) == 3
+    assert restored.initialize_request.raw_text == "第一句。第二句。第三句。"
     working = repository.get_snapshot(checkpoint.working_snapshot_id)
     assert len(working.segments) == 3
     head = repository.get_snapshot(restored.head_snapshot_id)

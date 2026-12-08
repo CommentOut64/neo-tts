@@ -2466,17 +2466,13 @@ class RenderJobService:
                         edge.model_copy(update={"boundary_strategy": effective_boundary_strategy}),
                     )
                 else:
-                    boundary_context = self._get_segment_context(
+                    boundary_asset = self._render_boundary_asset_safe(
                         plan=plan,
                         snapshot=config_snapshot,
-                        segment=next(item for item in plan.segments if item.segment_id == edge.left_segment_id),
-                    )
-                    boundary_asset = self._gateway.render_boundary_asset(
-                        left_asset,
-                        right_asset,
-                        edge.model_copy(update={"boundary_strategy": effective_boundary_strategy}),
-                        boundary_context,
-                        should_cancel=self._build_cancel_checker(plan),
+                        edge=edge,
+                        left_asset=left_asset,
+                        right_asset=right_asset,
+                        effective_boundary_strategy=effective_boundary_strategy,
                     )
                 self._write_boundary_asset(plan.job_id, boundary_asset)
             else:
@@ -2525,20 +2521,55 @@ class RenderJobService:
                 effective_boundary_strategy,
             )
 
-        boundary_context = self._get_segment_context(
+        boundary_asset = self._render_boundary_asset_safe(
             plan=plan,
             snapshot=snapshot,
-            segment=next(item for item in plan.segments if item.segment_id == edge.left_segment_id),
-        )
-        boundary_asset = self._gateway.render_boundary_asset(
-            left_asset,
-            right_asset,
-            edge.model_copy(update={"boundary_strategy": effective_boundary_strategy}),
-            boundary_context,
-            should_cancel=self._build_cancel_checker(plan),
+            edge=edge,
+            left_asset=left_asset,
+            right_asset=right_asset,
+            effective_boundary_strategy=effective_boundary_strategy,
         )
         self._write_boundary_asset(plan.job_id, boundary_asset)
         return boundary_asset
+
+    def _render_boundary_asset_safe(
+        self,
+        *,
+        plan: RenderPlan,
+        snapshot: DocumentSnapshot,
+        edge: EditableEdge,
+        left_asset: SegmentRenderAssetPayload,
+        right_asset: SegmentRenderAssetPayload,
+        effective_boundary_strategy: str,
+    ) -> BoundaryAssetPayload:
+        edge_with_strategy = edge.model_copy(update={"boundary_strategy": effective_boundary_strategy})
+        boundary_context: ReferenceContext | None = None
+        last_exc: Exception | None = None
+        for seg_id in (edge.left_segment_id, edge.right_segment_id):
+            seg = next(item for item in plan.segments if item.segment_id == seg_id)
+            try:
+                boundary_context = self._get_segment_context(
+                    plan=plan,
+                    snapshot=snapshot,
+                    segment=seg,
+                )
+                break
+            except (LookupError, ValueError) as exc:
+                last_exc = exc
+                if effective_boundary_strategy != "crossfade_only":
+                    raise
+        if boundary_context is None:
+            if effective_boundary_strategy == "crossfade_only":
+                return self._build_fallback_boundary_asset(left_asset, right_asset, edge_with_strategy)
+            assert last_exc is not None
+            raise last_exc
+        return self._gateway.render_boundary_asset(
+            left_asset,
+            right_asset,
+            edge_with_strategy,
+            boundary_context,
+            should_cancel=self._build_cancel_checker(plan),
+        )
 
     def _build_fallback_boundary_asset(
         self,
@@ -3622,7 +3653,16 @@ class RenderJobService:
         if snapshot.document_version != current_head.document_version + 1:
             raise SnapshotStateError("The document head changed while the edit was being planned.")
         if self._stored_voice_binding_validator is not None:
-            for segment in snapshot.segments:
+            # 仅校验本次需渲染或尚无有效音频的段；保留旧音频且未重推理的段允许暂存 reference_missing 状态
+            segments_to_validate = [
+                segment
+                for segment in snapshot.segments
+                if (
+                    segment.segment_id in impact.target_segment_ids
+                    or (not skip_render and (segment.render_status != "ready" or not segment.render_asset_id))
+                )
+            ]
+            for segment in segments_to_validate:
                 binding = self._render_config_resolver._resolve_voice_binding(snapshot=snapshot, segment=segment)
                 self._stored_voice_binding_validator(binding)
         request = self._require_initialize_request(active_session)
@@ -3722,6 +3762,19 @@ class RenderJobService:
             impact=impact,
         )
 
+    @staticmethod
+    def _segment_raw_config_key(
+        resolver: RenderConfigResolver,
+        snapshot: DocumentSnapshot,
+        segment: EditableSegment,
+    ) -> tuple[dict[str, object], dict[str, object]]:
+        profile = resolver._resolve_render_profile(snapshot=snapshot, segment=segment)
+        binding = resolver._resolve_voice_binding(snapshot=snapshot, segment=segment)
+        return (
+            profile.model_dump(mode="json", exclude={"render_profile_id", "scope"}),
+            binding.model_dump(mode="json", exclude={"voice_binding_id", "scope"}),
+        )
+
     def _collect_changed_segment_ids(
         self,
         *,
@@ -3729,20 +3782,42 @@ class RenderJobService:
         after_snapshot: DocumentSnapshot,
     ) -> set[str]:
         self._preserve_custom_reference_bindings(before_snapshot, after_snapshot)
-        before_segments = {segment.segment_id for segment in before_snapshot.segments}
+        before_by_id = {segment.segment_id: segment for segment in before_snapshot.segments}
         changed_segment_ids: set[str] = set()
         for segment in after_snapshot.segments:
-            if segment.segment_id not in before_segments:
+            before_seg = before_by_id.get(segment.segment_id)
+            if before_seg is None:
                 changed_segment_ids.add(segment.segment_id)
                 continue
-            before_resolved = self._render_config_resolver.resolve_segment(
-                snapshot=before_snapshot,
-                segment_id=segment.segment_id,
-            )
-            after_resolved = self._render_config_resolver.resolve_segment(
-                snapshot=after_snapshot,
-                segment_id=segment.segment_id,
-            )
+            try:
+                after_resolved = self._render_config_resolver.resolve_segment(
+                    snapshot=after_snapshot,
+                    segment_id=segment.segment_id,
+                )
+            except EditSessionNotFoundError:
+                raise
+            except (LookupError, ValueError):
+                # 旧/新预设均缺失时，若该段配置未变且已有就绪音频则保留现状，避免误标或阻断其他段
+                if (
+                    segment.render_status == "ready"
+                    and segment.render_asset_id
+                    and self._segment_raw_config_key(self._render_config_resolver, before_snapshot, before_seg)
+                    == self._segment_raw_config_key(self._render_config_resolver, after_snapshot, segment)
+                ):
+                    continue
+                changed_segment_ids.add(segment.segment_id)
+                continue
+            try:
+                before_resolved = self._render_config_resolver.resolve_segment(
+                    snapshot=before_snapshot,
+                    segment_id=segment.segment_id,
+                )
+            except EditSessionNotFoundError:
+                raise
+            except (LookupError, ValueError):
+                # before_snapshot 引用的旧预设已删或失效，而 after_snapshot 已解析为有效预设，判定为配置变更
+                changed_segment_ids.add(segment.segment_id)
+                continue
             if before_resolved.render_context_fingerprint != after_resolved.render_context_fingerprint:
                 changed_segment_ids.add(segment.segment_id)
                 continue
@@ -3825,10 +3900,13 @@ class RenderJobService:
         return snapshot.model_copy(deep=True, update={"segments": next_segments})
 
     def _resolve_segment_assigned_render_profile_id(self, snapshot: DocumentSnapshot, segment_id: str) -> str | None:
-        return self._render_config_resolver.resolve_segment(
+        segment = next((item for item in snapshot.segments if item.segment_id == segment_id), None)
+        if segment is None:
+            raise EditSessionNotFoundError(f"Segment '{segment_id}' not found.")
+        return self._render_config_resolver._resolve_render_profile(
             snapshot=snapshot,
-            segment_id=segment_id,
-        ).render_profile.render_profile_id
+            segment=segment,
+        ).render_profile_id
 
     def _prepare_render_profile_patch(self, patch: RenderProfilePatchRequest) -> RenderProfilePatchRequest:
         reference_override = patch.reference_override
@@ -3858,10 +3936,13 @@ class RenderJobService:
         )
 
     def _resolve_segment_assigned_voice_binding_id(self, snapshot: DocumentSnapshot, segment_id: str) -> str | None:
-        return self._render_config_resolver.resolve_segment(
+        segment = next((item for item in snapshot.segments if item.segment_id == segment_id), None)
+        if segment is None:
+            raise EditSessionNotFoundError(f"Segment '{segment_id}' not found.")
+        return self._render_config_resolver._resolve_voice_binding(
             snapshot=snapshot,
-            segment_id=segment_id,
-        ).voice_binding.voice_binding_id
+            segment=segment,
+        ).voice_binding_id
 
     @staticmethod
     def _build_default_configuration(request: InitializeEditSessionRequest) -> tuple[RenderProfile, VoiceBinding]:

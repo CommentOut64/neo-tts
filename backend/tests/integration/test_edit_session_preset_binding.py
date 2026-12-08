@@ -290,3 +290,141 @@ def test_encapsulated_preset_binding_decoupled_from_voices_json(tmp_path: Path, 
             },
         )
         assert speech_bad.status_code == 400
+
+
+def test_delete_rendered_preset_and_import_new_preset_apply_changes_succeeds(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(ModelCatalogService, "_static_validate", staticmethod(lambda *_: ("sovits_v2",)))
+    config = tmp_path / "config" / "voices.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text("{}", encoding="utf-8")
+    settings = AppSettings(
+        project_root=tmp_path,
+        voices_config_path=config,
+        user_data_root=tmp_path / "user_data",
+        managed_voices_dir=tmp_path / "storage" / "managed_voices",
+    )
+
+    app = create_app(settings=settings)
+    fake_cache = _FakeModelCache()
+    with TestClient(app) as client:
+        app.state.model_cache = fake_cache
+        assert client.post(
+            "/v1/models/import-managed",
+            data={"model_id": "m1"},
+            files={
+                "gpt_file": ("m1.ckpt", b"gpt-m1"),
+                "sovits_file": ("m1.pth", b"sovits-m1"),
+            },
+        ).status_code == 201
+
+        assert client.post(
+            "/v1/models/m1/presets",
+            data={
+                "preset_id": "m1:default",
+                "name": "默认",
+                "speaker_reference_text": "默认参考文本。",
+                "speaker_reference_language": "zh",
+            },
+            files={"audio_file": ("def.wav", _wav_bytes(amplitude=1), "audio/wav")},
+        ).status_code == 201
+        assert client.post(
+            "/v1/models/m1/presets",
+            data={
+                "preset_id": "old-preset",
+                "name": "旧预设",
+                "speaker_reference_text": "旧预设参考文本。",
+                "speaker_reference_language": "zh",
+            },
+            files={"audio_file": ("old.wav", _wav_bytes(amplitude=3), "audio/wav")},
+        ).status_code == 201
+
+        # 1. 使用 old-preset 完成初始化推理（旧预设已推理）
+        init_resp = client.post(
+            "/v1/edit-session/initialize",
+            json={
+                "raw_text": "第一句。第二句。第三句。",
+                "text_language": "zh",
+                "model_id": "m1",
+                "preset_id": "old-preset",
+            },
+        )
+        assert init_resp.status_code == 202, init_resp.text
+        snap = _wait_for_session_idle(client)
+        assert snap["session_status"] == "ready"
+        seg1_id, seg2_id, seg3_id = [s["segment_id"] for s in snap["segments"]]
+        seg1_asset_before = snap["segments"][0]["render_asset_id"]
+        seg3_asset_before = snap["segments"][2]["render_asset_id"]
+
+        # 2. 直接删除 old-preset 并导入新预设 new-preset
+        assert client.delete("/v1/models/m1/presets/old-preset").status_code == 200
+        p_new = client.post(
+            "/v1/models/m1/presets",
+            data={
+                "preset_id": "new-preset",
+                "name": "新预设",
+                "speaker_reference_text": "新预设参考文本！",
+                "speaker_reference_language": "zh",
+            },
+            files={"audio_file": ("new.wav", _wav_bytes(amplitude=7), "audio/wav")},
+        ).json()
+
+        # 3. 仅将第 2 段切换为 new-preset 并同时调整速度（第 1、3 段仍保留已就绪旧预设），apply-changes 必须成功
+        partial_apply = client.post(
+            "/v1/edit-session/apply-changes",
+            json={
+                "document_id": snap["document_id"],
+                "base_document_version": snap["document_version"],
+                "segment_ops": [
+                    {
+                        "op": "update",
+                        "segment_id": seg2_id,
+                        "binding": {
+                            "model_id": "m1",
+                            "model_revision": p_new["model_revision"],
+                            "preset_id": "new-preset",
+                            "preset_revision": p_new["preset_revision"],
+                        },
+                        "render_profile": {"speed": 1.15},
+                    }
+                ],
+                "trigger_render": True,
+            },
+        )
+        assert partial_apply.status_code == 200, partial_apply.text
+        snap2 = _wait_for_session_idle(client)
+        assert snap2["session_status"] == "ready"
+        assert snap2["segments"][0]["render_asset_id"] == seg1_asset_before
+        assert snap2["segments"][2]["render_asset_id"] == seg3_asset_before
+        assert snap2["segments"][1]["render_asset_id"] != snap["segments"][1]["render_asset_id"]
+        assert any(
+            ctx.preset_id == "new-preset" and ctx.reference_text == "新预设参考文本！"
+            for ctx in fake_cache.reference_contexts
+        )
+
+        # 4. 仍指向已删旧预设的第 1 段直接请求单段重推理应被明确拒绝（不静默用错预设）
+        bad_rerender = client.post(f"/v1/edit-session/segments/{seg1_id}/rerender")
+        assert bad_rerender.status_code == 404
+
+        # 5. 将全局默认切换为 new-preset 并应用到全部段，apply-changes 同样成功
+        global_apply = client.post(
+            "/v1/edit-session/apply-changes",
+            json={
+                "document_id": snap2["document_id"],
+                "base_document_version": snap2["document_version"],
+                "default_config_patch": {
+                    "voice_binding": {
+                        "model_id": "m1",
+                        "model_revision": p_new["model_revision"],
+                        "preset_id": "new-preset",
+                        "preset_revision": p_new["preset_revision"],
+                    }
+                },
+                "apply_default_to_all": True,
+                "trigger_render": True,
+            },
+        )
+        assert global_apply.status_code == 200, global_apply.text
+        snap3 = _wait_for_session_idle(client)
+        assert snap3["session_status"] == "ready"
+        assert snap3["segments"][0]["render_asset_id"] != seg1_asset_before
+        assert snap3["segments"][2]["render_asset_id"] != seg3_asset_before
