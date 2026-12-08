@@ -1,4 +1,4 @@
-import type { SegmentStoreDraftDiff } from "@/composables/useSegmentStore";
+import type { WorkspaceDraftDiff } from "@/types/workspaceEditor";
 import type {
   WorkspaceDraftEnvelope,
   WorkspaceDraftSnapshot,
@@ -152,7 +152,7 @@ export function useWorkspaceDraftPersistence() {
     inputRevision: number;
     parameterPatch?: Record<string, unknown>;
     stagedOrder?: string[] | null;
-    segmentDiff?: SegmentStoreDraftDiff | null;
+    segmentDiff?: WorkspaceDraftDiff | null;
     inputDraft: {
       text: string;
       draftRevision: number;

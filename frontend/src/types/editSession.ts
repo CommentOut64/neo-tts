@@ -422,6 +422,7 @@ export interface ApplyEdgePatch {
 }
 
 export interface ApplyChangesRequest {
+  document_id?: string | null
   base_document_version: number
   default_config_patch?: ApplyDefaultConfigPatch | null
   apply_default_to_all?: boolean
@@ -653,5 +654,102 @@ export interface ExportJobResponse {
 
 export interface ExportJobAcceptedResponse {
   job: ExportJobResponse;
+}
+
+export type PlaybackCoverage = "none" | "partial" | "complete";
+
+export interface CheckpointWorkingSnapshotProjection {
+  snapshot_id: string;
+  document_id: string;
+  document_version: number;
+  default_render_profile_id: string | null;
+  default_voice_binding_id: string | null;
+  segments: EditableSegment[];
+  edges: EditableEdge[];
+  groups: SegmentGroup[];
+  render_profiles: RenderProfile[];
+  voice_bindings: VoiceBinding[];
+  preset_resolution_map: Record<string, Record<string, unknown>>;
+}
+
+export interface EditorStateResponse {
+  state_revision: number;
+  project_id: string | null;
+  workspace_id: string | null;
+  session_status: "empty" | "initializing" | "ready" | "failed";
+  document_id: string | null;
+  document_version: number | null;
+  head_snapshot_id: string | null;
+  snapshot: EditSessionSnapshot;
+  segments: EditableSegment[];
+  edges: EditableEdge[];
+  groups: SegmentGroup[];
+  render_profiles: RenderProfile[];
+  voice_bindings: VoiceBinding[];
+  timeline: TimelineManifest | null;
+  history: EditHistorySummary;
+  active_job: RenderJobResponse | null;
+  checkpoint: CheckpointState | null;
+  checkpoint_working_snapshot: CheckpointWorkingSnapshotProjection | null;
+  playback_coverage: PlaybackCoverage;
+}
+
+export interface MaterializeCheckpointRequest {
+  document_id: string;
+  base_document_version: number;
+  working_snapshot_id: string;
+}
+
+export interface MaterializeCheckpointResponse {
+  document_id: string;
+  document_version: number;
+  head_snapshot_id: string;
+  timeline_manifest_id: string | null;
+  playback_coverage: PlaybackCoverage;
+  ready_segment_count: number;
+  pending_segment_count: number;
+  history: EditHistorySummary;
+}
+
+export interface FencedOperationMeta {
+  clientRequestId: string;
+  expectedStateRevision: number;
+  documentId?: string | null;
+  baseDocumentVersion?: number | null;
+}
+
+export interface EditorOperationReceipt {
+  client_request_id: string;
+  action: string;
+  fingerprint: string;
+  expected_state_revision: number | null;
+  expected_document_id: string | null;
+  expected_document_version: number | null;
+  expected_project_id: string | null;
+  expected_workspace_id: string | null;
+  status: "registered" | "accepted" | "finished";
+  outcome: string | null;
+  job_id: string | null;
+  id_mapping: Record<string, string>;
+  result_state_revision: number | null;
+  result_project_id: string | null;
+  result_workspace_id: string | null;
+  result_document_id: string | null;
+  result_document_version: number | null;
+  result_snapshot_id: string | null;
+  result_checkpoint_id: string | null;
+  committed: boolean;
+  install_token: string | null;
+  response_payload: Record<string, unknown> | null;
+  error_code: string | null;
+  error_detail: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ResolveOperationRequest {
+  action: string;
+  fingerprint: string;
+  expected_state_revision?: number | null;
 }
 

@@ -312,6 +312,19 @@ export function useRuntimeState() {
       : null;
   }
 
+  function clearPausedCheckpointState() {
+    pausedJobContext = null;
+    recoverableCheckpoint.value = null;
+    if (
+      currentRenderJob.value &&
+      (currentRenderJob.value.status === "paused" ||
+        currentRenderJob.value.status === "cancelled_partial")
+    ) {
+      currentRenderJob.value = null;
+      trackedJobId = null;
+    }
+  }
+
   function resetSessionRuntime() {
     unsubscribeSse?.();
     unsubscribeSse = null;
@@ -919,6 +932,7 @@ export function useRuntimeState() {
     recoverableCheckpoint,
     isResumingCheckpoint,
     installRecoverableCheckpoint,
+    clearPausedCheckpointState,
     resetSessionRuntime,
     lastRuntimeError,
     clearRuntimeError: () => {

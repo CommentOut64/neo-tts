@@ -1,4 +1,4 @@
-import type { SegmentStoreDraftDiff } from "@/composables/useSegmentStore";
+import type { WorkspaceDraftDiff } from "@/types/workspaceEditor";
 
 export const WORKSPACE_DRAFT_SCHEMA_VERSION = 4 as const;
 export const WORKSPACE_DRAFT_ENVELOPE_SCHEMA_VERSION = 2 as const;
@@ -13,7 +13,7 @@ export interface WorkspaceDraftSnapshot {
   documentVersion: number;
   segmentIds: string[];
   mode: WorkspaceDraftMode;
-  draftDiff: SegmentStoreDraftDiff;
+  draftDiff: WorkspaceDraftDiff;
   updatedAt: string;
 }
 
@@ -30,7 +30,7 @@ export interface WorkspaceDraftEnvelope {
   inputRevision: number;
   parameterPatch: Record<string, unknown>;
   stagedOrder: string[] | null;
-  segmentDiff: SegmentStoreDraftDiff | null;
+  segmentDiff: WorkspaceDraftDiff | null;
   inputDraft: {
     text: string;
     draftRevision: number;
@@ -44,7 +44,7 @@ function isRecord(raw: unknown): raw is Record<string, unknown> {
   return raw !== null && typeof raw === "object" && !Array.isArray(raw);
 }
 
-function normalizeDraftDiff(raw: unknown): SegmentStoreDraftDiff | null {
+function normalizeDraftDiff(raw: unknown): WorkspaceDraftDiff | null {
   if (!isRecord(raw)) {
     return null;
   }
@@ -60,9 +60,9 @@ function normalizeDraftDiff(raw: unknown): SegmentStoreDraftDiff | null {
   return {
     baseDocumentVersion: raw.baseDocumentVersion,
     deletedServerIds: raw.deletedServerIds.filter((id): id is string => typeof id === "string"),
-    segments: raw.segments as SegmentStoreDraftDiff["segments"],
-    edgePatches: raw.edgePatches as SegmentStoreDraftDiff["edgePatches"],
-    projectDefaults: raw.projectDefaults as unknown as SegmentStoreDraftDiff["projectDefaults"],
+    segments: raw.segments as WorkspaceDraftDiff["segments"],
+    edgePatches: raw.edgePatches as WorkspaceDraftDiff["edgePatches"],
+    projectDefaults: raw.projectDefaults as unknown as WorkspaceDraftDiff["projectDefaults"],
   };
 }
 
