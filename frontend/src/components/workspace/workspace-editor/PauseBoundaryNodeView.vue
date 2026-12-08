@@ -29,12 +29,7 @@ const title = computed(() => {
 });
 
 const isDirty = computed(() => {
-  const decorationStorage = (
-    props.editor.storage as unknown as {
-      segmentDecoration?: { state?: { dirtyEdgeIds?: Set<string> } };
-    }
-  ).segmentDecoration;
-  const dirtyEdgeIds = decorationStorage?.state?.dirtyEdgeIds ?? new Set<string>();
+  const dirtyEdgeIds = props.extension.options.edgeViewState?.dirtyEdgeIds ?? new Set<string>();
   return shouldHighlightPauseBoundaryAsDirty({
     edgeId:
       typeof props.node.attrs.edgeId === "string" ? props.node.attrs.edgeId : null,
@@ -43,14 +38,10 @@ const isDirty = computed(() => {
 });
 
 const isSelected = computed(() => {
-  const decorationStorage = (
-    props.editor.storage as unknown as {
-      segmentDecoration?: { state?: { selectedEdgeId?: string | null } };
-    }
-  ).segmentDecoration;
+  const selectedEdgeId = props.extension.options.edgeViewState?.selectedEdgeId ?? null;
   const edgeId =
     typeof props.node.attrs.edgeId === "string" ? props.node.attrs.edgeId : null;
-  return Boolean(edgeId && decorationStorage?.state?.selectedEdgeId === edgeId);
+  return Boolean(edgeId && selectedEdgeId === edgeId);
 });
 
 const chipClass = computed(() => {

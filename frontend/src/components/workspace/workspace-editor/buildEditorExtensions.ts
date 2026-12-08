@@ -1,11 +1,15 @@
 import { PauseBoundary } from "./pauseBoundary";
 import { SegmentAnchorMark } from "./segmentAnchorMark";
-import { SegmentDecoration } from "./segmentDecoration";
-import { SegmentEditingGuards } from "./segmentEditingGuards";
+import {
+  CompositionSandboxExtension,
+  type PauseBoundaryViewContext,
+} from "./compositionSandboxPlugin";
 
 export interface WorkspaceEditorExtensionOptions {
   onActivateEdge: (edgeId: string | null) => void;
-  onProtectedTerminalCapsule?: () => void;
+  getOrderedSegmentIds: () => readonly string[];
+  edgeViewState?: PauseBoundaryViewContext;
+  onRejectedTopologyEdit?: () => void;
 }
 
 export function buildEditorExtensions(
@@ -15,10 +19,11 @@ export function buildEditorExtensions(
     SegmentAnchorMark,
     PauseBoundary.configure({
       onActivateEdge: options.onActivateEdge,
+      edgeViewState: options.edgeViewState,
     }),
-    SegmentDecoration,
-    SegmentEditingGuards.configure({
-      onProtectedTerminalCapsule: options.onProtectedTerminalCapsule ?? (() => {}),
+    CompositionSandboxExtension.configure({
+      getOrderedSegmentIds: options.getOrderedSegmentIds,
+      onRejectedTopologyEdit: options.onRejectedTopologyEdit,
     }),
   ];
 }

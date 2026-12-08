@@ -6,82 +6,79 @@ import { useEditSession } from "@/composables/useEditSession";
 import { usePlayback } from "@/composables/usePlayback";
 import { useProjectCapability } from "@/composables/useProjectLifecycle";
 import { useRuntimeState } from "@/composables/useRuntimeState";
-import { useSegmentSelection } from "@/composables/useSegmentSelection";
-import { useSegmentStore, type SegmentStoreItem } from "@/composables/useSegmentStore";
-import { useWorkspaceAutoplay } from "@/composables/useWorkspaceAutoplay";
+import { useWorkspaceEditor } from "@/composables/useWorkspaceEditor";
 import { useWorkspaceProcessing } from "@/composables/useWorkspaceProcessing";
+import { edgePairKey } from "@/utils/workspaceDocKernel";
 import { buildCompositionLayoutDocument } from "./workspace-editor/buildCompositionLayoutDocument";
 import { buildEditorExtensions } from "./workspace-editor/buildEditorExtensions";
 import { buildWorkspaceSemanticDocument } from "./workspace-editor/buildWorkspaceSemanticDocument";
-import { extractRenderMapFromDoc } from "./workspace-editor/extractRenderMapFromDoc";
 import {
-  segmentDecorationKey,
-  type SegmentDecorationState,
-} from "./workspace-editor/segmentDecoration";
-import { findCanvasTarget } from "./workspace-editor/workspaceEditorHostModel";
+  COMPOSITION_DECORATION_META,
+  COMPOSITION_PROGRAMMATIC_META,
+  extractSlotRangesFromPMDoc,
+  type CompositionDecorationProjection,
+  type PauseBoundaryViewContext,
+} from "./workspace-editor/compositionSandboxPlugin";
 
-const segmentStore = useSegmentStore();
+const workspaceEditor = useWorkspaceEditor();
 const editSession = useEditSession();
-const segmentSelection = useSegmentSelection();
-const { currentCursor, isPlaying, play, seekToSegment } = usePlayback();
-const { isAutoPlayEnabled } = useWorkspaceAutoplay();
+const { currentCursor } = usePlayback();
 const runtimeState = useRuntimeState();
 const projectCapability = useProjectCapability();
 const workspaceProcessing = useWorkspaceProcessing();
 
 const editorRef = ref<{ editor: any } | null>(null);
 const sandboxDoc = ref<JSONContent>({ type: "doc", content: [{ type: "paragraph", content: [] }] });
-const isApplyingProgrammaticUpdate = ref(false);
-const isTypingLocally = ref(false);
-let clickPlayTimer: ReturnType<typeof setTimeout> | null = null;
+const isCompositionEditing = workspaceEditor.isCompositionEditing;
+let isComposingIme = false;
+let pendingProjectionAfterIme = false;
+let lastTopologyKey = "";
 
-// 与 SegmentDecoration 共享的响应式状态，同时驱动 ProseMirror inline decoration 与 PauseBoundaryNodeView
-const decorationState = reactive<SegmentDecorationState>({
-  layoutMode: "composition",
-  renderMap: null,
-  showReorderHandle: false,
-  playingId: null,
-  playingCursor: null,
-  selectedIds: new Set<string>(),
-  dirtyIds: new Set<string>(),
+// 响应式只读上下文，驱动 PauseBoundaryNodeView 同步高亮与脏态，不写入 editor.storage
+const edgeViewState = reactive<PauseBoundaryViewContext>({
   dirtyEdgeIds: new Set<string>(),
   selectedEdgeId: null,
-  isEditing: false,
 });
 
-const isEditable = computed(
+const canEnterEditMode = computed(
   () =>
+    workspaceEditor.canWriteLocal.value &&
     !projectCapability.readOnly.value &&
     projectCapability.canEdit.value &&
     runtimeState.canMutate.value &&
     !workspaceProcessing.isInteractionLocked.value,
 );
 
+const isEditable = computed(() => isCompositionEditing.value && canEnterEditMode.value);
+
 const customExtensions = buildEditorExtensions({
   onActivateEdge(edgeId) {
     if (edgeId) {
-      segmentSelection.selectEdge(edgeId);
+      workspaceEditor.selectEdge(edgeId);
     }
   },
+  getOrderedSegmentIds: () => workspaceEditor.segments.value.map((s) => s.uid),
+  edgeViewState,
 });
 
 function buildCurrentCompositionDoc(): JSONContent {
-  const ordered = segmentStore.visibleSegments.value;
-  const edges = segmentStore.edges.value;
+  const ordered = workspaceEditor.segments.value;
+  const edges = workspaceEditor.edges.value;
+  const diff = workspaceEditor.derivedDiff.value;
 
   const semantic = buildWorkspaceSemanticDocument({
     sourceText: editSession.sourceText.value,
     segments: ordered.map((seg, index) => ({
-      segmentId: seg.localId,
+      segmentId: seg.uid,
       orderKey: index,
       text: seg.text,
       renderStatus: seg.audioState === "ready" ? "completed" : "pending",
-      isDirty: seg.syncState !== "synced",
+      isDirty: diff.syncStateByUid[seg.uid] !== "synced",
     })),
     edges: edges.map((edge) => ({
-      edgeId: edge.edgeId ?? `edge:${edge.leftLocalId}->${edge.rightLocalId}`,
-      leftSegmentId: edge.leftLocalId,
-      rightSegmentId: edge.rightLocalId,
+      edgeId: edgePairKey(edge.leftUid, edge.rightUid),
+      leftSegmentId: edge.leftUid,
+      rightSegmentId: edge.rightUid,
       pauseDurationSeconds: edge.pauseDurationSeconds,
       boundaryStrategy: edge.boundaryStrategy,
     })),
@@ -89,86 +86,69 @@ function buildCurrentCompositionDoc(): JSONContent {
   return buildCompositionLayoutDocument(semantic).doc;
 }
 
-const structuralSignature = computed(() => {
-  const segs = segmentStore.visibleSegments.value.map((s) => `${s.localId}:${s.text}`).join("\0");
-  const edges = segmentStore.edges.value
-    .map((e) => `${e.edgeId ?? ""}:${e.leftLocalId}->${e.rightLocalId}`)
-    .join("|");
-  return `${segs}###${edges}`;
+const topologyKey = computed(() => {
+  const segIds = workspaceEditor.segments.value.map((s) => s.uid).join(",");
+  const edgeIds = workspaceEditor.edges.value
+    .map((e) => edgePairKey(e.leftUid, e.rightUid))
+    .join(",");
+  return `${editSession.sourceText.value ?? ""}|${segIds}|${edgeIds}`;
 });
 
-const edgeAttrsSignature = computed(() =>
-  segmentStore.edges.value
-    .map((e) => `${e.edgeId ?? ""}:${e.leftLocalId}:${e.pauseDurationSeconds}:${e.boundaryStrategy}:${e.dirty ? 1 : 0}`)
-    .join("|"),
+const contentSignature = computed(() =>
+  workspaceEditor.segments.value.map((s) => `${s.uid}:${s.text}`).join("\0"),
 );
+
+const edgeAttrsSignature = computed(() => {
+  const diff = workspaceEditor.derivedDiff.value;
+  return workspaceEditor.edges.value
+    .map((e) => {
+      const key = edgePairKey(e.leftUid, e.rightUid);
+      return `${key}:${e.pauseDurationSeconds}:${e.boundaryStrategy}:${diff.edgeDirtyByKey[key] ? 1 : 0}`;
+    })
+    .join("|");
+});
 
 function resolveActiveLocalSegmentId(): string | null {
   const cursor = currentCursor.value;
   if (!cursor || cursor.kind !== "segment") {
     return null;
   }
-  const match = segmentStore.visibleSegments.value.find(
-    (seg) => seg.localId === cursor.segmentId || seg.serverId === cursor.segmentId,
+  const match = workspaceEditor.segments.value.find(
+    (seg) => seg.uid === cursor.segmentId || seg.serverId === cursor.segmentId,
   );
-  return match?.localId ?? null;
+  return match?.uid ?? null;
 }
 
-function attachSharedDecorationStorage(editor: any) {
-  const storage = editor?.storage as
-    | { segmentDecoration?: { state: SegmentDecorationState | null } }
-    | undefined;
-  if (storage?.segmentDecoration) {
-    storage.segmentDecoration.state = decorationState;
-  }
-}
-
-function syncDecorationState() {
+function dispatchDecorationProjection() {
   const editor = editorRef.value?.editor;
+  const sel = workspaceEditor.selection.value;
+  const diff = workspaceEditor.derivedDiff.value;
+  const selectedUids = new Set(sel.kind === "segments" ? sel.uids : []);
+  const dirtyUids = new Set(
+    workspaceEditor.segments.value
+      .filter((s) => diff.syncStateByUid[s.uid] !== "synced" || s.audioState === "pending" || s.audioState === "failed")
+      .map((s) => s.uid),
+  );
+  const dirtyEdgeKeys = new Set(diff.dirtyEdgeKeys);
+  const selectedEdgeKey = sel.kind === "edge" ? sel.edgeKey : null;
+
+  edgeViewState.dirtyEdgeIds = dirtyEdgeKeys;
+  edgeViewState.selectedEdgeId = selectedEdgeKey;
+
   if (!editor) {
     return;
   }
-  attachSharedDecorationStorage(editor);
-
-  const orderedLocalIds = segmentStore.visibleSegments.value.map((s) => s.localId);
-  const activeLocalId = resolveActiveLocalSegmentId();
-  const selectedIds = new Set(
-    segmentStore.visibleSegments.value
-      .filter(
-        (seg) =>
-          segmentSelection.isSelected(seg.localId) ||
-          (seg.serverId !== null && segmentSelection.isSelected(seg.serverId)),
-      )
-      .map((seg) => seg.localId),
-  );
-  const dirtyIds = new Set(
-    segmentStore.visibleSegments.value
-      .filter((s) => s.syncState !== "synced" || s.audioState === "pending" || s.audioState === "failed")
-      .map((s) => s.localId),
-  );
-  const dirtyEdgeIds = new Set(
-    segmentStore.edges.value
-      .filter((e) => e.dirty)
-      .map((e) => e.edgeId ?? `edge:${e.leftLocalId}->${e.rightLocalId}`),
-  );
-
-  const liveJson = editor.getJSON() as JSONContent;
-  decorationState.layoutMode = "composition";
-  decorationState.renderMap = extractRenderMapFromDoc(liveJson, orderedLocalIds, "composition");
-  decorationState.showReorderHandle = false;
-  decorationState.playingId = activeLocalId;
-  decorationState.playingCursor =
-    activeLocalId && currentCursor.value && currentCursor.value.kind === "segment"
-      ? { ...currentCursor.value, segmentId: activeLocalId }
-      : currentCursor.value;
-  decorationState.selectedIds = selectedIds;
-  decorationState.dirtyIds = dirtyIds;
-  decorationState.dirtyEdgeIds = dirtyEdgeIds;
-  decorationState.selectedEdgeId = segmentSelection.selectedEdgeId.value;
-  decorationState.isEditing = false;
-
+  const projection: CompositionDecorationProjection = {
+    playingUid: resolveActiveLocalSegmentId(),
+    selectedUids,
+    dirtyUids,
+    dirtyEdgeKeys,
+    selectedEdgeKey,
+  };
   editor.view.dispatch(
-    editor.state.tr.setMeta(segmentDecorationKey, { updatedAt: Date.now() }),
+    editor.state.tr
+      .setMeta(COMPOSITION_PROGRAMMATIC_META, true)
+      .setMeta(COMPOSITION_DECORATION_META, projection),
   );
 }
 
@@ -178,9 +158,11 @@ function syncPauseBoundaryAttrs() {
     return;
   }
   const edgeByLeft = new Map(
-    segmentStore.edges.value.map((edge) => [edge.leftLocalId, edge]),
+    workspaceEditor.edges.value.map((edge) => [edge.leftUid, edge]),
   );
-  const tr = editor.state.tr;
+  const tr = editor.state.tr
+    .setMeta(COMPOSITION_PROGRAMMATIC_META, true)
+    .setMeta("addToHistory", false);
   let mutated = false;
 
   editor.state.doc.descendants((node: any, pos: number) => {
@@ -192,7 +174,7 @@ function syncPauseBoundaryAttrs() {
     if (!edge) {
       return;
     }
-    const nextEdgeId = edge.edgeId ?? `edge:${edge.leftLocalId}->${edge.rightLocalId}`;
+    const nextEdgeId = edgePairKey(edge.leftUid, edge.rightUid);
     if (
       node.attrs.edgeId !== nextEdgeId ||
       node.attrs.pauseDurationSeconds !== edge.pauseDurationSeconds ||
@@ -209,204 +191,288 @@ function syncPauseBoundaryAttrs() {
   });
 
   if (mutated) {
-    isApplyingProgrammaticUpdate.value = true;
-    try {
-      editor.view.dispatch(tr);
-    } finally {
-      isApplyingProgrammaticUpdate.value = false;
-    }
+    editor.view.dispatch(tr);
   }
 }
 
-watch(
-  structuralSignature,
-  () => {
-    if (isTypingLocally.value) {
+/**
+ * working -> PM 投影：拓扑未变时仅局部替换变化槽位，不跳光标；拓扑变更才整篇重建。
+ */
+function projectWorkingToPM() {
+  if (isComposingIme) {
+    pendingProjectionAfterIme = true;
+    return;
+  }
+  const nextTopologyKey = topologyKey.value;
+  const editor = editorRef.value?.editor;
+
+  if (!editor || nextTopologyKey !== lastTopologyKey) {
+    lastTopologyKey = nextTopologyKey;
+    sandboxDoc.value = buildCurrentCompositionDoc();
+    if (editor) {
+      const nextPmDoc = editor.schema.nodeFromJSON(sandboxDoc.value);
+      const tr = editor.state.tr
+        .replaceWith(0, editor.state.doc.content.size, nextPmDoc.content)
+        .setMeta(COMPOSITION_PROGRAMMATIC_META, true)
+        .setMeta("addToHistory", false);
+      editor.view.dispatch(tr);
+      dispatchDecorationProjection();
+    }
+    return;
+  }
+
+  // 拓扑相同：按槽位局部 diff，全等不派发，避免光标跳动
+  const ordered = workspaceEditor.segments.value;
+  const currentSlots = extractSlotRangesFromPMDoc(
+    editor.state.doc,
+    ordered.map((s) => s.uid),
+  );
+  const anchorMarkType = editor.state.schema.marks.segmentAnchor;
+  const tr = editor.state.tr
+    .setMeta(COMPOSITION_PROGRAMMATIC_META, true)
+    .setMeta("addToHistory", false);
+  let mutated = false;
+
+  // 从后向前替换，避免位置偏移
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    const seg = ordered[i];
+    const slot = currentSlots[i];
+    if (!slot || slot.text === seg.text) {
+      continue;
+    }
+    if (slot.from >= 0 && slot.to >= slot.from) {
+      if (seg.text.length > 0 && anchorMarkType) {
+        const textNode = editor.state.schema.text(seg.text, [
+          anchorMarkType.create({ segmentId: seg.uid }),
+        ]);
+        tr.replaceWith(slot.from, slot.to, textNode);
+      } else {
+        tr.delete(slot.from, slot.to);
+      }
+      mutated = true;
+    } else {
+      // 原为空槽位且现在有文本，需要整篇重建以精准落位
+      lastTopologyKey = "";
+      projectWorkingToPM();
       return;
     }
-    isApplyingProgrammaticUpdate.value = true;
-    try {
-      sandboxDoc.value = buildCurrentCompositionDoc();
-      if (editorRef.value?.editor) {
-        editorRef.value.editor.commands.setContent(sandboxDoc.value, false);
-        void nextTick(syncDecorationState);
-      }
-    } finally {
-      isApplyingProgrammaticUpdate.value = false;
-    }
+  }
+
+  if (mutated) {
+    editor.view.dispatch(tr);
+  }
+  syncPauseBoundaryAttrs();
+  dispatchDecorationProjection();
+}
+
+watch(
+  [topologyKey, contentSignature],
+  () => {
+    projectWorkingToPM();
   },
   { immediate: true },
 );
 
 watch(edgeAttrsSignature, () => {
-  syncPauseBoundaryAttrs();
-  syncDecorationState();
+  if (!isComposingIme) {
+    syncPauseBoundaryAttrs();
+  }
+  dispatchDecorationProjection();
 });
 
 watch(
   [
     () => currentCursor.value,
-    () => segmentSelection.selectedSegmentIds.value,
-    () => segmentSelection.selectedEdgeId.value,
-    () => segmentStore.visibleSegments.value,
-    () => segmentStore.edges.value,
+    () => workspaceEditor.selection.value,
+    () => workspaceEditor.derivedDiff.value,
     isEditable,
   ],
   () => {
     void nextTick(() => {
-      syncDecorationState();
+      dispatchDecorationProjection();
       if (editorRef.value?.editor) {
         editorRef.value.editor.setEditable(isEditable.value);
       }
     });
   },
-  { deep: true },
 );
 
-function extractAnchorTextsFromDoc(doc: JSONContent): Array<[string, string]> | null {
-  const expectedOrder = segmentStore.visibleSegments.value.map((s) => s.localId);
-  const grouped = new Map<string, string>();
-  const seenOrder: string[] = [];
-
-  function walk(node: JSONContent | undefined) {
-    if (!node) {
-      return;
-    }
-    if (node.type === "text" && typeof node.text === "string") {
-      const anchorMark = node.marks?.find((m) => m.type === "segmentAnchor");
-      const segId =
-        typeof anchorMark?.attrs?.segmentId === "string"
-          ? anchorMark.attrs.segmentId
-          : null;
-      if (segId) {
-        if (!grouped.has(segId)) {
-          seenOrder.push(segId);
-          grouped.set(segId, node.text);
-        } else {
-          grouped.set(segId, `${grouped.get(segId)}${node.text}`);
-        }
-      }
-    }
-    for (const child of node.content ?? []) {
-      walk(child);
+function onDocUpdate() {
+  const editor = editorRef.value?.editor;
+  if (!editor) {
+    return;
+  }
+  const ordered = workspaceEditor.segments.value;
+  const slots = extractSlotRangesFromPMDoc(
+    editor.state.doc,
+    ordered.map((s) => s.uid),
+  );
+  const changedUpdates: Array<{ idOrUid: string; text: string }> = [];
+  for (let i = 0; i < ordered.length; i += 1) {
+    const seg = ordered[i];
+    const slot = slots[i];
+    if (slot && slot.text !== seg.text) {
+      changedUpdates.push({ idOrUid: seg.uid, text: slot.text });
     }
   }
-
-  walk(doc);
-  if (
-    seenOrder.length !== expectedOrder.length ||
-    seenOrder.some((id, idx) => id !== expectedOrder[idx])
-  ) {
-    return null;
+  if (changedUpdates.length > 0) {
+    workspaceEditor.updateMultipleSegmentsText(changedUpdates);
   }
-  return seenOrder.map((id) => [id, grouped.get(id) ?? ""]);
 }
 
-function onDocUpdate(nextDoc: JSONContent) {
-  if (isApplyingProgrammaticUpdate.value) {
-    return;
+function findCanvasTarget(
+  target: Element | null,
+): { type: "edge"; edgeId: string | null } | { type: "segment"; segmentId: string | null } | null {
+  const edgeTarget = target?.closest("[data-edge-id]");
+  if (edgeTarget) {
+    return { type: "edge", edgeId: edgeTarget.getAttribute("data-edge-id") };
   }
-  const extracted = extractAnchorTextsFromDoc(nextDoc);
-  if (!extracted) {
-    // 组合视图沙箱禁止跨段结构破坏，立即单向回滚自 Store 投影
-    isApplyingProgrammaticUpdate.value = true;
-    try {
-      const canonical = buildCurrentCompositionDoc();
-      sandboxDoc.value = canonical;
-      editorRef.value?.editor?.commands.setContent(canonical, false);
-      syncDecorationState();
-    } finally {
-      isApplyingProgrammaticUpdate.value = false;
-    }
-    return;
+  const segmentTarget = target?.closest("[data-segment-id]");
+  if (segmentTarget) {
+    return { type: "segment", segmentId: segmentTarget.getAttribute("data-segment-id") };
   }
-
-  isTypingLocally.value = true;
-  try {
-    for (const [localId, text] of extracted) {
-      segmentStore.updateSegmentText(localId, text);
-    }
-  } finally {
-    isTypingLocally.value = false;
-  }
-  void nextTick(syncDecorationState);
-}
-
-function scheduleSegmentAutoPlay(seg: SegmentStoreItem) {
-  if (
-    !isAutoPlayEnabled.value ||
-    !seg.serverId ||
-    seg.audioState !== "ready" ||
-    seg.syncState !== "synced"
-  ) {
-    return;
-  }
-  if (clickPlayTimer !== null) {
-    clearTimeout(clickPlayTimer);
-    clickPlayTimer = null;
-  }
-  const serverId = seg.serverId;
-  clickPlayTimer = setTimeout(() => {
-    clickPlayTimer = null;
-    if (!isAutoPlayEnabled.value) {
-      return;
-    }
-    void (async () => {
-      await seekToSegment(serverId);
-      if (!isPlaying.value) {
-        await play();
-      }
-    })();
-  }, 200);
+  return null;
 }
 
 function onCanvasClick(event: MouseEvent) {
   const target = findCanvasTarget(event.target instanceof Element ? event.target : null);
   if (!target) {
-    segmentSelection.clearSelection();
+    if (isCompositionEditing.value) {
+      boundDom?.blur();
+      workspaceEditor.setCompositionEditing(false);
+    }
+    workspaceEditor.clearSelection();
     return;
   }
-
   if (target.type === "edge" && target.edgeId) {
-    segmentSelection.selectEdge(target.edgeId);
+    if (isCompositionEditing.value) {
+      boundDom?.blur();
+      workspaceEditor.setCompositionEditing(false);
+    }
+    workspaceEditor.selectEdge(target.edgeId);
     return;
   }
-
+  // 组合编辑态下点击正文用于移动光标，不触发自动播放或覆写段选区（F8）
+  if (isCompositionEditing.value) {
+    return;
+  }
   if (target.type !== "segment" || !target.segmentId) {
-    segmentSelection.clearSelection();
+    workspaceEditor.clearSelection();
     return;
   }
-
-  const seg = segmentStore.visibleSegments.value.find((s) => s.localId === target.segmentId);
+  const seg = workspaceEditor.segments.value.find((s) => s.uid === target.segmentId);
   if (!seg) {
     return;
   }
-
-  const selectionKey = seg.serverId ?? seg.localId;
-  const allKeys = segmentStore.visibleSegments.value.map((s) => s.serverId ?? s.localId);
   if (event.shiftKey) {
-    segmentSelection.rangeSelect(selectionKey, allKeys);
+    workspaceEditor.rangeSelectSegment(seg.uid);
   } else if (event.ctrlKey || event.metaKey) {
-    segmentSelection.toggleSelect(selectionKey);
+    workspaceEditor.toggleSelectSegment(seg.uid);
   } else {
-    segmentSelection.select(selectionKey);
-    scheduleSegmentAutoPlay(seg);
+    workspaceEditor.selectSegment(seg.uid, { autoPlay: true });
   }
 }
 
-function onEditorCreate() {
-  if (editorRef.value?.editor) {
-    editorRef.value.editor.setEditable(isEditable.value);
-    syncDecorationState();
+watch(canEnterEditMode, (allowed) => {
+  if (!allowed && isCompositionEditing.value) {
+    workspaceEditor.setCompositionEditing(false);
   }
+});
+
+function onCanvasMouseDown(event: MouseEvent) {
+  if (!isCompositionEditing.value && event.detail > 1) {
+    // 展示态下阻止双击触发浏览器原生框选/选词
+    event.preventDefault();
+  }
+}
+
+function onCanvasDblClick(event: MouseEvent) {
+  workspaceEditor.cancelAutoPlayTimer();
+  if (!canEnterEditMode.value) {
+    return;
+  }
+  const target = findCanvasTarget(event.target instanceof Element ? event.target : null);
+  if (target?.type === "edge") {
+    return;
+  }
+  const editor = editorRef.value?.editor;
+  if (!editor) {
+    return;
+  }
+  event.preventDefault();
+  window.getSelection()?.removeAllRanges();
+  workspaceEditor.setCompositionEditing(true);
+  editor.setEditable(true);
+  const posAtCoords = editor.view?.posAtCoords?.({ left: event.clientX, top: event.clientY });
+  if (posAtCoords && typeof posAtCoords.pos === "number") {
+    const targetPos = posAtCoords.pos;
+    editor.chain().focus().setTextSelection(targetPos).run();
+    void nextTick(() => {
+      if (!editor.isDestroyed && isCompositionEditing.value) {
+        editor.chain().focus().setTextSelection(targetPos).run();
+      }
+    });
+  } else {
+    editor.commands.focus();
+  }
+}
+
+function handleEditorBlur() {
+  if (!isCompositionEditing.value) {
+    return;
+  }
+  workspaceEditor.setCompositionEditing(false);
+  workspaceEditor.flushAllPendingHistory();
+  if (editorRef.value?.editor) {
+    editorRef.value.editor.setEditable(false);
+  }
+}
+
+function handleEditorKeyDown(event: KeyboardEvent) {
+  if (event.key === "Escape" && !event.isComposing && isCompositionEditing.value) {
+    event.preventDefault();
+    boundDom?.blur();
+  }
+}
+
+function handleCompositionStart() {
+  isComposingIme = true;
+}
+
+function handleCompositionEnd() {
+  isComposingIme = false;
+  if (pendingProjectionAfterIme) {
+    pendingProjectionAfterIme = false;
+    projectWorkingToPM();
+  }
+}
+
+let boundDom: HTMLElement | null = null;
+
+function onEditorCreate() {
+  const editor = editorRef.value?.editor;
+  if (!editor) {
+    return;
+  }
+  editor.setEditable(isEditable.value);
+  boundDom = editor.view?.dom ?? null;
+  boundDom?.addEventListener("compositionstart", handleCompositionStart);
+  boundDom?.addEventListener("compositionend", handleCompositionEnd);
+  boundDom?.addEventListener("blur", handleEditorBlur);
+  boundDom?.addEventListener("keydown", handleEditorKeyDown);
+  lastTopologyKey = "";
+  projectWorkingToPM();
 }
 
 onBeforeUnmount(() => {
-  if (clickPlayTimer !== null) {
-    clearTimeout(clickPlayTimer);
-    clickPlayTimer = null;
-  }
-  segmentStore.flushTypingHistory();
+  boundDom?.removeEventListener("compositionstart", handleCompositionStart);
+  boundDom?.removeEventListener("compositionend", handleCompositionEnd);
+  boundDom?.removeEventListener("blur", handleEditorBlur);
+  boundDom?.removeEventListener("keydown", handleEditorKeyDown);
+  boundDom = null;
+  workspaceEditor.setCompositionEditing(false);
+  workspaceEditor.cancelAutoPlayTimer();
+  workspaceEditor.flushAllPendingHistory();
 });
 </script>
 
@@ -414,7 +480,9 @@ onBeforeUnmount(() => {
   <div
     class="editor-layout-composition flex-1 overflow-y-auto overflow-x-hidden w-full scrollbar-thin scrollbar-thumb-border scrollbar-track-transparent"
     data-workspace-composition-sandbox=""
+    @mousedown="onCanvasMouseDown"
     @click="onCanvasClick"
+    @dblclick="onCanvasDblClick"
   >
     <UEditor
       ref="editorRef"
@@ -422,7 +490,7 @@ onBeforeUnmount(() => {
       content-type="json"
       :on-create="onEditorCreate"
       :extensions="customExtensions"
-      :starter-kit="{ heading: false, horizontalRule: false, blockquote: false, codeBlock: false }"
+      :starter-kit="{ heading: false, horizontalRule: false, blockquote: false, codeBlock: false, undoRedo: false }"
       :ui="{ base: 'px-3 py-2 min-h-full' }"
       class="min-h-full w-full"
       @update:model-value="onDocUpdate"
@@ -442,6 +510,18 @@ onBeforeUnmount(() => {
 
 :deep(.ProseMirror[contenteditable="false"]) {
   cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+:deep(.ProseMirror[contenteditable="true"]) {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+:deep([data-pause-boundary]) {
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 :deep(.ProseMirror ::selection) {

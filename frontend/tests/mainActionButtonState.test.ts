@@ -133,15 +133,17 @@ describe("resolveMainActionButtonState", () => {
     });
   });
 
-  it("主按钮接入 SegmentStore 与 applyChanges 单步同步", () => {
-    expect(mainActionButtonSource).toContain("useSegmentStore");
-    expect(mainActionButtonSource).toContain("buildApplyChangesRequest");
-    expect(mainActionButtonSource).toContain("reconcileApplyResult");
+  it("主按钮接入 useWorkspaceEditor 单步提交与抽卡，不再直接发起裸请求", () => {
+    expect(mainActionButtonSource).toContain("useWorkspaceEditor");
+    expect(mainActionButtonSource).toContain("editor.submitApplyChanges");
+    expect(mainActionButtonSource).toContain("editor.randomDraw");
+    expect(mainActionButtonSource).not.toContain("applyChanges(");
+    expect(mainActionButtonSource).not.toContain("rerenderSegment(");
     expect(mainActionButtonSource).not.toContain("请先提交或放弃暂存的参数配置");
   });
 
   it("主按钮应从单段选择解析重新抽卡目标，并用独立处理路径触发", () => {
-    expect(mainActionButtonSource).toContain("useSegmentSelection");
+    expect(mainActionButtonSource).toContain("editor.selection.value");
     expect(mainActionButtonSource).toContain("randomDrawSegmentId");
     expect(mainActionButtonSource).toContain('buttonState.value.mode === "random_draw"');
   });

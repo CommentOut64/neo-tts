@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { QuestionFilled } from '@element-plus/icons-vue'
 
 const props = defineProps<{
@@ -23,6 +23,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'update:modelValue': [value: number]
+  'gesture-start': []
+  'gesture-end': []
 }>()
 
 const decimals = computed(() => {
@@ -88,6 +90,36 @@ const hasInputError = computed(() => {
   )
 })
 
+let isPointerGestureActive = false
+
+function finishSliderGesture() {
+  if (!isPointerGestureActive) {
+    return
+  }
+  isPointerGestureActive = false
+  window.removeEventListener('pointerup', finishSliderGesture)
+  window.removeEventListener('pointercancel', finishSliderGesture)
+  emit('gesture-end')
+}
+
+function handleSliderPointerDown() {
+  if (props.disabled || isPointerGestureActive) {
+    return
+  }
+  isPointerGestureActive = true
+  emit('gesture-start')
+  window.addEventListener('pointerup', finishSliderGesture, { once: true })
+  window.addEventListener('pointercancel', finishSliderGesture, { once: true })
+}
+
+function handleSliderChange() {
+  finishSliderGesture()
+}
+
+onBeforeUnmount(() => {
+  finishSliderGesture()
+})
+
 function handleSliderUpdate(value: number | number[]) {
   emit('update:modelValue', Array.isArray(value) ? value[0] ?? props.min : value)
 }
@@ -135,14 +167,17 @@ function handleCustomInputBlur() {
       </span>
     </div>
     <div class="flex items-center gap-3">
-      <el-slider
-        :model-value="sliderValue"
-        :min="min" :max="sliderMax" :step="step"
-        :disabled="disabled"
-        :show-tooltip="false"
-        class="flex-1"
-        @update:model-value="handleSliderUpdate"
-      />
+      <div class="flex-1" @pointerdown="handleSliderPointerDown">
+        <el-slider
+          :model-value="sliderValue"
+          :min="min" :max="sliderMax" :step="step"
+          :disabled="disabled"
+          :show-tooltip="false"
+          class="w-full"
+          @update:model-value="handleSliderUpdate"
+          @change="handleSliderChange"
+        />
+      </div>
       <el-input
         v-if="useIndependentInputRange"
         :model-value="inputText"

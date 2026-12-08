@@ -6,7 +6,7 @@ import { useEditSession } from '@/composables/useEditSession'
 import { useInputDraft, type InputTextLanguage } from '@/composables/useInputDraft'
 import { useInferenceParamsCache } from '@/composables/useInferenceParamsCache'
 import { buildInitializeRequest } from '@/api/editSessionContract'
-import { uploadEditSessionReferenceAudio } from '@/api/editSession'
+import { materializeCheckpoint, uploadEditSessionReferenceAudio } from '@/api/editSession'
 import WorkspaceEmptyState from '@/components/workspace/WorkspaceEmptyState.vue'
 import WorkspaceFailedState from '@/components/workspace/WorkspaceFailedState.vue'
 import WorkspaceInitForm from '@/components/workspace/WorkspaceInitForm.vue'
@@ -35,10 +35,9 @@ import { createRebuildPromptGate } from '@/components/workspace/rebuildPromptGat
 import { buildTextLanguageResolutionDialogModel } from '@/utils/textLanguageResolution'
 import ReadOnlyCapabilityBanner from '@/components/project/ReadOnlyCapabilityBanner.vue'
 import { useProjectController } from '@/composables/useProjectController'
-import { useSegmentStore } from '@/composables/useSegmentStore'
+import { useWorkspaceEditor } from '@/composables/useWorkspaceEditor'
 import { useWorkspaceDraftPersistence } from '@/composables/useWorkspaceDraftPersistence'
-import { useWorkspaceLightEdit } from '@/composables/useWorkspaceLightEdit'
-import { useWorkspaceReorderDraft } from '@/composables/useWorkspaceReorderDraft'
+import { normalizeLegacyEnvelopeToWorking } from '@/utils/workspaceDocKernel'
 import { buildSegmentDisplayText } from '@/utils/segmentTextDisplay'
 import type { ProjectPayload } from '@/types/projects'
 
@@ -48,6 +47,7 @@ const {
   sessionStatus,
   discoverSession,
   initialize,
+  refreshFormalSessionState,
   clearSession,
   resetSessionState,
   backfillInputDraftFromAppliedText,
@@ -73,7 +73,15 @@ const {
   setText,
   setTextLanguage,
 } = useInputDraft()
-const { currentRenderJob, recoverableCheckpoint, isResumingCheckpoint, resumeJob, lastRuntimeError } = useRuntimeState()
+const {
+  currentRenderJob,
+  recoverableCheckpoint,
+  isResumingCheckpoint,
+  resumeJob,
+  clearPausedCheckpointState,
+  lastRuntimeError,
+} = useRuntimeState()
+const isMaterializingCheckpoint = ref(false)
 
 watch(lastRuntimeError, (runtimeErr) => {
   if (runtimeErr) {
@@ -81,10 +89,8 @@ watch(lastRuntimeError, (runtimeErr) => {
   }
 })
 const parameterPanel = useParameterPanel()
-const segmentStore = useSegmentStore()
+const editor = useWorkspaceEditor()
 const workspaceDraftPersistence = useWorkspaceDraftPersistence()
-const lightEdit = useWorkspaceLightEdit()
-const reorderDraft = useWorkspaceReorderDraft()
 const suppressRebuildPrompt = ref(false)
 const isRestoringProject = ref(false)
 const restoredProjectSession = ref(false)
@@ -304,9 +310,9 @@ function buildProjectPayload(): ProjectPayload {
     documentId,
     baseSnapshotId: snapshotId,
     inputRevision: draftRevision.value,
-    parameterPatch: parameterPanel.draftPatch.value as Record<string, unknown>,
-    stagedOrder: reorderDraft.stagedOrder.value,
-    segmentDiff: segmentStore.documentId.value === documentId ? segmentStore.exportDraftDiff() : null,
+    parameterPatch: {},
+    stagedOrder: null,
+    segmentDiff: editor.baseline.value?.documentId === documentId ? editor.exportDraftDiff() : null,
     inputDraft: {
       text: text.value,
       draftRevision: draftRevision.value,
@@ -404,9 +410,8 @@ function clearLocalProjectDrafts() {
   const alreadySuppressed = suppressRebuildPrompt.value
   suppressRebuildPrompt.value = true
   workspaceDraftPersistence.clearAllSnapshots()
-  lightEdit.clearAll()
   parameterPanel.discardDraft()
-  reorderDraft.clearDraft()
+  editor.reset()
   setText("")
   if (!alreadySuppressed) {
     void nextTick(() => { suppressRebuildPrompt.value = false })
@@ -436,9 +441,7 @@ async function restoreProjectIntoWorkspace(
     clearLocalProjectDrafts()
   }
   const hadLocalTextInput = text.value.trim().length > 0 && draftRevision.value > 0
-  const hadLocalParameterDraft = parameterPanel.hasDirty.value
-  const hadLocalLightEditDraft = lightEdit.dirtyCount.value > 0 || segmentStore.hasPendingChanges.value
-  const hadLocalReorderDraft = reorderDraft.hasDraft.value
+  const hadLocalEditorDraft = editor.hasPendingChanges.value
   const rawDraft = project && typeof project.draft_payload === "object"
     ? project.draft_payload
     : null
@@ -447,9 +450,8 @@ async function restoreProjectIntoWorkspace(
   // before adopting any draft layers, and keep local drafts on conflict.
   try {
     await discoverSession()
+    await editor.hydrateFromSession({ force: true, restoreLocalDraft: false })
     const currentDocumentId = snapshot.value?.document_id ?? null
-    const currentSegmentIds = (snapshot.value?.segments ?? segments.value).map((s) => s.segment_id)
-    const segmentIdSet = new Set(currentSegmentIds)
     const isEnvelopeCompatible = Boolean(
       restoredEnvelope &&
       (!currentDocumentId || restoredEnvelope.documentId === currentDocumentId),
@@ -476,24 +478,18 @@ async function restoreProjectIntoWorkspace(
       backfillInputDraftFromAppliedText(appliedText.value)
     }
 
-    if (isEnvelopeCompatible && restoredEnvelope) {
-      if (!hadLocalParameterDraft) {
-        parameterPanel.restoreDraftPatch(restoredEnvelope.parameterPatch)
-      }
-      if (!hadLocalLightEditDraft && restoredEnvelope.segmentDiff) {
-        segmentStore.restoreDraftDiff(restoredEnvelope.segmentDiff)
-      }
-      if (!hadLocalReorderDraft && Array.isArray(restoredEnvelope.stagedOrder)) {
-        const staged = restoredEnvelope.stagedOrder
-        const matchesAllSegments =
-          staged.length === currentSegmentIds.length &&
-          staged.every((id) => segmentIdSet.has(id)) &&
-          new Set(staged).size === currentSegmentIds.length
-        if (matchesAllSegments) {
-          reorderDraft.setStagedOrder(staged, currentSegmentIds)
-        } else {
-          reorderDraft.clearDraft()
-        }
+    if (isEnvelopeCompatible && restoredEnvelope && !hadLocalEditorDraft) {
+      if (restoredEnvelope.segmentDiff) {
+        editor.restoreDraftDiff(restoredEnvelope.segmentDiff)
+      } else if (editor.baseline.value) {
+        // 旧 Envelope 缺 segmentDiff 时一次性将 parameterPatch / stagedOrder 归一到 working
+        const normalized = normalizeLegacyEnvelopeToWorking(
+          editor.baseline.value,
+          editor.working.value,
+          restoredEnvelope.parameterPatch,
+          restoredEnvelope.stagedOrder,
+        )
+        editor.doc.value = { ...editor.doc.value, working: normalized }
       }
     }
   } finally {
@@ -513,20 +509,17 @@ const unregisterProjectHooks = projectController.registerWorkspaceHooks({
   resetSession: () => {
     invalidateRebuildPrompt()
     resetSessionState()
+    editor.reset()
     restoredProjectSession.value = false
   },
 })
 
+// 工程标脏仅监听三个标量（draftRevision / documentVersion / editor.draftSignature），移除 8 源 deep watch
 watch(
   [
     draftRevision,
     documentVersion,
-    () => parameterPanel.draftPatch.value,
-    () => lightEdit.draftTextBySegmentId.value,
-    () => reorderDraft.stagedOrder.value,
-    () => segmentStore.hasPendingChanges.value,
-    () => segmentStore.undoDepth.value,
-    sessionStatus,
+    () => editor.draftSignature.value,
   ],
   () => {
     if (
@@ -539,7 +532,6 @@ watch(
       projectController.markDirty(true)
     }
   },
-  { deep: true },
 )
 
 function applyVoiceDefaults(params: WorkspaceInitParams, voice: VoiceProfile | null): WorkspaceInitParams {
@@ -932,9 +924,44 @@ async function confirmWorkspaceRebuild() {
 
 async function resumeCheckpoint() {
   try {
+    if (editor.activePausedCheckpoint.value) {
+      const ok = await editor.resumeCheckpoint()
+      if (!ok && editor.lastError.value) {
+        ElMessage.error(editor.lastError.value)
+      }
+      return
+    }
     await resumeJob()
   } catch (error) {
     ElMessage.error(`继续生成失败：${formatRuntimeError(error).summary}`)
+  }
+}
+
+async function abandonPausedCheckpoint() {
+  const checkpoint = editor.activePausedCheckpoint.value ?? recoverableCheckpoint.value
+  if (!checkpoint || isMaterializingCheckpoint.value || isResumingCheckpoint.value || projectFileReadOnly.value) {
+    return
+  }
+  isMaterializingCheckpoint.value = true
+  try {
+    if (editor.activePausedCheckpoint.value) {
+      const ok = await editor.abandonPausedCheckpoint()
+      if (!ok && editor.lastError.value) {
+        ElMessage.error(editor.lastError.value)
+      }
+      return
+    }
+    await materializeCheckpoint(checkpoint.checkpoint_id, {
+      document_id: checkpoint.document_id,
+      base_document_version: checkpoint.document_version,
+      working_snapshot_id: checkpoint.working_snapshot_id,
+    })
+    await refreshFormalSessionState()
+    clearPausedCheckpointState()
+  } catch (error) {
+    ElMessage.error(`放弃续跑失败：${formatRuntimeError(error).summary}`)
+  } finally {
+    isMaterializingCheckpoint.value = false
   }
 }
 
@@ -1073,7 +1100,10 @@ watch(
         <!-- 底部传输控制 + 主按钮 -->
         <div v-if="recoverableCheckpoint && !currentRenderJob" class="mb-3 flex items-center justify-between gap-3 rounded border border-accent/30 px-4 py-3 text-sm" role="status">
           <span>发现可恢复的生成进度：已完成 {{ recoverableCheckpoint.completed_segment_ids.length }} / {{ recoverableCheckpoint.completed_segment_ids.length + recoverableCheckpoint.remaining_segment_ids.length }} 段</span>
-          <el-button type="primary" :loading="isResumingCheckpoint" :disabled="projectFileReadOnly || isResumingCheckpoint" @click="resumeCheckpoint">继续生成</el-button>
+          <div class="flex items-center gap-2 shrink-0">
+            <el-button :loading="isMaterializingCheckpoint" :disabled="projectFileReadOnly || isResumingCheckpoint || isMaterializingCheckpoint" @click="abandonPausedCheckpoint">放弃续跑并继续编辑</el-button>
+            <el-button type="primary" :loading="isResumingCheckpoint" :disabled="projectFileReadOnly || isResumingCheckpoint || isMaterializingCheckpoint" @click="resumeCheckpoint">继续生成</el-button>
+          </div>
         </div>
         <div class="shrink-0 mb-4 flex items-center gap-3">
           <MainActionButton :session-status="sessionStatus" />

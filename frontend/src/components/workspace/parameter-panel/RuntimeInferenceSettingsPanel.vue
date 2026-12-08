@@ -20,6 +20,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   update: [field: "speed" | "top_k" | "top_p" | "temperature" | "noise_scale", value: number];
+  "gesture-start": [field: "speed" | "top_k" | "top_p" | "temperature" | "noise_scale"];
+  "gesture-end": [];
 }>();
 
 const expanded = ref(true);
@@ -90,6 +92,8 @@ function isMixed(value: unknown): value is typeof MIXED_VALUE {
             :mixed="isMixed(values.speed)"
             :is-dirty="dirtyFields?.has('renderProfile.speed')"
             :disabled="disabled || status !== 'ready'"
+            @gesture-start="emit('gesture-start', 'speed')"
+            @gesture-end="emit('gesture-end')"
             @update:model-value="emit('update', 'speed', $event)"
           />
           <ParameterSlider
@@ -102,6 +106,8 @@ function isMixed(value: unknown): value is typeof MIXED_VALUE {
             :mixed="isMixed(values.temperature)"
             :is-dirty="dirtyFields?.has('renderProfile.temperature')"
             :disabled="disabled || status !== 'ready'"
+            @gesture-start="emit('gesture-start', 'temperature')"
+            @gesture-end="emit('gesture-end')"
             @update:model-value="emit('update', 'temperature', $event)"
           />
           <ParameterSlider
@@ -114,6 +120,8 @@ function isMixed(value: unknown): value is typeof MIXED_VALUE {
             :mixed="isMixed(values.top_p)"
             :is-dirty="dirtyFields?.has('renderProfile.top_p')"
             :disabled="disabled || status !== 'ready'"
+            @gesture-start="emit('gesture-start', 'top_p')"
+            @gesture-end="emit('gesture-end')"
             @update:model-value="emit('update', 'top_p', $event)"
           />
           <ParameterSlider
@@ -126,6 +134,8 @@ function isMixed(value: unknown): value is typeof MIXED_VALUE {
             :mixed="isMixed(values.top_k)"
             :is-dirty="dirtyFields?.has('renderProfile.top_k')"
             :disabled="disabled || status !== 'ready'"
+            @gesture-start="emit('gesture-start', 'top_k')"
+            @gesture-end="emit('gesture-end')"
             @update:model-value="emit('update', 'top_k', $event)"
           />
           <ParameterSlider
@@ -138,6 +148,8 @@ function isMixed(value: unknown): value is typeof MIXED_VALUE {
             :mixed="isMixed(values.noise_scale)"
             :is-dirty="dirtyFields?.has('renderProfile.noise_scale')"
             :disabled="disabled || status !== 'ready'"
+            @gesture-start="emit('gesture-start', 'noise_scale')"
+            @gesture-end="emit('gesture-end')"
             @update:model-value="emit('update', 'noise_scale', $event)"
           />
           </template>

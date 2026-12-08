@@ -254,6 +254,8 @@ async function handleReferenceAudioUpload(file: { raw?: File }) {
     :status="panel.resolvedStatus.value"
     :disabled="inputsDisabled"
     :dirty-fields="new Set(panel.dirtyFields.value)"
+    @gesture-start="panel.beginParameterGesture()"
+    @gesture-end="panel.commitParameterGesture()"
     @update="handleRuntimeUpdate"
   />
 </template>

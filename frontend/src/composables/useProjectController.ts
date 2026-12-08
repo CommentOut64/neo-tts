@@ -16,9 +16,7 @@ import { useProjectLifecycle } from "@/composables/useProjectLifecycle";
 import { useRuntimeState } from "@/composables/useRuntimeState";
 import { useWorkspaceDraftPersistence } from "@/composables/useWorkspaceDraftPersistence";
 import { registerWorkspaceExitHandlers, useWorkspaceExitBridge } from "@/composables/useWorkspaceExitBridge";
-import { useWorkspaceLightEdit } from "@/composables/useWorkspaceLightEdit";
-import { useWorkspaceReorderDraft } from "@/composables/useWorkspaceReorderDraft";
-import { useSegmentStore } from "@/composables/useSegmentStore";
+import { useWorkspaceEditor } from "@/composables/useWorkspaceEditor";
 import { buildSegmentDisplayText } from "@/utils/segmentTextDisplay";
 import {
   buildSuggestedProjectFilename,
@@ -70,9 +68,7 @@ let lifecycleInstance: ReturnType<typeof useProjectLifecycle> | null = null;
 function buildFallbackProjectPayload(): ProjectPayload {
   const editSession = useEditSession();
   const inputDraft = useInputDraft();
-  const parameterPanel = useParameterPanel();
-  const segmentStore = useSegmentStore();
-  const reorderDraft = useWorkspaceReorderDraft();
+  const editor = useWorkspaceEditor();
   const workspaceDraftPersistence = useWorkspaceDraftPersistence();
 
   const snapshot = editSession.snapshot.value;
@@ -150,9 +146,9 @@ function buildFallbackProjectPayload(): ProjectPayload {
     documentId,
     baseSnapshotId: snapshotId,
     inputRevision: inputDraft.draftRevision.value,
-    parameterPatch: parameterPanel.draftPatch.value as Record<string, unknown>,
-    stagedOrder: reorderDraft.stagedOrder.value,
-    segmentDiff: segmentStore.documentId.value === documentId ? segmentStore.exportDraftDiff() : null,
+    parameterPatch: {},
+    stagedOrder: null,
+    segmentDiff: editor.baseline.value?.documentId === documentId ? editor.exportDraftDiff() : null,
     inputDraft: {
       text: inputDraft.text.value,
       draftRevision: inputDraft.draftRevision.value,
@@ -245,9 +241,8 @@ function buildFallbackProjectPayload(): ProjectPayload {
 
 function clearLocalDraftsFallback() {
   useWorkspaceDraftPersistence().clearAllSnapshots();
-  useWorkspaceLightEdit().clearAll();
   useParameterPanel().discardDraft();
-  useWorkspaceReorderDraft().clearDraft();
+  useWorkspaceEditor().reset();
   useInputDraft().setText("");
 }
 

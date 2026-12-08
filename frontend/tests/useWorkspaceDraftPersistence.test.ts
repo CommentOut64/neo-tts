@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { SegmentStoreDraftDiff } from "../src/composables/useSegmentStore";
+import type { WorkspaceDraftDiff } from "../src/types/workspaceEditor";
 
 function createStorage() {
   const store = new Map<string, string>();
@@ -26,8 +26,8 @@ async function loadPersistenceModule() {
 }
 
 function createDraftDiff(
-  overrides: Partial<SegmentStoreDraftDiff> = {},
-): SegmentStoreDraftDiff {
+  overrides: Partial<WorkspaceDraftDiff> = {},
+): WorkspaceDraftDiff {
   return {
     baseDocumentVersion: 3,
     deletedServerIds: [],

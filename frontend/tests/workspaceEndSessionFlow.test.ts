@@ -174,29 +174,13 @@ describe("workspace end session flow", () => {
     expect(endSessionDialogSource).toContain("结束当前会话");
   });
 
-  it("结束会话成功后会丢弃参数草稿，并由 editSession 统一收口", () => {
+  it("结束会话成功后会丢弃参数草稿，并由 editor.finalizeEndSession 单事务收口", () => {
     expect(workspaceEditorHostSource).toContain("parameterPanel.discardDraft()");
-    expect(workspaceEditorHostSource).toContain("await editSession.endSession(");
-    expect(workspaceEditorHostSource).not.toContain("inputDraft.handoffFromWorkspace");
+    expect(workspaceEditorHostSource).toContain("editor.finalizeEndSession(");
   });
 
-  it("离开 workspace 或确认结束会话时必须立即暂停播放", () => {
-    const unmountIndex = workspaceEditorHostSource.indexOf("onBeforeUnmount(() => {");
-    const endSessionIndex = workspaceEditorHostSource.indexOf("async function finalizeEndSession");
-    const editSessionEndIndex = workspaceEditorHostSource.indexOf(
-      "await editSession.endSession(",
-      endSessionIndex,
-    );
-    const pauseBeforeEndSessionIndex = workspaceEditorHostSource.indexOf(
-      "pause();",
-      endSessionIndex,
-    );
-
-    expect(unmountIndex).toBeGreaterThan(-1);
-    expect(workspaceEditorHostSource.slice(unmountIndex, unmountIndex + 500)).toContain(
-      "pause();",
-    );
-    expect(pauseBeforeEndSessionIndex).toBeGreaterThan(endSessionIndex);
-    expect(pauseBeforeEndSessionIndex).toBeLessThan(editSessionEndIndex);
+  it("离开 workspace 或确认结束会话时通过 editor 生命周期统一暂停并落盘", () => {
+    expect(workspaceEditorHostSource).toContain("editor.unmountHost()");
+    expect(workspaceEditorHostSource).toContain("editor.finalizeEndSession(");
   });
 });

@@ -21,7 +21,10 @@ const projectsApiMock = vi.hoisted(() => ({
 }));
 
 const editSessionApiMock = vi.hoisted(() => ({
+  applyChanges: vi.fn(),
   deleteSession: vi.fn(),
+  getEditorOperationReceipt: vi.fn(),
+  getEditorState: vi.fn(),
   getGroups: vi.fn(),
   getRenderProfiles: vi.fn(),
   getSnapshot: vi.fn(),
@@ -31,6 +34,13 @@ const editSessionApiMock = vi.hoisted(() => ({
   initializeSession: vi.fn(),
   listEdges: vi.fn(),
   listSegments: vi.fn(),
+  materializeCheckpoint: vi.fn(),
+  redoEditSession: vi.fn(),
+  rerenderSegment: vi.fn(),
+  resolveEditorOperation: vi.fn(),
+  resumeRenderJob: vi.fn(),
+  undoEditSession: vi.fn(),
+  getRenderJob: vi.fn(),
 }));
 
 const dialogMock = vi.hoisted(() => ({

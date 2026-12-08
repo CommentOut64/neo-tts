@@ -10,6 +10,7 @@ import { openFolderDialog } from "@/api/system";
 import { extractStatusCode } from "@/api/requestSupport";
 import { useEditSession } from "@/composables/useEditSession";
 import { useRuntimeState } from "@/composables/useRuntimeState";
+import { useWorkspaceEditor } from "@/composables/useWorkspaceEditor";
 import { useWorkspaceProcessing } from "@/composables/useWorkspaceProcessing";
 import { isExportBlockedByRenderJob } from "./sessionHandoff";
 import type { ExportJobResponse } from "@/types/editSession";
@@ -24,6 +25,7 @@ const emit = defineEmits<{
 
 const { snapshot } = useEditSession();
 const { currentRenderJob, trackExportJob } = useRuntimeState();
+const workspaceEditor = useWorkspaceEditor();
 const workspaceProcessing = useWorkspaceProcessing();
 
 const exportType = ref<"composition" | "segments">("composition");
@@ -44,10 +46,14 @@ const documentVersion = computed(
 const isRenderBlocked = computed(() =>
   isExportBlockedByRenderJob(currentRenderJob.value),
 );
+const hasPendingLocalChanges = computed(
+  () => workspaceEditor.hasPendingChanges.value || workspaceEditor.pendingRenderCount.value > 0,
+);
 const canStartExport = computed(
   () =>
     documentVersion.value != null &&
     !isRenderBlocked.value &&
+    !hasPendingLocalChanges.value &&
     !workspaceProcessing.isInteractionLocked.value,
 );
 const footerButtonLabel = computed(() =>
@@ -65,6 +71,10 @@ async function startExport() {
   }
   if (isRenderBlocked.value) {
     ElMessage.warning("推理任务仍在运行，当前版本暂时不可导出");
+    return;
+  }
+  if (hasPendingLocalChanges.value) {
+    ElMessage.warning("当前存在未提交或待生成的修改，请先重新生成后再导出");
     return;
   }
   if (workspaceProcessing.isInteractionLocked.value) {
@@ -227,6 +237,13 @@ onBeforeUnmount(() => {
     @close="closeDialog"
   >
     <div class="flex w-full flex-col gap-5 px-1 py-1">
+      <div
+        v-if="hasPendingLocalChanges"
+        class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+        data-export-pending-warning=""
+      >
+        当前存在未提交或待生成的修改，请先完成生成后再导出最新音频。
+      </div>
       <div>
         <label class="mb-2 block text-sm font-medium text-foreground/90"
           >导出类型</label

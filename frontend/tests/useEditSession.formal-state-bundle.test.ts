@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { EditorStateResponse } from "../src/types/editSession";
 
 function createDeferred<T>() {
   let resolve: ((value: T) => void) | null = null;
@@ -20,7 +21,6 @@ const {
   timelineMock,
   inputDraftMock,
   draftPersistenceMock,
-  lightEditMock,
 } = vi.hoisted(() => {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { ref } = require("vue");
@@ -28,15 +28,9 @@ const {
   return {
     apiMock: {
       deleteSession: vi.fn(),
-      getGroups: vi.fn(),
-      getRenderProfiles: vi.fn(),
+      getEditorState: vi.fn(),
       getSnapshot: vi.fn(),
-      getTimeline: vi.fn(),
-      getVoiceBindings: vi.fn(),
-      getCurrentCheckpoint: vi.fn(),
       initializeSession: vi.fn(),
-      listEdges: vi.fn(),
-      listSegments: vi.fn(),
     },
     runtimeStateMock: {
       currentRenderJob: ref(null),
@@ -62,9 +56,6 @@ const {
     draftPersistenceMock: {
       clearSnapshot: vi.fn(),
     },
-    lightEditMock: {
-      clearAll: vi.fn(),
-    },
   };
 });
 
@@ -80,9 +71,6 @@ vi.mock("../src/composables/useInputDraft", () => ({
 }));
 vi.mock("../src/composables/useWorkspaceDraftPersistence", () => ({
   useWorkspaceDraftPersistence: () => draftPersistenceMock,
-}));
-vi.mock("../src/composables/useWorkspaceLightEdit", () => ({
-  useWorkspaceLightEdit: () => lightEditMock,
 }));
 
 function createReadySnapshot(documentVersion: number, profileId: string, bindingId: string) {
@@ -109,7 +97,7 @@ function createTimeline(documentVersion: number, timelineId: string, segmentId: 
     document_version: documentVersion,
     timeline_version: documentVersion,
     sample_rate: 24000,
-    playable_sample_span: [0, 100],
+    playable_sample_span: [0, 100] as [number, number],
     block_entries: [],
     segment_entries: [
       {
@@ -200,13 +188,68 @@ function createVoiceBinding(documentVersion: number) {
   };
 }
 
+function createEditorState(
+  documentVersion: number,
+  overrides: Partial<EditorStateResponse> = {},
+): EditorStateResponse {
+  const snapshot = createReadySnapshot(
+    documentVersion,
+    `profile-${documentVersion}`,
+    `binding-${documentVersion}`,
+  ) as unknown as EditorStateResponse["snapshot"];
+  return {
+    state_revision: 1,
+    project_id: "proj-1",
+    workspace_id: "ws-1",
+    session_status: "ready",
+    document_id: "doc-1",
+    document_version: documentVersion,
+    head_snapshot_id: `snap-${documentVersion}`,
+    snapshot,
+    segments: [createSegment(documentVersion, `seg-${documentVersion}`) as unknown as EditorStateResponse["segments"][number]],
+    edges: [createEdge(documentVersion) as unknown as EditorStateResponse["edges"][number]],
+    groups: [],
+    render_profiles: [createRenderProfile(documentVersion) as unknown as EditorStateResponse["render_profiles"][number]],
+    voice_bindings: [createVoiceBinding(documentVersion) as unknown as EditorStateResponse["voice_bindings"][number]],
+    timeline: createTimeline(documentVersion, `timeline-${documentVersion}`, `seg-${documentVersion}`) as unknown as EditorStateResponse["timeline"],
+    history: {
+      can_undo: false,
+      can_redo: false,
+      current_cursor: null,
+      entries: [],
+    } as unknown as EditorStateResponse["history"],
+    active_job: null,
+    checkpoint: null,
+    checkpoint_working_snapshot: null,
+    playback_coverage: "complete",
+    ...overrides,
+  };
+}
+
 describe("useEditSession formal state bundle", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    runtimeStateMock.currentRenderJob.value = null;
+    inputDraftMock.text.value = "";
+    inputDraftMock.source.value = "manual";
+    inputDraftMock.isEmpty.value = true;
+    inputDraftMock.draftRevision.value = 0;
+    inputDraftMock.lastSentToSessionRevision.value = null;
+  });
+
   it("刷新ready会话会重新跟踪后端续跑/重推理任务，重复发现不重订阅", async () => {
     const { useEditSession } = await import("../src/composables/useEditSession");
     const editSession = useEditSession();
-    mockFormalBundle();
     const activeJob = { job_id: "resume-in-flight", status: "rendering", progress: 0.4, message: "继续中" };
-    apiMock.getSnapshot.mockResolvedValue({ ...createReadySnapshot(2, "profile-2", "binding-2"), active_job: activeJob });
+    const state = createEditorState(2, {
+      active_job: activeJob as unknown as EditorStateResponse["active_job"],
+      snapshot: {
+        ...createReadySnapshot(2, "profile-2", "binding-2"),
+        active_job: activeJob,
+      } as unknown as EditorStateResponse["snapshot"],
+    });
+    apiMock.getEditorState.mockResolvedValue(state);
     await editSession.discoverSession();
     expect(runtimeStateMock.trackJob).toHaveBeenCalledExactlyOnceWith(activeJob);
     runtimeStateMock.currentRenderJob.value = activeJob;
@@ -217,47 +260,81 @@ describe("useEditSession formal state bundle", () => {
   it("发现后端空会话会清除旧checkpoint和运行态", async () => {
     const { useEditSession } = await import("../src/composables/useEditSession");
     const editSession = useEditSession();
-    apiMock.getSnapshot.mockResolvedValue({ session_status: "empty", active_job: null });
+    apiMock.getEditorState.mockResolvedValue(
+      createEditorState(0, {
+        session_status: "empty",
+        document_id: null,
+        document_version: null,
+        head_snapshot_id: null,
+        snapshot: { session_status: "empty", active_job: null } as unknown as EditorStateResponse["snapshot"],
+        segments: [],
+        edges: [],
+        timeline: null,
+        playback_coverage: "none",
+      }),
+    );
     await editSession.discoverSession();
     expect(runtimeStateMock.resetSessionRuntime).toHaveBeenCalledOnce();
     expect(editSession.sessionStatus.value).toBe("empty");
     expect(editSession.snapshot.value).toBeNull();
+    expect(editSession.checkpointWorkingSnapshot.value).toBeNull();
   });
 
-  function mockFormalBundle() {
-    apiMock.getSnapshot.mockResolvedValue(createReadySnapshot(2, "profile-2", "binding-2"));
-    apiMock.getTimeline.mockResolvedValue(createTimeline(2, "timeline-2", "seg-2"));
-    apiMock.listSegments.mockResolvedValue({ items: [createSegment(2, "seg-2")], next_cursor: null });
-    apiMock.listEdges.mockResolvedValue({ items: [], next_cursor: null });
-    apiMock.getGroups.mockResolvedValue({ items: [] });
-    apiMock.getRenderProfiles.mockResolvedValue({ items: [createRenderProfile(2)] });
-    apiMock.getVoiceBindings.mockResolvedValue({ items: [createVoiceBinding(2)] });
-  }
-
-  it("正式状态恢复时加载checkpoint，忽略其他文档的旧checkpoint", async () => {
+  it("正式状态恢复时单次读取加载checkpoint及其完整工作快照，忽略其他文档的旧checkpoint", async () => {
     const { useEditSession } = await import("../src/composables/useEditSession");
     const editSession = useEditSession();
-    mockFormalBundle();
-    const checkpoint = { document_id: "doc-1", checkpoint_id: "cp-1" };
-    apiMock.getCurrentCheckpoint.mockResolvedValueOnce(checkpoint);
+    const checkpoint = { document_id: "doc-1", checkpoint_id: "cp-1" } as unknown as EditorStateResponse["checkpoint"];
+    const workingProjection = {
+      snapshot_id: "work-1",
+      document_id: "doc-1",
+      document_version: 2,
+      default_render_profile_id: "profile-2",
+      default_voice_binding_id: "binding-2",
+      segments: [createSegment(2, "seg-2")],
+      edges: [],
+      groups: [],
+      render_profiles: [createRenderProfile(2)],
+      voice_bindings: [createVoiceBinding(2)],
+      preset_resolution_map: {},
+    } as unknown as EditorStateResponse["checkpoint_working_snapshot"];
+
+    apiMock.getEditorState.mockResolvedValueOnce(
+      createEditorState(2, {
+        checkpoint,
+        checkpoint_working_snapshot: workingProjection,
+        playback_coverage: "partial",
+      }),
+    );
     await editSession.refreshFormalSessionState();
     expect(runtimeStateMock.installRecoverableCheckpoint).toHaveBeenLastCalledWith(checkpoint);
-    apiMock.getCurrentCheckpoint.mockResolvedValueOnce({ ...checkpoint, document_id: "old-doc" });
+    expect(editSession.checkpointWorkingSnapshot.value).toEqual(workingProjection);
+    expect(editSession.playbackCoverage.value).toBe("partial");
+
+    apiMock.getEditorState.mockResolvedValueOnce(
+      createEditorState(2, {
+        checkpoint: { ...checkpoint!, document_id: "old-doc" },
+        checkpoint_working_snapshot: workingProjection,
+        playback_coverage: "complete",
+      }),
+    );
     await editSession.refreshFormalSessionState();
     expect(runtimeStateMock.installRecoverableCheckpoint).toHaveBeenLastCalledWith(null);
+    expect(editSession.checkpointWorkingSnapshot.value).toBeNull();
   });
 
   it("清空会话使旧formal bundle失效，不会把旧checkpoint装回新工作区", async () => {
     const { useEditSession } = await import("../src/composables/useEditSession");
     const editSession = useEditSession();
-    mockFormalBundle();
-    const deferred = createDeferred<unknown>();
-    apiMock.getCurrentCheckpoint.mockReturnValueOnce(deferred.promise);
+    const deferred = createDeferred<EditorStateResponse>();
+    apiMock.getEditorState.mockReturnValueOnce(deferred.promise);
     const pending = editSession.refreshFormalSessionState();
     await Promise.resolve();
-    await Promise.resolve();
     editSession.resetSessionState();
-    deferred.resolve({ document_id: "doc-1", checkpoint_id: "stale-cp" });
+    deferred.resolve(
+      createEditorState(2, {
+        checkpoint: { document_id: "doc-1", checkpoint_id: "stale-cp" } as unknown as EditorStateResponse["checkpoint"],
+      }),
+    );
     await pending;
     expect(editSession.sessionStatus.value).toBe("empty");
     expect(editSession.snapshot.value).toBeNull();
@@ -265,77 +342,26 @@ describe("useEditSession formal state bundle", () => {
     expect(runtimeStateMock.resetSessionRuntime).toHaveBeenCalledOnce();
   });
 
-  beforeEach(() => {
-    vi.resetModules();
-    vi.clearAllMocks();
-    runtimeStateMock.currentRenderJob.value = null;
-    apiMock.getCurrentCheckpoint.mockResolvedValue(null);
-    inputDraftMock.text.value = "";
-    inputDraftMock.source.value = "manual";
-    inputDraftMock.isEmpty.value = true;
-    inputDraftMock.draftRevision.value = 0;
-    inputDraftMock.lastSentToSessionRevision.value = null;
-  });
-
-  it("refreshFormalSessionState 在资源未齐前不会暴露半刷新状态", async () => {
+  it("refreshFormalSessionState 在一致读取返回前不会暴露半刷新状态", async () => {
     const { useEditSession } = await import("../src/composables/useEditSession");
     const editSession = useEditSession();
 
     editSession.sessionStatus.value = "ready";
-    editSession.snapshot.value = createReadySnapshot(1, "profile-1", "binding-1");
-    editSession.timeline.value = createTimeline(1, "timeline-1", "seg-1");
-    editSession.segments.value = [createSegment(1, "seg-1")];
+    editSession.snapshot.value = createReadySnapshot(1, "profile-1", "binding-1") as unknown as EditorStateResponse["snapshot"];
+    editSession.timeline.value = createTimeline(1, "timeline-1", "seg-1") as unknown as EditorStateResponse["timeline"];
+    editSession.segments.value = [createSegment(1, "seg-1") as unknown as EditorStateResponse["segments"][number]];
     editSession.segmentsLoaded.value = true;
-    editSession.edges.value = [createEdge(1)];
+    editSession.edges.value = [createEdge(1) as unknown as EditorStateResponse["edges"][number]];
     editSession.edgesLoaded.value = true;
     editSession.groups.value = [];
-    editSession.renderProfiles.value = [createRenderProfile(1)];
-    editSession.voiceBindings.value = [createVoiceBinding(1)];
+    editSession.renderProfiles.value = [createRenderProfile(1) as unknown as EditorStateResponse["render_profiles"][number]];
+    editSession.voiceBindings.value = [createVoiceBinding(1) as unknown as EditorStateResponse["voice_bindings"][number]];
     editSession.sessionResourcesLoaded.value = true;
 
-    const snapshotDeferred = createDeferred(createReadySnapshot(2, "profile-2", "binding-2"));
-    const timelineDeferred = createDeferred(createTimeline(2, "timeline-2", "seg-2"));
-    const segmentsDeferred = createDeferred({
-      document_id: "doc-1",
-      document_version: 2,
-      items: [createSegment(2, "seg-2")],
-      next_cursor: null,
-    });
-    const edgesDeferred = createDeferred({
-      document_id: "doc-1",
-      document_version: 2,
-      items: [createEdge(2)],
-      next_cursor: null,
-    });
-    const groupsDeferred = createDeferred({
-      document_id: "doc-1",
-      document_version: 2,
-      items: [],
-    });
-    const profilesDeferred = createDeferred({
-      document_id: "doc-1",
-      document_version: 2,
-      items: [createRenderProfile(2)],
-    });
-    const bindingsDeferred = createDeferred({
-      document_id: "doc-1",
-      document_version: 2,
-      items: [createVoiceBinding(2)],
-    });
-
-    apiMock.getSnapshot.mockReturnValueOnce(snapshotDeferred.promise);
-    apiMock.getTimeline.mockReturnValueOnce(timelineDeferred.promise);
-    apiMock.listSegments.mockReturnValueOnce(segmentsDeferred.promise);
-    apiMock.listEdges.mockReturnValueOnce(edgesDeferred.promise);
-    apiMock.getGroups.mockReturnValueOnce(groupsDeferred.promise);
-    apiMock.getRenderProfiles.mockReturnValueOnce(profilesDeferred.promise);
-    apiMock.getVoiceBindings.mockReturnValueOnce(bindingsDeferred.promise);
+    const stateDeferred = createDeferred<EditorStateResponse>();
+    apiMock.getEditorState.mockReturnValueOnce(stateDeferred.promise);
 
     const refreshPromise = editSession.refreshFormalSessionState();
-
-    snapshotDeferred.resolve(createReadySnapshot(2, "profile-2", "binding-2"));
-    timelineDeferred.resolve(createTimeline(2, "timeline-2", "seg-2"));
-    await Promise.resolve();
     await Promise.resolve();
 
     expect(editSession.snapshot.value?.document_version).toBe(1);
@@ -343,34 +369,7 @@ describe("useEditSession formal state bundle", () => {
     expect(editSession.renderProfiles.value[0]?.render_profile_id).toBe("profile-1");
     expect(editSession.voiceBindings.value[0]?.voice_binding_id).toBe("binding-1");
 
-    segmentsDeferred.resolve({
-      document_id: "doc-1",
-      document_version: 2,
-      items: [createSegment(2, "seg-2")],
-      next_cursor: null,
-    });
-    edgesDeferred.resolve({
-      document_id: "doc-1",
-      document_version: 2,
-      items: [createEdge(2)],
-      next_cursor: null,
-    });
-    groupsDeferred.resolve({
-      document_id: "doc-1",
-      document_version: 2,
-      items: [],
-    });
-    profilesDeferred.resolve({
-      document_id: "doc-1",
-      document_version: 2,
-      items: [createRenderProfile(2)],
-    });
-    bindingsDeferred.resolve({
-      document_id: "doc-1",
-      document_version: 2,
-      items: [createVoiceBinding(2)],
-    });
-
+    stateDeferred.resolve(createEditorState(2));
     await refreshPromise;
 
     expect(editSession.snapshot.value?.document_version).toBe(2);
@@ -413,7 +412,7 @@ describe("useEditSession formal state bundle", () => {
       ],
       default_render_profile_id: "profile-1",
       default_voice_binding_id: "binding-1",
-    };
+    } as unknown as EditorStateResponse["snapshot"];
 
     expect(editSession.appliedText.value).toBe('第一句？！”Hello world.');
   });
@@ -422,87 +421,10 @@ describe("useEditSession formal state bundle", () => {
     const { useEditSession } = await import("../src/composables/useEditSession");
     const editSession = useEditSession();
 
-    editSession.sessionStatus.value = "ready";
-    editSession.snapshot.value = createReadySnapshot(1, "profile-1", "binding-1");
-    editSession.timeline.value = createTimeline(1, "timeline-1", "seg-1");
-    editSession.segments.value = [createSegment(1, "seg-1")];
-    editSession.segmentsLoaded.value = true;
-    editSession.edges.value = [createEdge(1)];
-    editSession.edgesLoaded.value = true;
-    editSession.renderProfiles.value = [createRenderProfile(1)];
-    editSession.voiceBindings.value = [createVoiceBinding(1)];
-    editSession.sessionResourcesLoaded.value = true;
-
-    const firstSegmentsDeferred = createDeferred({
-      document_id: "doc-1",
-      document_version: 2,
-      items: [createSegment(2, "seg-2")],
-      next_cursor: null,
-    });
-    const firstEdgesDeferred = createDeferred({
-      document_id: "doc-1",
-      document_version: 2,
-      items: [createEdge(2)],
-      next_cursor: null,
-    });
-    const firstProfilesDeferred = createDeferred({
-      document_id: "doc-1",
-      document_version: 2,
-      items: [createRenderProfile(2)],
-    });
-    const firstBindingsDeferred = createDeferred({
-      document_id: "doc-1",
-      document_version: 2,
-      items: [createVoiceBinding(2)],
-    });
-
-    apiMock.getSnapshot
-      .mockResolvedValueOnce(createReadySnapshot(2, "profile-2", "binding-2"))
-      .mockResolvedValueOnce(createReadySnapshot(3, "profile-3", "binding-3"));
-    apiMock.getTimeline
-      .mockResolvedValueOnce(createTimeline(2, "timeline-2", "seg-2"))
-      .mockResolvedValueOnce(createTimeline(3, "timeline-3", "seg-3"));
-    apiMock.listSegments
-      .mockReturnValueOnce(firstSegmentsDeferred.promise)
-      .mockResolvedValueOnce({
-        document_id: "doc-1",
-        document_version: 3,
-        items: [createSegment(3, "seg-3")],
-        next_cursor: null,
-      });
-    apiMock.listEdges
-      .mockReturnValueOnce(firstEdgesDeferred.promise)
-      .mockResolvedValueOnce({
-        document_id: "doc-1",
-        document_version: 3,
-        items: [createEdge(3)],
-        next_cursor: null,
-      });
-    apiMock.getGroups
-      .mockResolvedValueOnce({
-        document_id: "doc-1",
-        document_version: 2,
-        items: [],
-      })
-      .mockResolvedValueOnce({
-        document_id: "doc-1",
-        document_version: 3,
-        items: [],
-      });
-    apiMock.getRenderProfiles
-      .mockReturnValueOnce(firstProfilesDeferred.promise)
-      .mockResolvedValueOnce({
-        document_id: "doc-1",
-        document_version: 3,
-        items: [createRenderProfile(3)],
-      });
-    apiMock.getVoiceBindings
-      .mockReturnValueOnce(firstBindingsDeferred.promise)
-      .mockResolvedValueOnce({
-        document_id: "doc-1",
-        document_version: 3,
-        items: [createVoiceBinding(3)],
-      });
+    const firstDeferred = createDeferred<EditorStateResponse>();
+    apiMock.getEditorState
+      .mockReturnValueOnce(firstDeferred.promise)
+      .mockResolvedValueOnce(createEditorState(3));
 
     const firstRefresh = editSession.refreshFormalSessionState();
     const secondRefresh = editSession.refreshFormalSessionState();
@@ -513,34 +435,26 @@ describe("useEditSession formal state bundle", () => {
     expect(editSession.renderProfiles.value[0]?.render_profile_id).toBe("profile-3");
     expect(editSession.voiceBindings.value[0]?.voice_binding_id).toBe("binding-3");
 
-    firstSegmentsDeferred.resolve({
-      document_id: "doc-1",
-      document_version: 2,
-      items: [createSegment(2, "seg-2")],
-      next_cursor: null,
-    });
-    firstEdgesDeferred.resolve({
-      document_id: "doc-1",
-      document_version: 2,
-      items: [createEdge(2)],
-      next_cursor: null,
-    });
-    firstProfilesDeferred.resolve({
-      document_id: "doc-1",
-      document_version: 2,
-      items: [createRenderProfile(2)],
-    });
-    firstBindingsDeferred.resolve({
-      document_id: "doc-1",
-      document_version: 2,
-      items: [createVoiceBinding(2)],
-    });
-
+    firstDeferred.resolve(createEditorState(2));
     await firstRefresh;
 
     expect(editSession.snapshot.value?.document_version).toBe(3);
     expect(editSession.timeline.value?.timeline_manifest_id).toBe("timeline-3");
     expect(editSession.renderProfiles.value[0]?.render_profile_id).toBe("profile-3");
     expect(editSession.voiceBindings.value[0]?.voice_binding_id).toBe("binding-3");
+  });
+
+  it("syncFromEditorState 会同步更新 timeline 与正式资源供播放器消费", async () => {
+    const { useEditSession } = await import("../src/composables/useEditSession");
+    const editSession = useEditSession();
+
+    const nextState = createEditorState(4);
+    editSession.syncFromEditorState(nextState);
+
+    expect(editSession.snapshot.value?.document_version).toBe(4);
+    expect(editSession.timeline.value?.timeline_manifest_id).toBe("timeline-4");
+    expect(timelineMock.setTimeline).toHaveBeenCalledWith(
+      expect.objectContaining({ timeline_manifest_id: "timeline-4" }),
+    );
   });
 });

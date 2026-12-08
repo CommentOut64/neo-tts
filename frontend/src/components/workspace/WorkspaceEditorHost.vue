@@ -2,19 +2,14 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 
-import { redoEditSession, undoEditSession } from "@/api/editSession";
 import { useEditSession } from "@/composables/useEditSession";
+import { useInputDraft } from "@/composables/useInputDraft";
 import { useParameterPanel } from "@/composables/useParameterPanel";
-import { usePlayback } from "@/composables/usePlayback";
 import { useProjectCapability } from "@/composables/useProjectLifecycle";
 import { useRuntimeState } from "@/composables/useRuntimeState";
-import { useSegmentSelection } from "@/composables/useSegmentSelection";
-import { useSegmentStore } from "@/composables/useSegmentStore";
-import { useWorkspaceAutoplay } from "@/composables/useWorkspaceAutoplay";
-import { useWorkspaceDraftPersistence } from "@/composables/useWorkspaceDraftPersistence";
+import { useWorkspaceEditor } from "@/composables/useWorkspaceEditor";
 import { registerWorkspaceExitHandlers } from "@/composables/useWorkspaceExitBridge";
 import { useWorkspaceProcessing } from "@/composables/useWorkspaceProcessing";
-import { WORKSPACE_DRAFT_SCHEMA_VERSION } from "@/utils/workspaceDraftSnapshot";
 import EndSessionDialog from "./EndSessionDialog.vue";
 import WorkspaceCompositionSandbox from "./WorkspaceCompositionSandbox.vue";
 import WorkspaceListEditor from "./WorkspaceListEditor.vue";
@@ -28,23 +23,18 @@ import {
 } from "./sessionHandoff";
 
 const editSession = useEditSession();
-const segmentStore = useSegmentStore();
-const { pause } = usePlayback();
+const inputDraft = useInputDraft();
+const editor = useWorkspaceEditor();
 const runtimeState = useRuntimeState();
 const parameterPanel = useParameterPanel();
 const projectCapability = useProjectCapability();
-const segmentSelection = useSegmentSelection();
 const workspaceProcessing = useWorkspaceProcessing();
-const workspaceDraftPersistence = useWorkspaceDraftPersistence();
-const { isAutoPlayEnabled, toggleAutoPlay } = useWorkspaceAutoplay();
 
-const layoutMode = ref<WorkspaceEditorLayoutMode>("list");
+const layoutMode = computed(() => editor.layoutMode.value);
+const isAutoPlayEnabled = computed(() => editor.autoPlayEnabled.value);
 const endSessionDialogVisible = ref(false);
 const endSessionDialogMode = ref<EndSessionGuard>("confirm_plain");
-const isEndingSession = ref(false);
-const isHistoryStepping = ref(false);
-let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
-let lastHydrationKey = "";
+const isEndingSession = computed(() => editor.txState.value === "ending_session");
 
 const isBusyOrLocked = computed(
   () =>
@@ -52,124 +42,47 @@ const isBusyOrLocked = computed(
     !projectCapability.canEdit.value ||
     !runtimeState.canMutate.value ||
     workspaceProcessing.isInteractionLocked.value ||
-    isHistoryStepping.value,
+    editor.isBusy.value,
 );
 
-const canUndoAction = computed(() => !isBusyOrLocked.value && segmentStore.canUndo.value);
-const canRedoAction = computed(() => !isBusyOrLocked.value && segmentStore.canRedo.value);
+const canUndoAction = computed(() => !isBusyOrLocked.value && editor.canUndo.value);
+const canRedoAction = computed(() => !isBusyOrLocked.value && editor.canRedo.value);
 
-const undoTooltip = computed(() =>
-  segmentStore.undoLabel.value ? `撤销：${segmentStore.undoLabel.value}` : "暂无可撤销操作",
-);
-const redoTooltip = computed(() =>
-  segmentStore.redoLabel.value ? `重做：${segmentStore.redoLabel.value}` : "暂无可重做操作",
-);
+const undoTooltip = computed(() => {
+  const localTop = editor.doc.value.undoStack[editor.doc.value.undoStack.length - 1];
+  const label = localTop?.label ?? editor.baseline.value?.backendHistory.undo_label ?? null;
+  return label ? `撤销：${label}` : "暂无可撤销操作";
+});
+const redoTooltip = computed(() => {
+  const localTop = editor.doc.value.redoStack[editor.doc.value.redoStack.length - 1];
+  const label = localTop?.label ?? editor.baseline.value?.backendHistory.redo_label ?? null;
+  return label ? `重做：${label}` : "暂无可重做操作";
+});
 
+// 被动首屏/初始化水合：仅在无事务所有者时触发，事务中直接跳过
 watch(
   [
+    () => editSession.sessionStatus.value,
     () => editSession.snapshot.value?.document_id,
     () => editSession.snapshot.value?.document_version,
-    () => editSession.segmentsLoaded.value,
-    () => editSession.edgesLoaded.value,
+    () => editSession.stateRevision.value,
   ],
-  ([docId, docVersion, segsLoaded, edgesLoaded]) => {
-    const snap = editSession.snapshot.value;
-    if (!snap || !docId || editSession.sessionStatus.value !== "ready") {
+  ([status, docId]) => {
+    if (status !== "ready" || !docId || editor.txState.value !== "idle") {
       return;
     }
-    if (!segsLoaded && snap.segments.length === 0) {
-      return;
-    }
-    const segSource = editSession.segments.value.length > 0 ? editSession.segments.value : snap.segments;
-    const edgeSource =
-      edgesLoaded || editSession.edges.value.length > 0
-        ? editSession.edges.value
-        : snap.edges ?? [];
-    const nextKey = `${docId}:${docVersion ?? 0}:${segSource.length}:${edgeSource.length}`;
-    if (nextKey === lastHydrationKey) {
-      return;
-    }
-    lastHydrationKey = nextKey;
-    segmentStore.hydrateFromSession(snap, segSource, edgeSource);
-
-    // 尝试恢复匹配当前文档/版本的本地未提交草稿 diff
-    const saved = workspaceDraftPersistence.readCompatibleSnapshot({
-      documentId: docId,
-      documentVersion: docVersion ?? 1,
-      segmentIds: segSource.map((s) => s.segment_id),
-    });
-    if (saved) {
-      layoutMode.value = saved.mode === "preview" ? "composition" : "list";
-      segmentStore.restoreDraftDiff(saved.draftDiff);
-    }
+    void editor.hydrateFromSession({ restoreLocalDraft: true });
   },
   { immediate: true },
-);
-
-watch(
-  [() => segmentStore.hasPendingChanges.value, () => segmentStore.undoDepth.value, layoutMode],
-  () => {
-    const docId = segmentStore.documentId.value;
-    if (!docId || editSession.sessionStatus.value !== "ready") {
-      return;
-    }
-    if (draftSaveTimer) {
-      clearTimeout(draftSaveTimer);
-    }
-    draftSaveTimer = setTimeout(() => {
-      draftSaveTimer = null;
-      const snap = editSession.snapshot.value;
-      if (!snap || snap.document_id !== docId) {
-        return;
-      }
-      if (!segmentStore.hasPendingChanges.value && layoutMode.value === "list") {
-        workspaceDraftPersistence.clearSnapshot(docId);
-        return;
-      }
-      workspaceDraftPersistence.saveSnapshot({
-        schemaVersion: WORKSPACE_DRAFT_SCHEMA_VERSION,
-        documentId: docId,
-        documentVersion: snap.document_version ?? 1,
-        segmentIds: (editSession.segments.value.length > 0
-          ? editSession.segments.value
-          : snap.segments
-        ).map((s) => s.segment_id),
-        mode: layoutMode.value === "composition" ? "preview" : "editing",
-        draftDiff: segmentStore.exportDraftDiff(),
-        updatedAt: new Date().toISOString(),
-      });
-    }, 200);
-  },
 );
 
 async function executeUndo() {
   if (!canUndoAction.value) {
     return;
   }
-  if (segmentStore.undoLocal()) {
-    return;
-  }
-  if (!segmentStore.backendHistory.value.can_undo) {
-    return;
-  }
-  isHistoryStepping.value = true;
-  try {
-    await pause();
-    const restoredSnapshot = await undoEditSession();
-    lastHydrationKey = "";
-    await editSession.refreshFormalSessionState();
-    if (editSession.snapshot.value) {
-      segmentStore.hydrateFromSession(
-        restoredSnapshot,
-        editSession.segments.value.length > 0 ? editSession.segments.value : restoredSnapshot.segments,
-        editSession.edges.value.length > 0 ? editSession.edges.value : restoredSnapshot.edges ?? [],
-      );
-    }
-    await editSession.refreshTimeline();
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : "撤销失败");
-  } finally {
-    isHistoryStepping.value = false;
+  const ok = await editor.undo();
+  if (!ok && editor.lastError.value) {
+    ElMessage.error(editor.lastError.value);
   }
 }
 
@@ -177,31 +90,14 @@ async function executeRedo() {
   if (!canRedoAction.value) {
     return;
   }
-  if (segmentStore.redoLocal()) {
-    return;
+  const ok = await editor.redo();
+  if (!ok && editor.lastError.value) {
+    ElMessage.error(editor.lastError.value);
   }
-  if (!segmentStore.backendHistory.value.can_redo) {
-    return;
-  }
-  isHistoryStepping.value = true;
-  try {
-    await pause();
-    const restoredSnapshot = await redoEditSession();
-    lastHydrationKey = "";
-    await editSession.refreshFormalSessionState();
-    if (editSession.snapshot.value) {
-      segmentStore.hydrateFromSession(
-        restoredSnapshot,
-        editSession.segments.value.length > 0 ? editSession.segments.value : restoredSnapshot.segments,
-        editSession.edges.value.length > 0 ? editSession.edges.value : restoredSnapshot.edges ?? [],
-      );
-    }
-    await editSession.refreshTimeline();
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : "重做失败");
-  } finally {
-    isHistoryStepping.value = false;
-  }
+}
+
+function toggleAutoPlay() {
+  editor.setAutoPlayEnabled(!editor.autoPlayEnabled.value);
 }
 
 function isEditableElementFocused(): boolean {
@@ -219,12 +115,45 @@ function isEditableElementFocused(): boolean {
   );
 }
 
+function isActiveTextEditingElement(): boolean {
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement)) {
+    return false;
+  }
+  if (active.closest('[role="dialog"]')) {
+    return true;
+  }
+  if (active.tagName === "INPUT") {
+    return !(active as HTMLInputElement).readOnly && !(active as HTMLInputElement).disabled;
+  }
+  if (active.tagName === "TEXTAREA") {
+    return !(active as HTMLTextAreaElement).readOnly && !(active as HTMLTextAreaElement).disabled;
+  }
+  return active.isContentEditable;
+}
+
 function handleGlobalUndoRedoKeydown(event: KeyboardEvent) {
+  if (event.isComposing) {
+    return;
+  }
   if (!(event.ctrlKey || event.metaKey)) {
     return;
   }
   const key = event.key.toLowerCase();
   if (key === "s") {
+    return;
+  }
+  if (key === "a" && !event.shiftKey && !event.altKey) {
+    if (
+      endSessionDialogVisible.value ||
+      editor.isEditingText.value ||
+      isActiveTextEditingElement() ||
+      editor.segments.value.length === 0
+    ) {
+      return;
+    }
+    event.preventDefault();
+    editor.selectAllSegments();
     return;
   }
   if (isEditableElementFocused()) {
@@ -240,76 +169,84 @@ function handleGlobalUndoRedoKeydown(event: KeyboardEvent) {
 }
 
 function switchLayoutMode(nextMode: WorkspaceEditorLayoutMode) {
-  if (layoutMode.value === nextMode) {
-    return;
-  }
-  segmentStore.flushTypingHistory();
-  layoutMode.value = nextMode;
+  editor.switchLayoutMode(nextMode);
 }
 
 function requestEndSession() {
   endSessionDialogMode.value = resolveEndSessionGuard({
-    hasPendingTextChanges: segmentStore.hasPendingChanges.value,
-    hasPendingRerender: segmentStore.pendingRenderCount.value > 0,
-    hasDirtyParameterDraft: parameterPanel.hasDirty.value,
-    hasPendingReorderDraft: segmentStore.orderDirty.value,
+    hasPendingTextChanges: editor.hasPendingTextChanges.value,
+    hasPendingRerender: editor.pendingRenderCount.value > 0,
+    hasDirtyParameterDraft:
+      editor.hasPendingParamChanges.value ||
+      editor.hasPendingEdgeChanges.value ||
+      editor.hasPendingDefaultChanges.value,
+    hasPendingReorderDraft: editor.orderDirty.value,
   });
   endSessionDialogVisible.value = true;
 }
 
 async function finalizeEndSession(choice: EndSessionChoice) {
-  const result = resolveEndSessionChoiceResult({
+  const previewResult = resolveEndSessionChoiceResult({
     choice,
-    workingText: segmentStore.visibleSegments.value.map((s) => s.text).join("\n"),
+    workingText: editor.segments.value.map((s) => s.text).join("\n"),
     appliedText: buildSessionHeadText(editSession.segments.value),
   });
-  if (!result.shouldEndSession) {
+  if (!previewResult.shouldEndSession) {
     endSessionDialogVisible.value = false;
     return;
   }
-  isEndingSession.value = true;
-  try {
-    await pause();
-    await editSession.endSession(
-      result.nextInputText !== null && result.nextInputSource
-        ? {
-            nextInputText: result.nextInputText,
-            nextInputSource: result.nextInputSource,
-          }
-        : undefined,
-    );
-    parameterPanel.discardDraft();
-    segmentStore.reset();
-    segmentSelection.clearSelection();
-    endSessionDialogVisible.value = false;
-  } finally {
-    isEndingSession.value = false;
+
+  const ok = await editor.finalizeEndSession({
+    applyBeforeEnd: Boolean(previewResult.shouldApplyUpdatesBeforeEndSession),
+    buildHandoffText: () => {
+      const latest = resolveEndSessionChoiceResult({
+        choice,
+        workingText: editor.segments.value.map((s) => s.text).join("\n"),
+        appliedText:
+          editor.segments.value.map((s) => s.text).join("\n") ||
+          buildSessionHeadText(editSession.segments.value),
+      });
+      return latest.nextInputText ?? "";
+    },
+    onEnded: (handoffText) => {
+      editSession.resetSessionState();
+      parameterPanel.discardDraft();
+      if (previewResult.nextInputSource === "applied_text" && handoffText) {
+        inputDraft.backfillFromAppliedText(handoffText);
+      } else if (previewResult.nextInputSource === "input_handoff" && handoffText) {
+        inputDraft.handoffFromWorkspace(handoffText);
+      } else if (handoffText) {
+        inputDraft.setText(handoffText);
+      }
+      endSessionDialogVisible.value = false;
+    },
+  });
+  if (!ok && editor.lastError.value) {
+    ElMessage.error(editor.lastError.value);
   }
 }
 
 let unregisterExitBridge: (() => void) | null = null;
 
 onMounted(() => {
+  editor.mountHost();
   window.addEventListener("keydown", handleGlobalUndoRedoKeydown);
   unregisterExitBridge = registerWorkspaceExitHandlers({
-    hasPendingTextChanges: () => segmentStore.hasPendingChanges.value,
+    hasPendingTextChanges: () => editor.hasPendingChanges.value,
     flushDraft: () => {
-      segmentStore.flushTypingHistory();
+      editor.flushAllPendingHistory();
+      editor.flushDraftSync();
     },
     clearDraft: () => {
-      segmentStore.reset();
+      editor.reset();
     },
   });
 });
 
 onBeforeUnmount(() => {
-  void pause();
   window.removeEventListener("keydown", handleGlobalUndoRedoKeydown);
   unregisterExitBridge?.();
-  if (draftSaveTimer) {
-    clearTimeout(draftSaveTimer);
-    draftSaveTimer = null;
-  }
+  editor.unmountHost();
 });
 </script>
 

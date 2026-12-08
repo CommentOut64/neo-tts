@@ -3,7 +3,7 @@ import { computed } from "vue";
 
 import { useParameterPanel } from "@/composables/useParameterPanel";
 import { useProjectCapability } from "@/composables/useProjectLifecycle";
-import { useSegmentStore } from "@/composables/useSegmentStore";
+import { useWorkspaceEditor } from "@/composables/useWorkspaceEditor";
 import { useWorkspaceProcessing } from "@/composables/useWorkspaceProcessing";
 import type { VoiceProfile } from "@/types/tts";
 
@@ -17,7 +17,7 @@ const props = defineProps<{
 }>();
 
 const panel = useParameterPanel();
-const segmentStore = useSegmentStore();
+const editor = useWorkspaceEditor();
 const projectCapability = useProjectCapability();
 const workspaceProcessing = useWorkspaceProcessing();
 
@@ -47,7 +47,7 @@ const scopeHeading = computed(() => {
       <div class="flex items-center justify-between border-b border-border/70 pb-2 text-xs text-muted-fg">
         <span class="font-medium text-foreground">{{ scopeHeading }}</span>
         <span
-          v-if="segmentStore.hasPendingChanges.value && scope !== 'edge'"
+          v-if="editor.hasPendingChanges.value && scope !== 'edge'"
           class="rounded bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-600 dark:text-amber-400"
         >
           有待生成更改 · 点击下方按钮更新音频

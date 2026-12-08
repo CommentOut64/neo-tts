@@ -5,30 +5,41 @@ import { ElMessage } from "element-plus";
 import { usePlayback } from "@/composables/usePlayback";
 import { useProjectCapability } from "@/composables/useProjectLifecycle";
 import { useRuntimeState } from "@/composables/useRuntimeState";
-import { useSegmentSelection } from "@/composables/useSegmentSelection";
-import { useSegmentStore, type EdgeStoreItem, type SegmentStoreItem } from "@/composables/useSegmentStore";
-import { useWorkspaceAutoplay } from "@/composables/useWorkspaceAutoplay";
+import { useWorkspaceEditor } from "@/composables/useWorkspaceEditor";
 import { useWorkspaceListReorder } from "@/composables/useWorkspaceListReorder";
 import { useWorkspaceProcessing } from "@/composables/useWorkspaceProcessing";
+import type { WorkingEdge, WorkingSegment } from "@/types/workspaceEditor";
+import { edgePairKey } from "@/utils/workspaceDocKernel";
 import {
   formatEdgeBoundaryStrategyLabel,
   formatPauseDurationSeconds,
 } from "./edgeDisplay";
 import SegmentContextMenu from "./SegmentContextMenu.vue";
 import { resolvePauseBoundaryChipClass } from "./workspace-editor/pauseBoundaryViewModel";
-import { findReorderHandleTarget } from "./workspace-editor/workspaceEditorHostModel";
 
-const segmentStore = useSegmentStore();
-const segmentSelection = useSegmentSelection();
-const { currentCursor, isPlaying, play, seekToSegment } = usePlayback();
-const { isAutoPlayEnabled } = useWorkspaceAutoplay();
+function findReorderHandleTarget(target: Element | null): string | null {
+  const handleTarget = target?.closest("[data-segment-block-handle]");
+  return handleTarget?.getAttribute("data-segment-id") ?? null;
+}
+
+type ListSegmentView = WorkingSegment & { localId: string };
+type ListEdgeView = WorkingEdge & { leftLocalId: string; rightLocalId: string; dirty: boolean };
+
+const editor = useWorkspaceEditor();
+const { currentCursor } = usePlayback();
 const runtimeState = useRuntimeState();
 const projectCapability = useProjectCapability();
 const workspaceProcessing = useWorkspaceProcessing();
 
 const scrollContainerRef = ref<HTMLElement | null>(null);
 const textareaRefs = new Map<string, HTMLTextAreaElement>();
-const editingLocalId = ref<string | null>(null);
+const editingLocalId = computed({
+  get: () => editor.editingUid.value,
+  set: (val) => {
+    if (val) editor.startEditingSegment(val);
+    else editor.stopEditingSegment();
+  },
+});
 
 const contextMenu = reactive({
   visible: false,
@@ -37,11 +48,25 @@ const contextMenu = reactive({
   segmentId: null as string | null,
 });
 
-const visibleSegments = computed(() => segmentStore.visibleSegments.value);
-const edges = computed(() => segmentStore.edges.value);
+const visibleSegments = computed<ListSegmentView[]>(() =>
+  editor.segments.value.map((seg) => ({ ...seg, localId: seg.uid })),
+);
+
+const edges = computed<ListEdgeView[]>(() =>
+  editor.edges.value.map((edge) => {
+    const key = edgePairKey(edge.leftUid, edge.rightUid);
+    return {
+      ...edge,
+      leftLocalId: edge.leftUid,
+      rightLocalId: edge.rightUid,
+      dirty: Boolean(editor.derivedDiff.value.edgeDirtyByKey[key]),
+    };
+  }),
+);
 
 const isMutateLocked = computed(
   () =>
+    !editor.canWriteLocal.value ||
     projectCapability.readOnly.value ||
     !projectCapability.canEdit.value ||
     !runtimeState.canMutate.value ||
@@ -53,12 +78,22 @@ const canReorder = computed(
 );
 
 const edgeAfterByLeftLocalId = computed(() => {
-  const map = new Map<string, EdgeStoreItem>();
+  const map = new Map<string, ListEdgeView>();
   for (const edge of edges.value) {
     map.set(edge.leftLocalId, edge);
   }
   return map;
 });
+
+const mirrorRefs = new Map<string, HTMLElement>();
+
+function setMirrorRef(localId: string, el: unknown) {
+  if (el instanceof HTMLElement) {
+    mirrorRefs.set(localId, el);
+  } else {
+    mirrorRefs.delete(localId);
+  }
+}
 
 function setTextareaRef(localId: string, el: unknown) {
   if (el instanceof HTMLTextAreaElement) {
@@ -77,15 +112,86 @@ function autoResizeTextarea(el: HTMLTextAreaElement | null | undefined) {
   el.style.height = `${Math.max(el.scrollHeight, 26)}px`;
 }
 
-async function focusSegmentTextarea(localId: string, position: "start" | "end" = "end") {
-  editingLocalId.value = localId;
+function resolveCaretOffsetFromMirror(
+  localId: string,
+  text: string,
+  event: MouseEvent,
+): number | "end" {
+  if (text.length === 0) {
+    return 0;
+  }
+  const mirrorEl = mirrorRefs.get(localId);
+  const textNode = mirrorEl?.firstChild;
+  if (
+    !mirrorEl ||
+    !textNode ||
+    textNode.nodeType !== Node.TEXT_NODE ||
+    typeof document.createRange !== "function"
+  ) {
+    return "end";
+  }
+  const mirrorRect = mirrorEl.getBoundingClientRect();
+  if (mirrorRect.width === 0 && mirrorRect.height === 0) {
+    return "end";
+  }
+  if (event.clientX <= mirrorRect.left) {
+    return 0;
+  }
+  if (event.clientX >= mirrorRect.right && event.clientY >= mirrorRect.top) {
+    return text.length;
+  }
+
+  const range = document.createRange();
+  let bestOffset = text.length;
+  let bestRowDist = Number.POSITIVE_INFINITY;
+  let bestXDist = Number.POSITIVE_INFINITY;
+
+  for (let i = 0; i < text.length; i += 1) {
+    range.setStart(textNode, i);
+    range.setEnd(textNode, i + 1);
+    const charRect = range.getBoundingClientRect();
+    if (charRect.width === 0 && charRect.height === 0) {
+      continue;
+    }
+    const dy =
+      event.clientY < charRect.top
+        ? charRect.top - event.clientY
+        : event.clientY > charRect.bottom
+          ? event.clientY - charRect.bottom
+          : 0;
+    const midX = (charRect.left + charRect.right) / 2;
+    const candidateOffset = event.clientX <= midX ? i : i + 1;
+    const dx =
+      event.clientX < charRect.left
+        ? charRect.left - event.clientX
+        : event.clientX > charRect.right
+          ? event.clientX - charRect.right
+          : Math.abs(event.clientX - midX);
+
+    if (dy < bestRowDist - 0.5 || (Math.abs(dy - bestRowDist) <= 0.5 && dx < bestXDist)) {
+      bestRowDist = dy;
+      bestXDist = dx;
+      bestOffset = candidateOffset;
+    }
+  }
+  range.detach?.();
+  return bestOffset;
+}
+
+async function focusSegmentTextarea(localId: string, position: "start" | "end" | number = "end") {
+  editor.startEditingSegment(localId);
   await nextTick();
   const el = textareaRefs.get(localId);
   if (!el) {
     return;
   }
   el.focus();
-  const pos = position === "start" ? 0 : el.value.length;
+  const pos =
+    typeof position === "number"
+      ? Math.max(0, Math.min(el.value.length, position))
+      : position === "start"
+        ? 0
+        : el.value.length;
   el.setSelectionRange(pos, pos);
   autoResizeTextarea(el);
 }
@@ -96,7 +202,8 @@ const listReorder = useWorkspaceListReorder({
   getCommittedOrder: () => visibleSegments.value.map((seg) => seg.localId),
   getScrollContainer: () => scrollContainerRef.value,
   onStage: ({ nextOrder }) => {
-    return segmentStore.reorderSegments(nextOrder);
+    editor.cancelAutoPlayTimer();
+    return editor.reorderSegments(nextOrder);
   },
 });
 
@@ -126,44 +233,46 @@ const dragGhostStyle = computed(() => {
   };
 });
 
-function resolveSegmentSelectionKey(seg: SegmentStoreItem): string {
-  return seg.serverId ?? seg.localId;
+function isSegmentSelected(seg: ListSegmentView): boolean {
+  const sel = editor.selection.value;
+  if (sel.kind !== "segments") return false;
+  return sel.uids.includes(seg.uid);
 }
 
-function isSegmentSelected(seg: SegmentStoreItem): boolean {
-  return (
-    segmentSelection.isSelected(seg.localId) ||
-    (seg.serverId !== null && segmentSelection.isSelected(seg.serverId))
-  );
-}
-
-function isSegmentPlaying(seg: SegmentStoreItem): boolean {
+function isSegmentPlaying(seg: ListSegmentView): boolean {
   if (!currentCursor.value || currentCursor.value.kind !== "segment") {
     return false;
   }
   return (
-    currentCursor.value.segmentId === seg.localId ||
+    currentCursor.value.segmentId === seg.uid ||
     (seg.serverId !== null && currentCursor.value.segmentId === seg.serverId)
   );
 }
 
-function isSegmentDirty(seg: SegmentStoreItem): boolean {
-  return seg.syncState !== "synced" || seg.audioState === "pending" || seg.audioState === "failed";
+function isSegmentDirty(seg: ListSegmentView): boolean {
+  const syncState = editor.derivedDiff.value.syncStateByUid[seg.uid];
+  return (
+    (syncState !== undefined && syncState !== "synced") ||
+    seg.audioState === "pending" ||
+    seg.audioState === "failed"
+  );
 }
 
-function resolveEdgeSelectionKey(edge: EdgeStoreItem): string {
-  return edge.edgeId ?? `edge:${edge.leftLocalId}->${edge.rightLocalId}`;
+function resolveEdgeSelectionKey(edge: ListEdgeView): string {
+  return edgePairKey(edge.leftUid, edge.rightUid);
 }
 
-function isEdgeSelected(edge: EdgeStoreItem): boolean {
-  const activeId = segmentSelection.selectedEdgeId.value;
-  if (!activeId) {
-    return false;
-  }
-  return activeId === edge.edgeId || activeId === resolveEdgeSelectionKey(edge);
+function isEdgeSelected(edge: ListEdgeView): boolean {
+  const sel = editor.selection.value;
+  if (sel.kind !== "edge") return false;
+  return sel.edgeKey === resolveEdgeSelectionKey(edge);
 }
 
-function getPauseChipClass(edge: EdgeStoreItem): string {
+function selectPauseEdge(edge: ListEdgeView) {
+  editor.selectEdge(resolveEdgeSelectionKey(edge));
+}
+
+function getPauseChipClass(edge: ListEdgeView): string {
   const base = resolvePauseBoundaryChipClass({
     isCrossBlock: false,
     isDirty: edge.dirty,
@@ -171,71 +280,72 @@ function getPauseChipClass(edge: EdgeStoreItem): string {
   return isEdgeSelected(edge) ? `${base} pause-boundary-selected` : base;
 }
 
-function getPauseTitle(edge: EdgeStoreItem): string {
+function getPauseTitle(edge: ListEdgeView): string {
   return `段间停顿 · ${formatEdgeBoundaryStrategyLabel(edge.boundaryStrategy)}`;
 }
 
-function onSegmentSelectClick(event: MouseEvent, seg: SegmentStoreItem) {
+function onSegmentSelectClick(event: MouseEvent, seg: ListSegmentView) {
   if (listReorder.consumeClickSuppression()) {
     return;
   }
-  const key = resolveSegmentSelectionKey(seg);
-  const allKeys = visibleSegments.value.map((item) => resolveSegmentSelectionKey(item));
   if (event.shiftKey) {
-    segmentSelection.rangeSelect(key, allKeys);
+    editor.rangeSelectSegment(seg.uid);
   } else if (event.ctrlKey || event.metaKey) {
-    segmentSelection.toggleSelect(key);
+    editor.toggleSelectSegment(seg.uid);
   } else {
-    segmentSelection.select(key);
-  }
-
-  if (
-    isAutoPlayEnabled.value &&
-    editingLocalId.value !== seg.localId &&
-    seg.serverId &&
-    seg.audioState === "ready" &&
-    seg.syncState === "synced" &&
-    !event.shiftKey &&
-    !event.ctrlKey &&
-    !event.metaKey
-  ) {
-    void playSingleSegment(seg);
+    editor.selectSegment(seg.uid, {
+      autoPlay: editingLocalId.value !== seg.uid,
+    });
   }
 }
 
-async function playSingleSegment(seg: SegmentStoreItem) {
-  if (!seg.serverId || seg.audioState !== "ready") {
+function handleTextareaMouseDown(event: MouseEvent, seg: ListSegmentView) {
+  // 展示态下阻止单击直接聚焦 textarea，保持展示态选中与双击进入编辑态流转
+  if (editingLocalId.value !== seg.localId) {
+    event.preventDefault();
+  }
+}
+
+function handleSegmentDblClick(event: MouseEvent, seg: ListSegmentView) {
+  editor.cancelAutoPlayTimer();
+  if (isMutateLocked.value) {
     return;
   }
-  segmentSelection.select(seg.serverId);
-  await seekToSegment(seg.serverId);
-  if (!isPlaying.value) {
-    await play();
-  }
+  window.getSelection()?.removeAllRanges();
+  const caretOffset = resolveCaretOffsetFromMirror(seg.localId, seg.text, event);
+  void focusSegmentTextarea(seg.localId, caretOffset);
 }
 
-function handleTextareaInput(seg: SegmentStoreItem, event: Event) {
+function handleTextareaInput(seg: ListSegmentView, event: Event) {
   const target = event.target as HTMLTextAreaElement;
-  segmentStore.updateSegmentText(seg.localId, target.value);
+  editor.updateSegmentText(seg.uid, target.value);
   autoResizeTextarea(target);
 }
 
-function handleTextareaFocus(seg: SegmentStoreItem) {
-  editingLocalId.value = seg.localId;
-  const key = resolveSegmentSelectionKey(seg);
-  if (!segmentSelection.isSelected(key)) {
-    segmentSelection.select(key);
+function handleTextareaFocus(seg: ListSegmentView) {
+  if (editingLocalId.value !== seg.uid) {
+    return;
+  }
+  editor.startEditingSegment(seg.uid);
+}
+
+function handleTextareaBlur(seg: ListSegmentView) {
+  if (editingLocalId.value === seg.uid) {
+    editor.stopEditingSegment();
+  } else {
+    editor.flushAllPendingHistory();
   }
 }
 
-function handleTextareaBlur(seg: SegmentStoreItem) {
-  if (editingLocalId.value === seg.localId) {
-    editingLocalId.value = null;
+async function handleTextareaKeydown(seg: ListSegmentView, index: number, event: KeyboardEvent) {
+  if (event.isComposing) {
+    return;
   }
-  segmentStore.flushTypingHistory();
-}
-
-async function handleTextareaKeydown(seg: SegmentStoreItem, index: number, event: KeyboardEvent) {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    (event.target as HTMLTextAreaElement).blur();
+    return;
+  }
   const target = event.target as HTMLTextAreaElement;
   const start = target.selectionStart ?? 0;
   const end = target.selectionEnd ?? 0;
@@ -264,9 +374,9 @@ async function handleTextareaKeydown(seg: SegmentStoreItem, index: number, event
       return;
     }
     event.preventDefault();
-    const res = segmentStore.splitSegment(seg.localId, start);
-    if (res) {
-      await focusSegmentTextarea(res.right.localId, "start");
+    const createdUid = editor.splitSegmentAt(seg.uid, start);
+    if (createdUid) {
+      await focusSegmentTextarea(createdUid, "start");
     }
     return;
   }
@@ -276,9 +386,9 @@ async function handleTextareaKeydown(seg: SegmentStoreItem, index: number, event
       return;
     }
     event.preventDefault();
-    const merged = segmentStore.mergeWithPrev(seg.localId);
-    if (merged) {
-      await focusSegmentTextarea(merged.localId, "end");
+    const prev = visibleSegments.value[index - 1];
+    if (editor.mergeWithNextSegment(prev.uid)) {
+      await focusSegmentTextarea(prev.localId, "end");
     }
   }
 }
@@ -287,25 +397,28 @@ async function handleInsertAfter(afterLocalId: string | null) {
   if (isMutateLocked.value) {
     return;
   }
-  const created = segmentStore.insertSegment(afterLocalId, "");
-  segmentSelection.select(created.localId);
-  await focusSegmentTextarea(created.localId, "start");
+  const createdUid = editor.insertSegmentAfter(afterLocalId, "");
+  if (createdUid) {
+    await focusSegmentTextarea(createdUid, "start");
+  }
 }
 
 async function handleAppendSegment() {
   if (isMutateLocked.value) {
     return;
   }
-  const created = segmentStore.appendSegment("");
-  segmentSelection.select(created.localId);
-  await focusSegmentTextarea(created.localId, "start");
+  const last = visibleSegments.value[visibleSegments.value.length - 1];
+  const createdUid = editor.insertSegmentAfter(last ? last.uid : null, "");
+  if (createdUid) {
+    await focusSegmentTextarea(createdUid, "start");
+  }
 }
 
-function handleDeleteSegment(seg: SegmentStoreItem) {
+function handleDeleteSegment(seg: ListSegmentView) {
   if (isMutateLocked.value || visibleSegments.value.length <= 1) {
     return;
   }
-  segmentStore.deleteSegment(seg.localId);
+  editor.deleteSegments([seg.uid]);
 }
 
 function onListPointerDown(event: PointerEvent) {
@@ -317,10 +430,11 @@ function onListPointerDown(event: PointerEvent) {
   if (!segmentId) {
     return;
   }
+  editor.cancelAutoPlayTimer();
   listReorder.startCandidateDrag(event, segmentId);
 }
 
-function onSegmentContextMenu(event: MouseEvent, seg: SegmentStoreItem) {
+function onSegmentContextMenu(event: MouseEvent, seg: ListSegmentView) {
   event.preventDefault();
   contextMenu.visible = true;
   contextMenu.x = event.clientX;
@@ -373,9 +487,9 @@ function executeMenuSplit(localId: string) {
     el && document.activeElement === el && el.selectionStart > 0 && el.selectionStart < seg.text.length
       ? el.selectionStart
       : Math.floor(seg.text.length / 2);
-  const res = segmentStore.splitSegment(localId, caret);
-  if (res) {
-    void focusSegmentTextarea(res.right.localId, "start");
+  const createdUid = editor.splitSegmentAt(localId, caret);
+  if (createdUid) {
+    void focusSegmentTextarea(createdUid, "start");
   } else {
     ElMessage.info("请在段中合适位置触发拆段（两端均需保留有效文本）");
   }
@@ -386,9 +500,11 @@ function executeMenuMergePrev(localId: string) {
   if (isMutateLocked.value) {
     return;
   }
-  const merged = segmentStore.mergeWithPrev(localId);
-  if (merged) {
-    void focusSegmentTextarea(merged.localId, "end");
+  const idx = visibleSegments.value.findIndex((s) => s.localId === localId);
+  if (idx <= 0) return;
+  const prev = visibleSegments.value[idx - 1];
+  if (editor.mergeWithNextSegment(prev.uid)) {
+    void focusSegmentTextarea(prev.localId, "end");
   }
 }
 
@@ -397,9 +513,8 @@ function executeMenuMergeNext(localId: string) {
   if (isMutateLocked.value) {
     return;
   }
-  const merged = segmentStore.mergeWithNext(localId);
-  if (merged) {
-    void focusSegmentTextarea(merged.localId, "end");
+  if (editor.mergeWithNextSegment(localId)) {
+    void focusSegmentTextarea(localId, "end");
   }
 }
 
@@ -425,7 +540,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
-  segmentStore.flushTypingHistory();
+  editor.flushAllPendingHistory();
 });
 </script>
 
@@ -457,6 +572,7 @@ onBeforeUnmount(() => {
             listReorder.dropTargetSegmentId.value === seg.localId && listReorder.dropIntent.value === 'swap',
         }"
         @click="onSegmentSelectClick($event, seg)"
+        @dblclick="handleSegmentDblClick($event, seg)"
         @contextmenu="onSegmentContextMenu($event, seg)"
       >
         <!-- 复用原 SegmentBlockNodeView 的 38px 左侧序号/六点拖拽手柄 -->
@@ -497,16 +613,23 @@ onBeforeUnmount(() => {
         <!-- 与原 TipTap List 一致的紧贴段末内联流：正文按字宽收缩 + 紧贴停顿胶囊 -->
         <div class="segment-block-content">
           <span class="segment-inline-sizer">
-            <span class="segment-inline-mirror" aria-hidden="true">{{ seg.text || "输入本段文本..." }}</span>
+            <span
+              :ref="(el) => setMirrorRef(seg.localId, el)"
+              class="segment-inline-mirror"
+              aria-hidden="true"
+            >{{ seg.text || "输入本段文本..." }}</span>
             <textarea
               :ref="(el) => setTextareaRef(seg.localId, el)"
               :value="seg.text"
+              :readonly="editingLocalId !== seg.localId"
               :disabled="isMutateLocked"
               rows="1"
+              cols="1"
               wrap="off"
               placeholder="输入本段文本..."
               class="segment-inline-textarea"
               data-segment-textarea=""
+              @mousedown="handleTextareaMouseDown($event, seg)"
               @input="handleTextareaInput(seg, $event)"
               @focus="handleTextareaFocus(seg)"
               @blur="handleTextareaBlur(seg)"
@@ -528,7 +651,7 @@ onBeforeUnmount(() => {
               class="pause-boundary-btn"
               :class="getPauseChipClass(edgeAfterByLeftLocalId.get(seg.localId)!)"
               :title="getPauseTitle(edgeAfterByLeftLocalId.get(seg.localId)!)"
-              @click.stop="segmentSelection.selectEdge(resolveEdgeSelectionKey(edgeAfterByLeftLocalId.get(seg.localId)!))"
+              @click.stop="selectPauseEdge(edgeAfterByLeftLocalId.get(seg.localId)!)"
             >
               <span>{{ formatPauseDurationSeconds(edgeAfterByLeftLocalId.get(seg.localId)!.pauseDurationSeconds) }}</span>
             </button>
@@ -618,6 +741,8 @@ onBeforeUnmount(() => {
   font-family: inherit;
   font-size: 0.9375rem;
   line-height: 1.75;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .workspace-list-inner {
@@ -698,6 +823,7 @@ onBeforeUnmount(() => {
 .segment-inline-textarea {
   grid-area: 1 / 1;
   width: 100%;
+  min-width: 0;
   height: 100%;
   resize: none;
   overflow: hidden;
@@ -710,6 +836,20 @@ onBeforeUnmount(() => {
   font: inherit;
   line-height: 1.75;
   outline: none;
+}
+
+.segment-inline-textarea[readonly] {
+  cursor: pointer;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.segment-inline-textarea:not([readonly]) {
+  cursor: text;
+  pointer-events: auto;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .segment-inline-textarea::placeholder {
@@ -818,6 +958,43 @@ onBeforeUnmount(() => {
 
 :global(html.dark) .segment-block.segment-line-selected {
   background: rgba(96, 165, 250, 0.18);
+}
+
+.segment-block:is(
+    .segment-line-dirty,
+    .segment-line-selected,
+    .segment-line-editing,
+    .segment-line-reorder-source,
+    .segment-line-drop-swap
+  ):has(
+    + .segment-block:is(
+      .segment-line-dirty,
+      .segment-line-selected,
+      .segment-line-editing,
+      .segment-line-reorder-source,
+      .segment-line-drop-swap
+    )
+  ) {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.segment-block:is(
+    .segment-line-dirty,
+    .segment-line-selected,
+    .segment-line-editing,
+    .segment-line-reorder-source,
+    .segment-line-drop-swap
+  )
+  + .segment-block:is(
+    .segment-line-dirty,
+    .segment-line-selected,
+    .segment-line-editing,
+    .segment-line-reorder-source,
+    .segment-line-drop-swap
+  ) {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
 }
 
 .segment-block.segment-line-playing {

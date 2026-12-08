@@ -2,6 +2,7 @@
 import { computed, onMounted } from "vue";
 import { useInferenceRuntime } from "@/composables/useInferenceRuntime";
 import { useRuntimeState } from "@/composables/useRuntimeState";
+import { useWorkspaceEditor } from "@/composables/useWorkspaceEditor";
 import { ElProgress, ElButton, ElMessage } from "element-plus";
 import {
   getPrimaryRenderActionKind,
@@ -10,6 +11,7 @@ import {
 } from "./renderJobControls";
 
 const { currentRenderJob, isResumingCheckpoint, pauseJob, cancelJob, resumeJob } = useRuntimeState();
+const editor = useWorkspaceEditor();
 const { progress, connectProgressStream, refreshProgress } = useInferenceRuntime("RenderJobProgressBar");
 
 const resolvedProgress = computed(() =>
@@ -35,6 +37,13 @@ function onPause() {
 
 async function onResume() {
   try {
+    if (editor.activePausedCheckpoint.value) {
+      const ok = await editor.resumeCheckpoint();
+      if (!ok && editor.lastError.value) {
+        ElMessage.error(editor.lastError.value);
+      }
+      return;
+    }
     await resumeJob();
   } catch (error) {
     ElMessage.error(`继续生成失败：${error instanceof Error ? error.message : String(error)}`);
