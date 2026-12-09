@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import AppNavbar from '@/components/AppNavbar.vue'
 import AppErrorDialog from '@/components/common/AppErrorDialog.vue'
 import { useHealthCheck } from '@/composables/useHealthCheck'
 import { useErrorPresenter } from '@/composables/useErrorPresenter'
 import { useProjectController } from '@/composables/useProjectController'
+import { useAppSettings } from '@/composables/useAppSettings'
+import { useAppUpdate } from '@/composables/useAppUpdate'
 import { toAppError } from '@/utils/appError'
 import type { AppError } from '@/types/errors'
 import type { ErrorContext } from '@/utils/appError'
@@ -13,6 +16,8 @@ import type { ErrorContext } from '@/utils/appError'
 const router = useRouter()
 const { status } = useHealthCheck()
 const projectController = useProjectController()
+const appSettings = useAppSettings()
+const appUpdate = useAppUpdate()
 const presenter = useErrorPresenter()
 const activeDialogError = ref<AppError | null>(null)
 const activeDialogContext = ref<ErrorContext>({})
@@ -43,6 +48,15 @@ let cleanupProjectBindings: (() => void) | null = null
 onMounted(() => {
   cleanupProjectBindings = projectController.installAppBindings(router)
   void projectController.hydrateState()
+  void appSettings.loadAll().then(() => {
+    if (!appSettings.localPreferences.value.autoCheckUpdate) return
+    window.setTimeout(async () => {
+      await appUpdate.handleCheckUpdate(true)
+      if (appUpdate.updateState.value.status === 'update-available') {
+        ElMessage.info('发现新版本，可在「设置 → 关于」中查看更新详情')
+      }
+    }, 3000)
+  })
 })
 
 onBeforeUnmount(() => {

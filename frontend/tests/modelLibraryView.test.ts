@@ -279,7 +279,7 @@ describe("modelLibrary · 页面与导航接线", () => {
 
   it("沿用全局卡片列表样式：卡片容器、上传器、启动预加载、详情抽屉", () => {
     expect(viewSource).toContain("FileUploader");
-    expect(viewSource).toContain("ModelLoadingPreferences");
+    expect(viewSource).toContain("启动预加载模型请在顶部齿轮");
     expect(viewSource).not.toContain("el-table");
     expect(viewSource).toContain("bg-card rounded-card border border-border");
     expect(viewSource).toContain("el-drawer");

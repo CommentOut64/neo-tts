@@ -156,7 +156,8 @@ describe("projectLibraryViewModel", () => {
     expect(navbarSource).toContain("path: '/models', label: '模型库'");
     expect(navbarSource).not.toContain("path: '/voices'");
     expect(routerSource).toContain("path: '/models'");
-    expect(homeSource).toContain("ProjectDirectoryConfigDialog");
+    expect(homeSource).toContain("useSettingsDialog");
+    expect(homeSource).toContain("openSettings('storage')");
     expect(homeSource).toContain("show_welcome_on_clean_start");
     expect(homeSource).toContain("resolveAbsolutePathForFile");
   });

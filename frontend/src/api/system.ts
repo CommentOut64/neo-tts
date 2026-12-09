@@ -100,6 +100,11 @@ export async function getVersion(): Promise<SystemVersionInfo> {
   return data;
 }
 
+export async function openLogsFolder(): Promise<{ ok: boolean; path: string }> {
+  const { data } = await axios.post<{ ok: boolean; path: string }>("/v1/system/open-logs");
+  return data;
+}
+
 export async function checkForAppUpdate(
   request: AppUpdateCheckRequest,
 ): Promise<AppUpdateCheckResponse> {

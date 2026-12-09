@@ -170,6 +170,13 @@ export async function clearMissingRecentProjects(): Promise<RemoveRecentResponse
   return data;
 }
 
+export async function clearRecentProjects(): Promise<{ ok: boolean; removed_count: number }> {
+  const { data } = await axios.delete<{ ok: boolean; removed_count: number }>(
+    "/v1/projects/recent/all",
+  );
+  return data;
+}
+
 export async function pinRecentProject(
   path: string,
   pinned: boolean,

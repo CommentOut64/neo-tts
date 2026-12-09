@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 
 import ParameterSlider from "@/components/ParameterSlider.vue";
+import { useAppSettings } from "@/composables/useAppSettings";
 
 import { MIXED_VALUE } from "./resolveEffectiveParameters";
 
@@ -24,7 +25,14 @@ const emit = defineEmits<{
   "gesture-end": [];
 }>();
 
-const expanded = ref(true);
+const appSettings = useAppSettings();
+const expanded = ref(appSettings.localPreferences.value.parameterPanelDefaultExpanded);
+watch(
+  () => appSettings.localPreferences.value.parameterPanelDefaultExpanded,
+  (value) => {
+    expanded.value = value;
+  },
+);
 
 const statusMessage = computed(() => {
   if (props.status === "resolving") {

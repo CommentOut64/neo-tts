@@ -11,7 +11,6 @@ import {
   pinRecentProject,
   removeRecentProject,
 } from "@/api/projects";
-import ProjectDirectoryConfigDialog from "@/components/project/ProjectDirectoryConfigDialog.vue";
 import {
   filterProjectListItems,
   formatProjectFileSize,
@@ -19,7 +18,9 @@ import {
   mergeProjectListItems,
   type ProjectListFilterTab,
 } from "@/components/project/projectLibraryViewModel";
+import { useAppSettings } from "@/composables/useAppSettings";
 import { useProjectController } from "@/composables/useProjectController";
+import { useSettingsDialog } from "@/composables/useSettingsDialog";
 import { useErrorPresenter } from "@/composables/useErrorPresenter";
 import {
   resolveAbsolutePathForFile,
@@ -30,8 +31,10 @@ import type { ProjectListItem } from "@/types/projects";
 type RowCommand = "open" | "pin" | "copy-path" | "remove-recent";
 
 const router = useRouter();
+const appSettings = useAppSettings();
 const controller = useProjectController();
 const { presentError } = useErrorPresenter();
+const { openSettings } = useSettingsDialog();
 
 const recentItems = ref<ProjectListItem[]>([]);
 const discoveredItems = ref<ProjectListItem[]>([]);
@@ -42,7 +45,6 @@ const searchQuery = ref("");
 const isLoading = ref(false);
 const isRefreshing = ref(false);
 const isUpdatingPref = ref(false);
-const configDialogVisible = ref(false);
 const isDraggingNeoFile = ref(false);
 const supportsFileDrop = computed(() => supportsNativeFilePathBridge());
 
@@ -109,6 +111,22 @@ onActivated(() => {
   void loadProjects(false);
 });
 watch(controller.projectListRevision, () => void loadProjects(false));
+watch(
+  () => appSettings.libraryConfig.value,
+  (next, prev) => {
+    if (!next || !prev) return;
+    if (
+      next.default_projects_dir === prev.default_projects_dir &&
+      next.scan_depth === prev.scan_depth &&
+      next.scan_dirs.length === prev.scan_dirs.length &&
+      next.scan_dirs.every((dir, idx) => dir === prev.scan_dirs[idx])
+    ) {
+      return;
+    }
+    void controller.loadLibraryConfig();
+    void loadProjects(false);
+  },
+);
 
 function canOpenItem(item: ProjectListItem): boolean {
   return (
@@ -284,7 +302,7 @@ function formatTimeSummary(item: ProjectListItem): string {
           </template>
         </el-input>
 
-        <el-button size="small" @click="configDialogVisible = true">
+        <el-button size="small" @click="openSettings('storage')">
           <Icon icon="uil:folder" width="14" height="14" class="mr-1.5" />
           工程目录设置
         </el-button>
@@ -644,7 +662,7 @@ function formatTimeSummary(item: ProjectListItem): string {
         type="button"
         class="inline-flex max-w-full items-center gap-1.5 truncate transition-colors hover:text-foreground"
         :title="controller.defaultProjectsDir.value || undefined"
-        @click="configDialogVisible = true"
+        @click="openSettings('storage')"
       >
         <span>默认保存目录：</span>
         <span class="max-w-[320px] truncate font-mono text-[11px]">
@@ -652,10 +670,5 @@ function formatTimeSummary(item: ProjectListItem): string {
         </span>
       </button>
     </footer>
-
-    <ProjectDirectoryConfigDialog
-      v-model:visible="configDialogVisible"
-      @saved="loadProjects(false)"
-    />
   </div>
 </template>

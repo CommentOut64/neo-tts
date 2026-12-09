@@ -5,7 +5,6 @@ import { useErrorPresenter } from "@/composables/useErrorPresenter";
 import { Microphone, Plus, Refresh } from "@element-plus/icons-vue";
 
 import FileUploader from "@/components/FileUploader.vue";
-import ModelLoadingPreferences from "@/components/ModelLoadingPreferences.vue";
 import {
   createModelPreset,
   deleteModel,
@@ -341,7 +340,8 @@ onMounted(loadTree);
       </div>
     </div>
 
-    <ModelLoadingPreferences class="mb-6 max-w-lg" />
+    <!-- 启动预加载模型入口已迁移到统一设置中心「推理」页 -->
+    <div class="mb-4 text-xs text-muted-fg">启动预加载模型请在顶部齿轮「设置 → 推理」中配置。</div>
 
     <!-- Model list header -->
     <div class="mb-4 flex items-center justify-between">
