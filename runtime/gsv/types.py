@@ -251,6 +251,13 @@ class SegmentRequest:
     language: str = "auto"
     render_version: int = 1
     language_resolution: LanguageResolution | None = None
+    precomputed_text: Any = field(default=None, repr=False, compare=False)
+
+
+@dataclass(frozen=True, slots=True)
+class SegmentTextResult:
+    segment: SegmentRequest
+    text_frontend: Any = field(repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)

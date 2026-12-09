@@ -1,6 +1,7 @@
 from pathlib import Path
+from uuid import uuid4
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse
 from starlette.staticfiles import StaticFiles
 
@@ -37,6 +38,15 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     configure_logging(project_root=app_settings.project_root)
     app = FastAPI(title="GPT-SoVITS Rebuild Backend", lifespan=app_lifespan)
     app.state.settings = app_settings
+
+    @app.middleware("http")
+    async def request_id_middleware(request: Request, call_next):
+        request_id = request.headers.get("x-request-id") or uuid4().hex
+        request.state.request_id = request_id
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        return response
+
     register_exception_handlers(app)
     app.include_router(api_router)
 

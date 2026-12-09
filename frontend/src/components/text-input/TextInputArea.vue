@@ -1,12 +1,40 @@
 <script setup lang="ts">
-import { Delete, RefreshLeft } from '@element-plus/icons-vue'
+import { ref, watch } from 'vue'
+import { Delete, RefreshLeft, Upload } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useEditSession } from '@/composables/useEditSession'
 import { useInputDraft } from '@/composables/useInputDraft'
 import { runClearInputDraftFlow } from './clearInputDraftFlow'
+import FileImportZone from './FileImportZone.vue'
 
 const draft = useInputDraft()
 const editSession = useEditSession()
+
+const importDialogVisible = ref(false)
+const fileImportZoneRef = ref<InstanceType<typeof FileImportZone> | null>(null)
+
+function openImportDialog() {
+  importDialogVisible.value = true
+}
+
+function handleImported() {
+  importDialogVisible.value = false
+}
+
+function handleImportDialogClose() {
+  fileImportZoneRef.value?.cancelPendingRead()
+}
+
+function cancelImportDialog() {
+  handleImportDialogClose()
+  importDialogVisible.value = false
+}
+
+watch(importDialogVisible, (visible) => {
+  if (!visible) {
+    handleImportDialogClose()
+  }
+})
 
 async function handleClear() {
   if (draft.isEmpty.value) return
@@ -53,10 +81,18 @@ function handleInput(val: string) {
 </script>
 
 <template>
-  <div class="flex flex-col h-full bg-card rounded-card shadow-card p-4 border border-border dark:border-transparent animate-fall">
+  <div class="flex flex-col bg-card rounded-card shadow-card p-4 border border-border dark:border-transparent animate-fall">
     <div class="flex items-center justify-between mb-3 shrink-0">
       <h3 class="text-[13px] font-semibold text-foreground">输入文本</h3>
       <div class="flex items-center gap-2">
+        <el-button
+          text
+          size="small"
+          :icon="Upload"
+          @click="openImportDialog"
+        >
+          导入文件
+        </el-button>
         <el-button
           v-if="draft.lastSessionInitialText.value"
           text
@@ -89,6 +125,21 @@ function handleInput(val: string) {
       </span>
       <span class="ml-auto">{{ draft.text.value.length }} 字</span>
     </div>
+
+    <el-dialog
+      v-model="importDialogVisible"
+      title="导入 .txt 文件"
+      width="480px"
+      append-to-body
+      :close-on-click-modal="false"
+      :lock-scroll="false"
+      @close="handleImportDialogClose"
+    >
+      <FileImportZone ref="fileImportZoneRef" @imported="handleImported" />
+      <template #footer>
+        <el-button @click="cancelImportDialog">取消</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 

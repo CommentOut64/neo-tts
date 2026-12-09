@@ -11,15 +11,26 @@ const projectsApiMock = vi.hoisted(() => ({
 }));
 
 const editSessionApiMock = vi.hoisted(() => ({
+  applyChanges: vi.fn(),
   commitSegmentRenderProfile: vi.fn(),
   commitSegmentRenderProfileBatch: vi.fn(),
   commitSegmentVoiceBinding: vi.fn(),
   commitSegmentVoiceBindingBatch: vi.fn(),
   commitSessionRenderProfile: vi.fn(),
   commitSessionVoiceBinding: vi.fn(),
+  deleteSession: vi.fn(),
+  getEditorOperationReceipt: vi.fn(),
+  getEditorState: vi.fn(),
+  materializeCheckpoint: vi.fn(),
+  redoEditSession: vi.fn(),
+  rerenderSegment: vi.fn(),
+  resolveEditorOperation: vi.fn(),
+  resumeRenderJob: vi.fn(),
+  undoEditSession: vi.fn(),
   updateEdge: vi.fn(),
   pauseRenderJob: vi.fn(),
   waitForRenderJobTerminal: vi.fn(),
+  getRenderJob: vi.fn(),
 }));
 
 const systemApiMock = vi.hoisted(() => ({
@@ -103,48 +114,6 @@ describe("projectFileActions", () => {
     expect(systemApiMock.prepareExit).not.toHaveBeenCalled();
     expect(editSessionApiMock.commitSessionRenderProfile).not.toHaveBeenCalled();
     unregister();
-  });
-
-  it("轻量文本草稿支持导出与恢复", async () => {
-    const { useWorkspaceLightEdit } = await import("../src/composables/useWorkspaceLightEdit");
-    const lightEdit = useWorkspaceLightEdit();
-    lightEdit.clearAll();
-    lightEdit.setDraft("seg-1", {
-      segmentId: "seg-1",
-      stem: "更新后的文本",
-      terminal_raw: "。",
-      terminal_closer_suffix: "",
-      terminal_source: "original",
-    });
-
-    const exported = lightEdit.exportSegmentTextDrafts();
-    lightEdit.clearAll();
-    expect(lightEdit.dirtyCount.value).toBe(0);
-
-    lightEdit.restoreSegmentTextDrafts(exported);
-    expect(lightEdit.dirtyCount.value).toBe(1);
-    expect(lightEdit.getDraft("seg-1")?.stem).toBe("更新后的文本");
-  });
-
-  it("参数草稿支持 restoreDraftPatch 且只恢复本地补丁不自动提交", async () => {
-    const { useParameterPanel } = await import("../src/composables/useParameterPanel");
-    const panel = useParameterPanel();
-    panel.discardDraft();
-
-    panel.restoreDraftPatch({
-      renderProfile: { speed: 1.25 },
-      voiceBinding: { voice_id: "voice-a" },
-      edge: { pause_duration_seconds: 0.6 },
-    });
-
-    expect(panel.hasDirty.value).toBe(true);
-    expect(panel.draftPatch.value.renderProfile.speed).toBe(1.25);
-    expect(panel.draftPatch.value.voiceBinding.voice_id).toBe("voice-a");
-    expect(panel.draftPatch.value.edge.pause_duration_seconds).toBe(0.6);
-    expect(panel.dirtyFieldList.value).toEqual(
-      expect.arrayContaining(["renderProfile.speed", "voiceBinding.voice_id", "edge.pause_duration_seconds"]),
-    );
-    expect(editSessionApiMock.commitSessionRenderProfile).not.toHaveBeenCalled();
   });
 
   it("unsavedChangesGuard 在只读与可编辑状态下分别返回正确决策", async () => {

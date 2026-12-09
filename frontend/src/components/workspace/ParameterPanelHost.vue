@@ -1,18 +1,14 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { ElMessage, ElMessageBox } from "element-plus";
 
 import { useParameterPanel } from "@/composables/useParameterPanel";
 import { useProjectCapability } from "@/composables/useProjectLifecycle";
+import { useWorkspaceEditor } from "@/composables/useWorkspaceEditor";
 import { useWorkspaceProcessing } from "@/composables/useWorkspaceProcessing";
-import { useWorkspaceReorderDraft } from "@/composables/useWorkspaceReorderDraft";
 import type { VoiceProfile } from "@/types/tts";
-import { shouldConfirmGlobalParameterSubmit } from "./parameter-panel/resolveParameterScope";
 
 import BatchParameterPanel from "./BatchParameterPanel.vue";
 import EdgeParameterPanel from "./EdgeParameterPanel.vue";
-import ParameterDraftBar from "./ParameterDraftBar.vue";
-import ParameterDraftConfirm from "./ParameterDraftConfirm.vue";
 import SegmentParameterPanel from "./SegmentParameterPanel.vue";
 import SessionParameterPanel from "./SessionParameterPanel.vue";
 
@@ -21,124 +17,53 @@ const props = defineProps<{
 }>();
 
 const panel = useParameterPanel();
+const editor = useWorkspaceEditor();
 const projectCapability = useProjectCapability();
 const workspaceProcessing = useWorkspaceProcessing();
-const reorderDraft = useWorkspaceReorderDraft();
 
 const scope = computed(() => panel.scopeContext.value.scope);
-const hasDirty = computed(() => panel.hasDirty.value);
-const isSubmitting = computed(() => panel.isSubmitting.value);
-const confirmVisible = computed(() => panel.confirmVisible.value);
 const isReadOnlyProject = computed(() => projectCapability.readOnly.value);
 const isLocked = computed(() => workspaceProcessing.isInteractionLocked.value || isReadOnlyProject.value);
-const isReorderLocked = computed(
-  () => reorderDraft.hasDraft.value || reorderDraft.isSubmitting.value,
-);
 
-async function confirmGlobalParameterSubmitIfNeeded() {
-  if (!shouldConfirmGlobalParameterSubmit(panel.scopeContext.value)) {
-    return true;
+// 仅非「项目默认配置」作用域需要一行范围标题；默认配置作用域与文本输入栏保持完全一致，
+// 直接复用同款卡片，不再额外插入标题行/分隔线。
+const scopeHeading = computed(() => {
+  if (scope.value === "segment") {
+    return "当前选中段参数";
   }
-
-  try {
-    await ElMessageBox.confirm(
-      "您未选中任何段，是否对全局参数做出改动？",
-      "确认修改全局参数",
-      {
-        confirmButtonText: "确认提交",
-        cancelButtonText: "取消",
-        type: "warning",
-        closeOnClickModal: false,
-        closeOnPressEscape: false,
-        lockScroll: false,
-      },
-    );
-    return true;
-  } catch {
-    return false;
+  if (scope.value === "batch") {
+    return `多段批量参数 (${panel.scopeContext.value.segmentIds.length} 段)`;
   }
-}
-
-async function handleSubmit() {
-  if (isReadOnlyProject.value) {
-    ElMessage.warning("当前项目处于只读降级状态，禁止提交参数修改");
-    return;
+  if (scope.value === "edge") {
+    return "段间停顿与边界策略";
   }
-  try {
-    if (!(await confirmGlobalParameterSubmitIfNeeded())) {
-      return;
-    }
-    await panel.submitDraft();
-    if (scope.value !== "edge") {
-      ElMessage.success("参数已提交");
-    }
-  } catch (error) {
-    if (scope.value !== "edge") {
-      ElMessage.error(error instanceof Error ? error.message : "参数提交失败");
-    }
-  }
-}
-
-async function handleSubmitAndContinue() {
-  if (isReadOnlyProject.value) {
-    ElMessage.warning("当前项目处于只读降级状态，禁止提交参数修改");
-    return;
-  }
-  try {
-    if (!(await confirmGlobalParameterSubmitIfNeeded())) {
-      return;
-    }
-    await panel.submitAndContinue();
-    if (scope.value !== "edge") {
-      ElMessage.success("参数已提交");
-    }
-  } catch (error) {
-    if (scope.value !== "edge") {
-      ElMessage.error(error instanceof Error ? error.message : "参数提交失败");
-    }
-  }
-}
-
-async function handleDiscardAndContinue() {
-  await panel.discardAndContinue();
-}
+  return "";
+});
 </script>
 
 <template>
-  <div
-    class="space-y-5 w-full h-full overflow-y-auto scrollbar-thin scrollbar-thumb-border scrollbar-track-transparent"
-  >
-    <div class="relative">
-      <div
-        class="space-y-5"
-        :class="isReorderLocked ? 'pointer-events-none select-none opacity-60' : ''"
+  <div class="w-full space-y-5">
+    <div
+      v-if="scope !== 'session'"
+      class="flex items-center justify-between border-b border-border/70 pb-2 text-xs text-muted-fg"
+    >
+      <span class="font-medium text-foreground">{{ scopeHeading }}</span>
+      <span
+        v-if="editor.hasPendingChanges.value && scope !== 'edge'"
+        class="rounded bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-600 dark:text-amber-400"
       >
-        <ParameterDraftBar
-          :scope="scope"
-          :has-dirty="hasDirty"
-          :is-submitting="isSubmitting"
-          :disabled="isLocked || isReorderLocked"
-          @discard="panel.discardDraft()"
-          @submit="handleSubmit"
-        />
+        有待生成更改 · 点击下方按钮更新音频
+      </span>
+    </div>
 
-        <SessionParameterPanel v-if="scope === 'session'" :voices="props.voices" />
-        <SegmentParameterPanel v-else-if="scope === 'segment'" :voices="props.voices" />
-        <BatchParameterPanel v-else-if="scope === 'batch'" :voices="props.voices" />
-        <EdgeParameterPanel v-else />
-
-        <ParameterDraftConfirm
-          :visible="confirmVisible"
-          @cancel="panel.cancelPendingScopeChange()"
-          @discard="handleDiscardAndContinue"
-          @submit="handleSubmitAndContinue"
-        />
-      </div>
-
-      <div
-        v-if="isReorderLocked"
-        class="absolute inset-0 z-10 cursor-not-allowed"
-      ></div>
+    <div
+      class="space-y-5"
+      :class="isLocked ? 'pointer-events-none select-none opacity-75' : ''"
+    >
+      <SessionParameterPanel v-if="scope === 'session'" :voices="props.voices" />
+      <SegmentParameterPanel v-else-if="scope === 'segment'" :voices="props.voices" />
+      <BatchParameterPanel v-else-if="scope === 'batch'" :voices="props.voices" />
+      <EdgeParameterPanel v-else />
     </div>
   </div>
 </template>

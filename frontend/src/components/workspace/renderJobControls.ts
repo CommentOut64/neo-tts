@@ -1,14 +1,6 @@
-import type { RenderJobStatus, RenderJobResponse } from "@/types/editSession";
-import type { InferenceProgressState } from "@/types/tts";
+import type { RenderJobStatus } from "@/types/editSession";
 
 export type PrimaryRenderActionKind = "pause" | "resume";
-export type WorkspaceProgressSource = "tts" | "idle";
-
-export interface WorkspaceProgressState {
-  percent: number;
-  message: string;
-  source: WorkspaceProgressSource;
-}
 
 export function getPrimaryRenderActionKind(
   status: RenderJobStatus | undefined,
@@ -20,83 +12,4 @@ export function getPrimaryRenderActionLabel(
   status: RenderJobStatus | undefined,
 ): string {
   return getPrimaryRenderActionKind(status) === "resume" ? "恢复" : "暂停";
-}
-
-const INITIAL_INFERENCE_WAITING_HINT =
-  "加载中...（首次推理耗时可能较长，请耐心等待）";
-
-function isActiveInferenceStatus(
-  status: InferenceProgressState["status"] | undefined,
-): boolean {
-  return status === "inferencing" || status === "cancelling";
-}
-
-function formatInferenceMessage(progress: InferenceProgressState): string {
-  if (progress.status === "cancelling") {
-    return "正在取消...";
-  }
-  if (progress.current_segment != null && progress.total_segments != null) {
-    return `正在生成语音 (${progress.current_segment}/${progress.total_segments} 段)`;
-  }
-  return "正在生成语音...";
-}
-
-export function resolveWorkspaceProgressState({
-  inferenceProgress,
-  renderJob,
-}: {
-  inferenceProgress?: InferenceProgressState | null;
-  renderJob?: Pick<RenderJobResponse, "status"> | null;
-}): WorkspaceProgressState {
-  const inferenceStatus = inferenceProgress?.status;
-  const inferenceActive = Boolean(
-    inferenceProgress && isActiveInferenceStatus(inferenceStatus),
-  );
-  const inferencePercent = Math.round((inferenceProgress?.progress ?? 0) * 100);
-  const renderJobPreparing = Boolean(
-    renderJob && ["queued", "preparing"].includes(renderJob.status),
-  );
-  const inferencePreparing = inferenceStatus === "preparing";
-  const inferenceHasVisibleProgress = Boolean(
-    inferenceProgress &&
-      (inferencePercent > 0 || (inferenceProgress.current_segment ?? 0) > 0),
-  );
-
-  if (inferenceActive || (inferencePreparing && inferenceHasVisibleProgress)) {
-    return {
-      percent: inferencePercent,
-      message: formatInferenceMessage(inferenceProgress!),
-      source: "tts",
-    };
-  }
-
-  if (renderJobPreparing || inferencePreparing) {
-    return {
-      percent: 0,
-      message: INITIAL_INFERENCE_WAITING_HINT,
-      source: "idle",
-    };
-  }
-
-  const inferenceActuallyFinished =
-    inferenceProgress?.status === "completed" &&
-    (!renderJob || !["queued", "preparing"].includes(renderJob.status));
-
-  if (
-    inferenceActuallyFinished ||
-    (renderJob &&
-      ["composing", "committing", "completed"].includes(renderJob.status))
-  ) {
-    return {
-      percent: 100,
-      message: "生成完成，正在同步...",
-      source: "tts",
-    };
-  }
-
-  return {
-    percent: 0,
-    message: INITIAL_INFERENCE_WAITING_HINT,
-    source: "idle",
-  };
 }

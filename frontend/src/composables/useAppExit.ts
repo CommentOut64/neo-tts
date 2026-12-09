@@ -2,14 +2,13 @@ import { ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 
 import { pauseRenderJob, waitForRenderJobTerminal } from "@/api/editSession";
-import { useInferenceRuntime } from "@/composables/useInferenceRuntime";
+import { useErrorPresenter } from "@/composables/useErrorPresenter";
 import { useParameterPanel } from "@/composables/useParameterPanel";
 import { useRuntimeState } from "@/composables/useRuntimeState";
 import { useWorkspaceExitBridge } from "@/composables/useWorkspaceExitBridge";
 import { getRuntimeHost } from "@/platform/runtimeHost";
 import type { ExitChoice } from "@/types/system";
 import type { RenderJobStatus } from "@/types/editSession";
-import type { InferenceProgressStatus } from "@/types/tts";
 
 const isExiting = ref(false);
 
@@ -28,12 +27,6 @@ const TERMINAL_RENDER_JOB_STATUSES = new Set<RenderJobStatus>([
   "completed",
   "failed",
   "cancelled_partial",
-]);
-
-const ACTIVE_INFERENCE_STATUSES = new Set<InferenceProgressStatus>([
-  "preparing",
-  "inferencing",
-  "cancelling",
 ]);
 
 async function resolveExitChoice(hasPendingChanges: boolean): Promise<ExitChoice> {
@@ -99,24 +92,13 @@ async function stopActiveRenderJob(): Promise<RenderJobStatus | null> {
   return waitForRenderJobTerminal(job.job_id);
 }
 
-async function stopActiveInferenceTask(): Promise<InferenceProgressStatus> {
-  const { progress, requestForcePause } =
-    useInferenceRuntime("app-exit");
-  if (!ACTIVE_INFERENCE_STATUSES.has(progress.value.status)) {
-    return progress.value.status;
-  }
-
-  const nextState = (await requestForcePause()).state;
-  return nextState.status;
-}
-
 async function stopActiveTasks(): Promise<void> {
   await stopActiveRenderJob();
-  await stopActiveInferenceTask();
 }
 
 export function useAppExit() {
   const parameterPanel = useParameterPanel();
+  const { presentError } = useErrorPresenter();
   const runtimeHost = getRuntimeHost();
 
   async function requestExit(): Promise<void> {
@@ -168,9 +150,7 @@ export function useAppExit() {
         ElMessage.success("退出请求已提交，应用即将关闭");
       }
     } catch (error) {
-      ElMessage.error(
-        error instanceof Error ? error.message : "退出准备失败，请稍后重试",
-      );
+      presentError(error, { operation: "退出准备", surface: "toast" });
       throw error;
     } finally {
       isExiting.value = false;

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,6 +13,7 @@ from backend.app.inference.editable_types import (
     BoundaryAssetPayload,
     ReferenceContext,
     SegmentRenderAssetPayload,
+    TextFrontendArtifact,
     build_boundary_asset_id,
     build_render_asset_id,
     fingerprint_inference_config,
@@ -77,11 +79,17 @@ class _RuntimeObserver:
 
         if callable(self.callback) and event.phase.value != "lifecycle":
             messages = {
-                "resource": "正在准备推理资源。", "reference": "正在处理参考音频。",
-                "text_frontend": "正在处理文本。", "semantic": "正在生成语音。",
-                "acoustic": "正在生成音频。", "boundary": "正在拼接音频。",
+                "resource": "正在准备推理资源。", "reference": "参考准备中...",
+                "text_frontend": "语言处理中...", "semantic": "正在推理...",
+                "acoustic": "正在推理...", "boundary": "正在合成音频...",
             }
-            update = {"status": self.status, "message": messages.get(event.phase.value, "正在准备推理。")}
+            update = {
+                "status": self.status,
+                "phase": event.phase.value,
+                "checkpoint": event.checkpoint,
+                "event": event.event,
+                "message": messages.get(event.phase.value, "正在准备推理。"),
+            }
             if self.reference_progress and event.checkpoint == "reference.prepare" and event.event == "success":
                 update["progress"] = 1.0
             self.callback(update)
@@ -166,7 +174,7 @@ class GSVRuntimeEngineAdapter:
             reference_component_keys=dict(features.metadata.get("reference_component_keys", {})),
         )
 
-    def render_segment_base(self, segment, context: ReferenceContext, *, progress_callback=None, should_cancel=None) -> SegmentRenderAssetPayload:
+    def _build_segment_request(self, segment) -> SegmentRequest:
         text_language = segment.text_language
         detected_language = getattr(segment, "detected_language", "unknown")
         # S4-A2: 绝不把 "auto" 覆写为 detected_language，仅在空或 "unknown" 时回退
@@ -174,13 +182,55 @@ class GSVRuntimeEngineAdapter:
             text_language = detected_language
         elif not text_language:
             text_language = "auto"
-        request = SegmentRequest(
+        return SegmentRequest(
             segment_id=segment.segment_id,
             text=prepare_render_text(segment.text, text_language),
             language=text_language,
             render_version=segment.render_version,
             language_resolution=getattr(segment, "language_resolution", None),
         )
+
+    def prepare_segment_text(self, segment, context: ReferenceContext, *, progress_callback=None, should_cancel=None) -> TextFrontendArtifact | None:
+        request = self._build_segment_request(segment)
+        result = self._runtime_call(
+            self._runtime.prepare_segment_text,
+            self._lease,
+            request,
+            self._features(context),
+            self._config(context),
+            Control(segment_id=segment.segment_id, should_cancel=should_cancel),
+            observer=_RuntimeObserver(progress_callback, status="preparing"),
+        )
+        if result.text_frontend is None:
+            return None
+        text_frontend = result.text_frontend
+        return TextFrontendArtifact(
+            segment_id=result.segment.segment_id,
+            text=result.segment.text,
+            language=result.segment.language,
+            phones=tuple(getattr(text_frontend, "phones", ())),
+            norm_text=str(getattr(text_frontend, "norm_text", "")),
+            language_resolution=result.segment.language_resolution,
+            text_frontend=text_frontend,
+            timings=dict(getattr(text_frontend, "timings", {}) or {}),
+        )
+
+    def render_segment_base(
+        self,
+        segment,
+        context: ReferenceContext,
+        *,
+        text_frontend: TextFrontendArtifact | None = None,
+        progress_callback=None,
+        should_cancel=None,
+    ) -> SegmentRenderAssetPayload:
+        request = self._build_segment_request(segment)
+        if text_frontend is not None:
+            request = replace(
+                request,
+                language_resolution=text_frontend.language_resolution,
+                precomputed_text=text_frontend.text_frontend,
+            )
         result = self._runtime_call(
             self._runtime.render_segment,
             self._lease,

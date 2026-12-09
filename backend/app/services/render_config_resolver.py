@@ -329,20 +329,46 @@ class RenderConfigResolver:
                     )
             raise
 
+    def _resolve_segment_for_edge(
+        self,
+        *,
+        snapshot: DocumentSnapshot,
+        segment_id: str,
+    ) -> tuple[ResolvedSegmentConfig, bool]:
+        try:
+            return self.resolve_segment(snapshot=snapshot, segment_id=segment_id), True
+        except EditSessionNotFoundError:
+            raise
+        except (LookupError, ValueError):
+            segment = next((item for item in snapshot.segments if item.segment_id == segment_id), None)
+            if segment is None:
+                raise EditSessionNotFoundError(f"Segment '{segment_id}' not found.")
+            return (
+                ResolvedSegmentConfig(
+                    segment=segment,
+                    render_profile=self._resolve_render_profile(snapshot=snapshot, segment=segment),
+                    voice_binding=self._resolve_voice_binding(snapshot=snapshot, segment=segment),
+                    render_context_fingerprint="",
+                    model_cache_key="",
+                    resolved_reference=None,
+                ),
+                False,
+            )
+
     def resolve_edge(self, *, snapshot: DocumentSnapshot, edge_id: str) -> ResolvedEdgeConfig:
         edge = next((item for item in snapshot.edges if item.edge_id == edge_id), None)
         if edge is None:
             raise EditSessionNotFoundError(f"Edge '{edge_id}' not found.")
 
-        left = self.resolve_segment(snapshot=snapshot, segment_id=edge.left_segment_id)
-        right = self.resolve_segment(snapshot=snapshot, segment_id=edge.right_segment_id)
+        left, left_resolved = self._resolve_segment_for_edge(snapshot=snapshot, segment_id=edge.left_segment_id)
+        right, right_resolved = self._resolve_segment_for_edge(snapshot=snapshot, segment_id=edge.right_segment_id)
         left_ref = getattr(left, "resolved_reference", None)
         right_ref = getattr(right, "resolved_reference", None)
-        return ResolvedEdgeConfig(
-            edge=edge,
-            left_binding=left.voice_binding,
-            right_binding=right.voice_binding,
-            effective_boundary_strategy=self.resolve_boundary_strategy(
+        # 任一端预设已缺失且无冻结快照时，不可做特征级拼接，安全降级为纯波形交叉淡入
+        effective_boundary_strategy = (
+            "crossfade_only"
+            if not (left_resolved and right_resolved)
+            else self.resolve_boundary_strategy(
                 left_binding=left.voice_binding,
                 right_binding=right.voice_binding,
                 requested_strategy=edge.boundary_strategy,
@@ -352,7 +378,13 @@ class RenderConfigResolver:
                 right_speed=right.render_profile.speed,
                 left_noise_scale=left.render_profile.noise_scale,
                 right_noise_scale=right.render_profile.noise_scale,
-            ),
+            )
+        )
+        return ResolvedEdgeConfig(
+            edge=edge,
+            left_binding=left.voice_binding,
+            right_binding=right.voice_binding,
+            effective_boundary_strategy=effective_boundary_strategy,
         )
 
     @staticmethod

@@ -860,3 +860,111 @@ def test_hydrate_incremental_keeps_prior_metadata_over_format_version_stub_and_m
     )
     persisted_local = json.loads((seg_dir / "metadata.json").read_text(encoding="utf-8"))
     assert persisted_local["left_margin_sample_count"] == 128
+
+
+def test_open_project_preserves_session_source_text_without_injecting_segment_newlines(tmp_path):
+    from backend.app.schemas.edit_session import InitializeEditSessionRequest
+
+    source_repo = EditSessionRepository(
+        project_root=tmp_path / "source",
+        db_file=tmp_path / "source" / "edit.db",
+    )
+    source_repo.initialize_schema()
+    source_repo.save_snapshot(
+        DocumentSnapshot(
+            snapshot_id="s1",
+            document_id="p1",
+            snapshot_kind="head",
+            document_version=1,
+            segments=[
+                EditableSegment(segment_id="seg1", document_id="p1", order_key=0, text="第一句。", text_language="zh", render_version=1),
+                EditableSegment(segment_id="seg2", document_id="p1", order_key=1, text="第二句。", text_language="zh", render_version=1),
+                EditableSegment(segment_id="seg3", document_id="p1", order_key=2, text="第三句。", text_language="zh", render_version=1),
+            ],
+            edges=[],
+            groups=[],
+            render_profiles=[RenderProfile(render_profile_id="rp1", scope="session", name="default")],
+            voice_bindings=[
+                VoiceBinding(
+                    voice_binding_id="vb1",
+                    scope="session",
+                    voice_id="v1",
+                    model_key="m1",
+                    model_id="m1",
+                    model_revision="r1",
+                    preset_id="m1:default",
+                    preset_revision="p1",
+                )
+            ],
+            default_render_profile_id="rp1",
+            default_voice_binding_id="vb1",
+        )
+    )
+    source_repo.upsert_active_session(
+        ActiveDocumentState(
+            document_id="p1",
+            session_status="ready",
+            head_snapshot_id="s1",
+            initialize_request=InitializeEditSessionRequest(
+                raw_text="第一句。第二句。\n第三句。",
+                text_language="zh",
+                voice_id="v1",
+                model_id="m1",
+                model_revision="r1",
+                preset_id="m1:default",
+                preset_revision="p1",
+            ),
+        )
+    )
+    source = ProjectSessionService(user_data_root=tmp_path / "source", edit_session_repository=source_repo)
+    source_root = source.create_workspace(project_id="p1", workspace_id="w1")
+    save_payload = payload()
+    save_payload["project"]["draft_payload"] = {}
+    assert source.save(save_payload) == 1
+
+    target_repo = EditSessionRepository(
+        project_root=tmp_path / "target",
+        db_file=tmp_path / "target" / "edit.db",
+    )
+    target_repo.initialize_schema()
+    target = ProjectSessionService(user_data_root=tmp_path / "target", edit_session_repository=target_repo)
+    target.open_project(source_root / "p1.neo")
+
+    restored = target_repo.get_active_session()
+    assert restored is not None
+    assert restored.initialize_request is not None
+    assert restored.initialize_request.raw_text == "第一句。第二句。\n第三句。"
+    assert restored.initialize_request.text_language == "zh"
+
+
+def test_open_project_fallback_joins_multi_segments_without_newlines_when_source_absent(tmp_path):
+    multi_payload = payload(project_id="p-legacy")
+    multi_payload["project"]["draft_payload"] = {}
+    multi_payload["snapshots"][0]["segments"] = [
+        {
+            "segment_id": "seg1",
+            "text": {"value": "第一句。"},
+            "binding": {"model_id": "m1", "model_revision": "r1", "preset_id": "m1:default", "preset_revision": "p1"},
+        },
+        {
+            "segment_id": "seg2",
+            "text": {"value": "第二句。"},
+            "binding": {"model_id": "m1", "model_revision": "r1", "preset_id": "m1:default", "preset_revision": "p1"},
+        },
+    ]
+    source = ProjectSessionService(user_data_root=tmp_path / "source")
+    source_root = source.create_workspace(project_id="p-legacy", workspace_id="w1")
+    assert source.save(multi_payload) == 1
+
+    target_repo = EditSessionRepository(
+        project_root=tmp_path / "target",
+        db_file=tmp_path / "target" / "edit.db",
+    )
+    target_repo.initialize_schema()
+    target = ProjectSessionService(user_data_root=tmp_path / "target", edit_session_repository=target_repo)
+    target.open_project(source_root / "p-legacy.neo")
+
+    restored = target_repo.get_active_session()
+    assert restored is not None
+    assert restored.initialize_request is not None
+    assert restored.initialize_request.raw_text == "第一句。第二句。"

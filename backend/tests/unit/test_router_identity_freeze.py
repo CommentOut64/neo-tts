@@ -49,7 +49,7 @@ def identity_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     state = SimpleNamespace(
         settings=settings, edit_session_repository=object(), edit_asset_store=object(),
-        edit_session_runtime=object(), inference_runtime=object(),
+        edit_session_runtime=object(),
     )
     request = SimpleNamespace(app=SimpleNamespace(state=state))
     monkeypatch.setattr(router, "_build_model_catalog", lambda _: catalog)

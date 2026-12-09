@@ -2,8 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { usePlayback } from "@/composables/usePlayback";
 import { useTimeline } from "@/composables/useTimeline";
-import { useSegmentSelection } from "@/composables/useSegmentSelection";
-import { useWorkspaceAutoplay } from "@/composables/useWorkspaceAutoplay";
+import { useWorkspaceEditor } from "@/composables/useWorkspaceEditor";
 import { useWorkspaceProcessing } from "@/composables/useWorkspaceProcessing";
 import {
   findNextSegmentStartSample,
@@ -28,8 +27,7 @@ const {
 } =
   usePlayback();
 const { totalSamples, sampleRate, segmentEntries } = useTimeline();
-const segmentSelection = useSegmentSelection();
-const workspaceAutoplay = useWorkspaceAutoplay();
+const editor = useWorkspaceEditor();
 const workspaceProcessing = useWorkspaceProcessing();
 const isLocked = computed(() => workspaceProcessing.isInteractionLocked.value);
 const hasPlaybackCursorError = computed(() => Boolean(playbackCursorError.value));
@@ -84,9 +82,14 @@ function onTogglePlay() {
   if (isLocked.value || hasPlaybackCursorError.value) return;
   if (isPlaying.value) pause();
   else {
-    const primarySelectedSegmentId = segmentSelection.primarySelectedSegmentId.value;
-    if (!workspaceAutoplay.isAutoPlayEnabled.value && primarySelectedSegmentId) {
-      seekToSegment(primarySelectedSegmentId);
+    const sel = editor.selection.value;
+    const primaryUid = sel.kind === "segments" ? sel.primaryUid : null;
+    const primarySeg = primaryUid
+      ? editor.segments.value.find((s) => s.uid === primaryUid)
+      : null;
+    const primaryServerId = primarySeg?.serverId ?? null;
+    if (!editor.autoPlayEnabled.value && primaryServerId && primarySeg?.audioState === "ready") {
+      seekToSegment(primaryServerId);
     }
     play();
   }

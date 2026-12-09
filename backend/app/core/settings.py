@@ -163,6 +163,38 @@ def _parse_csv_env(raw_value: str | None, *, default: tuple[str, ...]) -> tuple[
     return tuple(item for item in values if item)
 
 
+def _read_persisted_runtime_preferences(user_data_root: Path) -> dict:
+    """Read restart-scoped runtime preferences saved from the settings center."""
+    path = Path(user_data_root) / "app_preferences.json"
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    runtime = payload.get("runtime") if isinstance(payload, dict) else None
+    return runtime if isinstance(runtime, dict) else {}
+
+
+def _preference_or_env(
+    *,
+    persisted: dict,
+    key: str,
+    env_name: str,
+    default: object,
+    cast: object,
+) -> object:
+    raw_env = os.environ.get(env_name)
+    if raw_env is not None:
+        return cast(raw_env)
+    if key in persisted:
+        try:
+            return cast(persisted[key])
+        except (TypeError, ValueError):
+            return default
+    return default
+
+
 def _normalize_distribution_kind(raw_value: str | None) -> str:
     normalized = (raw_value or "development").strip().lower()
     if normalized in {"development", "installed", "portable"}:
@@ -351,9 +383,61 @@ def get_settings() -> AppSettings:
     preload_on_start = _parse_bool_env(preload_on_start_env, default=True)
     # Empty means last used, then neuro2; a configured list explicitly overrides it.
     preload_voice_ids = _parse_csv_env(preload_voices_env, default=())
-    gpu_offload_enabled = _parse_bool_env(gpu_offload_enabled_env, default=True)
-    gpu_min_free_mb = int(gpu_min_free_mb_env or 2048)
-    gpu_reserve_mb_for_load = int(gpu_reserve_mb_for_load_env or 4096)
+    persisted_runtime = _read_persisted_runtime_preferences(user_data_root)
+    gpu_offload_enabled = bool(
+        _preference_or_env(
+            persisted=persisted_runtime,
+            key="gpu_offload_enabled",
+            env_name="GPT_SOVITS_GPU_OFFLOAD_ENABLED",
+            default=True,
+            cast=lambda value: str(value).strip().lower() in {"1", "true", "yes", "on"},
+        )
+    )
+    gpu_min_free_mb = int(
+        _preference_or_env(
+            persisted=persisted_runtime,
+            key="gpu_min_free_mb",
+            env_name="GPT_SOVITS_GPU_MIN_FREE_MB",
+            default=2048,
+            cast=int,
+        )
+    )
+    gpu_reserve_mb_for_load = int(
+        _preference_or_env(
+            persisted=persisted_runtime,
+            key="gpu_reserve_mb_for_load",
+            env_name="GPT_SOVITS_GPU_RESERVE_MB_FOR_LOAD",
+            default=4096,
+            cast=int,
+        )
+    )
+    inference_device = str(
+        _preference_or_env(
+            persisted=persisted_runtime,
+            key="inference_device",
+            env_name="NEO_TTS_DEVICE",
+            default="auto",
+            cast=lambda value: str(value).strip().lower(),
+        )
+    )
+    inference_dtype = str(
+        _preference_or_env(
+            persisted=persisted_runtime,
+            key="inference_dtype",
+            env_name="NEO_TTS_DTYPE",
+            default="auto",
+            cast=lambda value: str(value).strip().lower(),
+        )
+    )
+    allow_tf32 = bool(
+        _preference_or_env(
+            persisted=persisted_runtime,
+            key="allow_tf32",
+            env_name="NEO_TTS_ALLOW_TF32",
+            default=False,
+            cast=lambda value: str(value).strip().lower() in {"1", "true", "yes", "on"},
+        )
+    )
     return AppSettings(
         project_root=project_root,
         voices_config_path=voices_config_path,
@@ -387,7 +471,7 @@ def get_settings() -> AppSettings:
         gpu_offload_enabled=gpu_offload_enabled,
         gpu_min_free_mb=gpu_min_free_mb,
         gpu_reserve_mb_for_load=gpu_reserve_mb_for_load,
-        inference_device=os.environ.get("NEO_TTS_DEVICE", "auto").strip().lower(),
-        inference_dtype=os.environ.get("NEO_TTS_DTYPE", "auto").strip().lower(),
-        allow_tf32=os.environ.get("NEO_TTS_ALLOW_TF32", "false").strip().lower() in {"1", "true", "yes", "on"},
+        inference_device=inference_device,
+        inference_dtype=inference_dtype,
+        allow_tf32=allow_tf32,
     )

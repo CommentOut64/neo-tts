@@ -203,9 +203,16 @@ function buildTrackedJobSnapshot(
 
 function mergeTrackedJobSnapshot(job: TrackedRenderJob): TrackedRenderJob {
   const previousJob = currentRenderJob.value;
+  const previousSeq = Number(previousJob?.progress_seq ?? -1);
+  const incomingSeq = Number(job.progress_seq ?? previousSeq + 1);
+  // SSE 可能重连/乱序；只接受更新的权威快照。
+  if (previousJob && incomingSeq < previousSeq) {
+    return previousJob;
+  }
   return {
     ...(previousJob ?? {}),
     ...job,
+    stages: job.stages ?? previousJob?.stages,
     progress: Math.max(previousJob?.progress ?? 0, job.progress ?? 0),
     message: job.message || previousJob?.message || "",
   };
@@ -310,6 +317,19 @@ export function useRuntimeState() {
       checkpoint.remaining_segment_ids.length > 0
       ? { ...checkpoint }
       : null;
+  }
+
+  function clearPausedCheckpointState() {
+    pausedJobContext = null;
+    recoverableCheckpoint.value = null;
+    if (
+      currentRenderJob.value &&
+      (currentRenderJob.value.status === "paused" ||
+        currentRenderJob.value.status === "cancelled_partial")
+    ) {
+      currentRenderJob.value = null;
+      trackedJobId = null;
+    }
   }
 
   function resetSessionRuntime() {
@@ -421,9 +441,13 @@ export function useRuntimeState() {
         markRenderJobSseActivity();
         emitRenderJobEvent(type, payload, jobId);
         if (type === "job_state_changed") {
-          currentRenderJob.value = mergeTrackedJobSnapshot(
-            payload as RenderJob,
-          );
+          const snapshotJob = payload as RenderJobResponse;
+          const mergedJob = mergeTrackedJobSnapshot(snapshotJob);
+          currentRenderJob.value = mergedJob;
+          // 仅使用被序列号校验接受后的快照错误，避免乱序/陈旧快照覆盖最新错误。
+          if (mergedJob.runtime_error) {
+            lastRuntimeError.value = mergedJob.runtime_error;
+          }
           const committedPayload = extractCommittedRenderJobPayload(
             payload as Partial<RenderJobCommitMetadataShape>,
           );
@@ -636,9 +660,10 @@ export function useRuntimeState() {
       try {
         const job = await getRenderJob(jobId);
         if (trackedJobId !== jobId || trackedJobEpoch !== pollingEpoch) return;
-        currentRenderJob.value = mergeTrackedJobSnapshot(job);
-        if (job.runtime_error) {
-          lastRuntimeError.value = job.runtime_error;
+        const mergedJob = mergeTrackedJobSnapshot(job);
+        currentRenderJob.value = mergedJob;
+        if (mergedJob.runtime_error) {
+          lastRuntimeError.value = mergedJob.runtime_error;
         }
         emitRenderJobEvent("job_state_changed", job, jobId);
         const committedPayload = extractCommittedRenderJobPayload(
@@ -672,9 +697,10 @@ export function useRuntimeState() {
     const reconcileEpoch = trackedJobEpoch;
     const job = await getRenderJob(jobId);
     if (trackedJobId !== jobId || trackedJobEpoch !== reconcileEpoch) return null;
-    currentRenderJob.value = mergeTrackedJobSnapshot(job);
-    if (job.runtime_error) {
-      lastRuntimeError.value = job.runtime_error;
+    const mergedJob = mergeTrackedJobSnapshot(job);
+    currentRenderJob.value = mergedJob;
+    if (mergedJob.runtime_error) {
+      lastRuntimeError.value = mergedJob.runtime_error;
     }
     emitRenderJobEvent("job_state_changed", job, jobId);
 
@@ -745,7 +771,8 @@ export function useRuntimeState() {
         }
 
         const keepPausedContext = settledStatus === "paused";
-        if (isTerminalRenderStatus(settledStatus)) {
+        const keepFailureSnapshot = settledStatus === "failed";
+        if (isTerminalRenderStatus(settledStatus) && !keepFailureSnapshot) {
           currentRenderJob.value = null;
         }
         if (!keepPausedContext) {
@@ -919,7 +946,13 @@ export function useRuntimeState() {
     recoverableCheckpoint,
     isResumingCheckpoint,
     installRecoverableCheckpoint,
+    clearPausedCheckpointState,
     resetSessionRuntime,
+    dismissFailedJob: () => {
+      if (currentRenderJob.value?.status === "failed") {
+        currentRenderJob.value = null;
+      }
+    },
     lastRuntimeError,
     clearRuntimeError: () => {
       lastRuntimeError.value = null;

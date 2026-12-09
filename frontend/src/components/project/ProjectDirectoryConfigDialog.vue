@@ -3,7 +3,7 @@ import { ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import { Icon } from "@iconify/vue";
 import { openFolderDialog } from "@/api/system";
-import { extractReadableErrorMessage } from "@/components/project/projectLibraryViewModel";
+import { useErrorPresenter } from "@/composables/useErrorPresenter";
 import { useProjectController } from "@/composables/useProjectController";
 
 const props = defineProps<{
@@ -16,6 +16,7 @@ const emit = defineEmits<{
 }>();
 
 const controller = useProjectController();
+const { presentError } = useErrorPresenter();
 
 const defaultProjectsDirInput = ref("");
 const scanDirsInput = ref<string[]>([]);
@@ -42,7 +43,7 @@ async function hydrateForm() {
       scanDepthInput.value = config.scan_depth;
     }
   } catch (error) {
-    ElMessage.error(extractReadableErrorMessage(error));
+    presentError(error, { operation: "工程目录设置", surface: "toast" });
   } finally {
     isLoading.value = false;
   }
@@ -68,7 +69,7 @@ async function browseDefaultDir() {
       scanDirsInput.value = [selected, ...scanDirsInput.value].slice(0, 10);
     }
   } catch (error) {
-    ElMessage.error(extractReadableErrorMessage(error));
+    presentError(error, { operation: "工程目录设置", surface: "toast" });
   } finally {
     isBrowsing.value = false;
   }
@@ -86,7 +87,7 @@ async function addScanDir() {
     }
     scanDirsInput.value = [...scanDirsInput.value, selected];
   } catch (error) {
-    ElMessage.error(extractReadableErrorMessage(error));
+    presentError(error, { operation: "工程目录设置", surface: "toast" });
   } finally {
     isBrowsing.value = false;
   }
@@ -116,7 +117,7 @@ async function handleSave() {
     emit("saved");
     emit("update:visible", false);
   } catch (error) {
-    ElMessage.error(extractReadableErrorMessage(error));
+    presentError(error, { operation: "工程目录设置", surface: "toast" });
   } finally {
     isSaving.value = false;
   }

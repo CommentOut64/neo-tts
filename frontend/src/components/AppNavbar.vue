@@ -8,13 +8,13 @@ import { useRuntimeState } from '@/composables/useRuntimeState'
 import { useEditSession } from '@/composables/useEditSession'
 import { useWorkspaceDialogState } from '@/composables/useWorkspaceDialogState'
 import { isExportBlockedByRenderJob } from './workspace/sessionHandoff'
-import AboutDialog from './AboutDialog.vue'
+import SettingsDialog from './settings/SettingsDialog.vue'
 import ProjectDocumentPill from './project/ProjectDocumentPill.vue'
 import ProjectSaveSplitButton from './project/ProjectSaveSplitButton.vue'
+import { useSettingsDialog } from '@/composables/useSettingsDialog'
 
 defineProps<{
   status: ConnectionStatus
-  isProgressStreamConnected?: boolean
 }>()
 
 const route = useRoute()
@@ -23,14 +23,13 @@ const { isDark, toggleThemeWithTransition } = useTheme()
 const { currentRenderJob } = useRuntimeState()
 const { snapshot } = useEditSession()
 const { exportDialogVisible, openExportDialog, closeExportDialog } = useWorkspaceDialogState()
-
-const aboutDialogVisible = ref(false)
+const { settingsVisible, settingsInitialGroup, openSettings } = useSettingsDialog()
 
 const navItems = [
   { path: '/projects', label: '项目' },
   { path: '/text-input', label: '文本输入' },
   { path: '/workspace', label: '语音合成' },
-  { path: '/voices', label: '模型管理' },
+  { path: '/models', label: '模型库' },
 ]
 
 const canOpenExport = computed(() =>
@@ -99,7 +98,7 @@ watch(
   <nav class="app-navbar fixed top-0 left-0 right-0 z-50 h-14 border-b flex items-center pl-6 pr-3">
     <div 
       class="flex items-center gap-2 mr-8 cursor-pointer hover:opacity-80 transition-opacity select-none"
-      @click="aboutDialogVisible = true"
+      @click="openSettings('about')"
       title="关于"
     >
       <svg
@@ -145,21 +144,11 @@ watch(
       <div id="runtime-state-placeholder"></div>
       <div id="export-action-placeholder"></div>
 
-      <!-- 进度流状态 -->
-      <div v-if="isProgressStreamConnected !== undefined && route.path === '/studio'" class="flex items-center gap-1.5">
-        <span
-          class="w-1.5 h-1.5 rounded-full"
-          :class="isProgressStreamConnected ? 'bg-accent' : 'bg-muted-fg/40'"
-        />
-        <span class="text-xs text-muted-fg">
-          {{ isProgressStreamConnected ? '进度流在线' : '进度流离线' }}
-        </span>
-      </div>
-
       <!-- 设置图标按钮 -->
       <button
         class="w-8 h-8 flex items-center justify-center rounded-full transition-colors duration-200 text-muted-fg hover:text-foreground dark:hover:bg-secondary"
         aria-label="设置"
+        @click="openSettings('general')"
       >
         <Icon icon="uil:setting" width="20" height="20" aria-hidden="true" />
       </button>
@@ -200,8 +189,11 @@ watch(
       </div>
     </div>
 
-    <!-- 关于与自更新窗口 -->
-    <AboutDialog v-model:visible="aboutDialogVisible" />
+    <!-- 统一设置中心 -->
+    <SettingsDialog
+      v-model:visible="settingsVisible"
+      :initial-group="settingsInitialGroup"
+    />
   </nav>
 </template>
 

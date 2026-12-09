@@ -309,31 +309,6 @@ def test_observer_failure_cannot_prevent_mandatory_cleanup(runtime_env, operatio
     assert "completed" in result["cleanup"].values()
 
 
-def test_stream_diagnostics_follow_request_across_worker_thread_and_close(runtime_env):
-    from backend.app.inference.engine import _ModelHandleStream
-
-    runtime, spec, log_dir = runtime_env
-    released = []
-
-    def generate():
-        with runtime_checkpoint(None, RuntimePhase.ACOUSTIC, "acoustic.decode", "ACOUSTIC_FAILED"):
-            raise ValueError("stream inference failed")
-        yield np.ones(1)
-
-    state = RequestDiagnostics(Control(request_id="http-request"))
-    stream = _ModelHandleStream(generate(), SimpleNamespace(release_model_handle=released.append), "model-key", state)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(next, stream)
-        with pytest.raises(RuntimeFailure):
-            future.result()
-    stream.close()
-    assert released == ["model-key"]
-    result, = records(log_dir)
-    assert result["error"]["request_id"] == "http-request"
-    assert result["cleanup"]["application.model_handle_release"] == "completed"
-    assert result["cleanup"]["application.stream_close"] == "completed"
-
-
 @pytest.mark.parametrize("checkpoint", ["model.assemble", "model.load"])
 def test_success_observer_failure_releases_unreturned_lease(runtime_env, checkpoint):
     runtime, spec, log_dir = runtime_env

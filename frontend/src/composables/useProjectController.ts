@@ -10,16 +10,18 @@ import {
 import { confirmUnsavedProjectChanges } from "@/components/project/unsavedChangesGuard";
 import { isRenderJobBlockingProjectSwitch } from "@/components/workspace/sessionHandoff";
 import { useEditSession } from "@/composables/useEditSession";
+import { useAppSettings } from "@/composables/useAppSettings";
 import { useInputDraft } from "@/composables/useInputDraft";
+import { useGlobalInitConfig } from "@/composables/useGlobalInitConfig";
 import { useParameterPanel } from "@/composables/useParameterPanel";
 import { useProjectLifecycle } from "@/composables/useProjectLifecycle";
 import { useRuntimeState } from "@/composables/useRuntimeState";
 import { useWorkspaceDraftPersistence } from "@/composables/useWorkspaceDraftPersistence";
 import { registerWorkspaceExitHandlers, useWorkspaceExitBridge } from "@/composables/useWorkspaceExitBridge";
-import { useWorkspaceLightEdit } from "@/composables/useWorkspaceLightEdit";
-import { useWorkspaceReorderDraft } from "@/composables/useWorkspaceReorderDraft";
+import { useWorkspaceEditor } from "@/composables/useWorkspaceEditor";
+import { buildSegmentDisplayText } from "@/utils/segmentTextDisplay";
 import {
-  buildSuggestedProjectFilename,
+  buildSuggestedProjectFilenameAsync,
   chooseLegacySessionFile,
   chooseNeoProjectFile,
   chooseNeoProjectSavePath,
@@ -68,9 +70,7 @@ let lifecycleInstance: ReturnType<typeof useProjectLifecycle> | null = null;
 function buildFallbackProjectPayload(): ProjectPayload {
   const editSession = useEditSession();
   const inputDraft = useInputDraft();
-  const parameterPanel = useParameterPanel();
-  const lightEdit = useWorkspaceLightEdit();
-  const reorderDraft = useWorkspaceReorderDraft();
+  const editor = useWorkspaceEditor();
   const workspaceDraftPersistence = useWorkspaceDraftPersistence();
 
   const snapshot = editSession.snapshot.value;
@@ -148,9 +148,9 @@ function buildFallbackProjectPayload(): ProjectPayload {
     documentId,
     baseSnapshotId: snapshotId,
     inputRevision: inputDraft.draftRevision.value,
-    parameterPatch: parameterPanel.draftPatch.value as Record<string, unknown>,
-    stagedOrder: reorderDraft.stagedOrder.value,
-    segmentTextDrafts: lightEdit.exportSegmentTextDrafts(),
+    parameterPatch: {},
+    stagedOrder: null,
+    segmentDiff: editor.baseline.value?.documentId === documentId ? editor.exportDraftDiff() : null,
     inputDraft: {
       text: inputDraft.text.value,
       draftRevision: inputDraft.draftRevision.value,
@@ -198,13 +198,7 @@ function buildFallbackProjectPayload(): ProjectPayload {
           segment_id: segment.segment_id,
           position,
           group_id: segment.group_id,
-          text: {
-            stem: segment.stem,
-            terminal_raw: segment.terminal_raw ?? "",
-            terminal_closer_suffix: segment.terminal_closer_suffix ?? "",
-            terminal_source: segment.terminal_source ?? "synthetic",
-            text_language: segment.text_language,
-          },
+          text: segment.text ?? buildSegmentDisplayText(segment),
           binding:
             voiceBindings.find(
               (binding) => binding.voice_binding_id === segment.voice_binding_id,
@@ -249,9 +243,8 @@ function buildFallbackProjectPayload(): ProjectPayload {
 
 function clearLocalDraftsFallback() {
   useWorkspaceDraftPersistence().clearAllSnapshots();
-  useWorkspaceLightEdit().clearAll();
   useParameterPanel().discardDraft();
-  useWorkspaceReorderDraft().clearDraft();
+  useWorkspaceEditor().reset();
   useInputDraft().setText("");
 }
 
@@ -325,6 +318,7 @@ export function resetProjectControllerForTests(): void {
 export function useProjectController() {
   const lifecycle = ensureLifecycle();
   const runtimeState = useRuntimeState();
+  const appSettings = useAppSettings();
 
   const renderJobActive = computed(() =>
     isRenderJobBlockingProjectSwitch(runtimeState.currentRenderJob.value),
@@ -511,6 +505,7 @@ export function useProjectController() {
     }
     resetLocalSession();
     clearLocalDrafts();
+    await useGlobalInitConfig().applyNewProjectDefaults();
     pendingRestoreProject.value = null;
     ElMessage.success("已创建新项目工作区");
     return true;
@@ -623,10 +618,12 @@ export function useProjectController() {
     if (!target) {
       const initialDir =
         extractDirectoryFromPath(currentTarget) ?? defaultProjectsDir.value ?? undefined;
-      const suggestedName = buildSuggestedProjectFilename({
+      const suggestedName = await buildSuggestedProjectFilenameAsync({
         targetPath: target ?? null,
+        targetDir: initialDir ?? null,
         text: resolveSuggestedProjectSourceText(),
         isSaveAs: false,
+        rule: appSettings.preferences.value?.project_naming,
       });
       const chosen = await runProjectPathDialog(() =>
         chooseNeoProjectSavePath(initialDir, suggestedName),
@@ -646,18 +643,24 @@ export function useProjectController() {
   }
 
   async function handleSaveProjectAs(): Promise<boolean> {
+    const startingProjectId = lifecycle.projectId.value;
     const currentTarget = lifecycle.targetPath.value;
     const initialDir =
       extractDirectoryFromPath(currentTarget) ?? defaultProjectsDir.value ?? undefined;
-    const suggestedName = buildSuggestedProjectFilename({
+    const suggestedName = await buildSuggestedProjectFilenameAsync({
       targetPath: currentTarget,
+      targetDir: initialDir ?? null,
       text: resolveSuggestedProjectSourceText(),
       isSaveAs: Boolean(currentTarget),
+      rule: appSettings.preferences.value?.project_naming,
     });
+    if (lifecycle.projectId.value !== startingProjectId) {
+      return false;
+    }
     const path = await runProjectPathDialog(() =>
       chooseNeoProjectSavePath(initialDir, suggestedName),
     );
-    if (!path) {
+    if (!path || lifecycle.projectId.value !== startingProjectId) {
       return false;
     }
     const response = await lifecycle.saveAs(path, undefined, { bindTarget: true });

@@ -11,32 +11,13 @@ function readWorkspaceComponentSource(relativePath: string) {
 }
 
 describe("workspace playback consumer wiring", () => {
-  it("SegmentListDisplay 应改为消费 currentCursor，而不是旧 currentSegmentId", () => {
+  it("WorkspaceListEditor 应消费 currentCursor 而不是旧 currentSegmentId", () => {
     const source = readWorkspaceComponentSource(
-      "../src/components/workspace/SegmentListDisplay.vue",
+      "../src/components/workspace/WorkspaceListEditor.vue",
     );
 
     expect(source).toContain("currentCursor");
     expect(source).not.toContain("currentSegmentId");
-  });
-
-  it("SegmentListDisplay 应接入 workspace 自动播放状态，关闭时不再单击即播", () => {
-    const source = readWorkspaceComponentSource(
-      "../src/components/workspace/SegmentListDisplay.vue",
-    );
-
-    expect(source).toContain("useWorkspaceAutoplay");
-    expect(source).toContain("if (!workspaceAutoplay.isAutoPlayEnabled.value)");
-  });
-
-  it("SegmentListDisplay 渲染 dirty draft 时必须把语言元数据传给 structured terminal helper", () => {
-    const source = readWorkspaceComponentSource(
-      "../src/components/workspace/SegmentListDisplay.vue",
-    );
-
-    expect(source).toContain("buildWorkspaceSegmentDisplayTextFromDraft({");
-    expect(source).toContain("detectedLanguage: sessionSegment?.detected_language ?? null");
-    expect(source).toContain("textLanguage: sessionSegment?.text_language ?? null");
   });
 
   it("TransportControlBar 应接入 playbackCursorError 以禁用错误态播放", () => {
@@ -53,10 +34,9 @@ describe("workspace playback consumer wiring", () => {
       "../src/components/workspace/TransportControlBar.vue",
     );
 
-    expect(source).toContain("useWorkspaceAutoplay");
-    expect(source).toContain("useSegmentSelection");
-    expect(source).toContain("segmentSelection.primarySelectedSegmentId.value");
-    expect(source).toContain("seekToSegment(primarySelectedSegmentId)");
+    expect(source).toContain("useWorkspaceEditor");
+    expect(source).toContain("!editor.autoPlayEnabled.value");
+    expect(source).toContain("seekToSegment(primaryServerId)");
   });
 
   it("WorkspaceEditorHost 应显示自动播放按钮并接入共享状态", () => {
@@ -64,9 +44,9 @@ describe("workspace playback consumer wiring", () => {
       "../src/components/workspace/WorkspaceEditorHost.vue",
     );
 
-    expect(source).toContain("useWorkspaceAutoplay");
+    expect(source).toContain("useWorkspaceEditor");
     expect(source).toContain("自动播放");
-    expect(source).toContain(":aria-pressed=\"isAutoPlayEnabled\"");
+    expect(source).toContain(':aria-pressed="isAutoPlayEnabled"');
   });
 
   it("WaveformStrip 应接入 playbackCursorError 以禁用错误态拖拽", () => {
@@ -76,5 +56,17 @@ describe("workspace playback consumer wiring", () => {
 
     expect(source).toContain("playbackCursorError");
     expect(source).toContain("if (playbackCursorError.value) return null");
+  });
+
+  it("WorkspaceView 在渲染失败时保持 TransportControlBar 可用且允许关闭失败条", () => {
+    const workspaceSource = readWorkspaceComponentSource("../src/views/WorkspaceView.vue");
+    const progressBarSource = readWorkspaceComponentSource(
+      "../src/components/workspace/RenderJobProgressBar.vue",
+    );
+
+    expect(workspaceSource).toContain("currentRenderJob?.status === 'failed'");
+    expect(workspaceSource).toContain("!['completed', 'cancelled_partial', 'failed'].includes(currentRenderJob.status)");
+    expect(progressBarSource).toContain("dismissFailedJob");
+    expect(progressBarSource).toContain("v-else-if=\"view.mode === 'failed'\"");
   });
 });

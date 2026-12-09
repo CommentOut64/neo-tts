@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import datetime, timezone
 import threading
+from threading import RLock
 import time
 import wave
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 from uuid import uuid4
 
 import numpy as np
@@ -30,6 +32,7 @@ from backend.app.inference.editable_types import (
     ResolvedRenderContext,
     ResolvedVoiceBinding,
     SegmentRenderAssetPayload,
+    TextFrontendArtifact,
     build_boundary_asset_id,
 )
 from backend.app.inference.types import InferenceCancelledError
@@ -42,6 +45,8 @@ from backend.app.repositories.edit_session_repository import EditSessionReposito
 from backend.app.schemas.edit_session import (
     ActiveDocumentState,
     AppendSegmentsRequest,
+    ApplyChangesRequest,
+    ApplyChangesResponse,
     CheckpointState,
     ConfigurationCommitResponse,
     CompositionResponse,
@@ -58,6 +63,7 @@ from backend.app.schemas.edit_session import (
     PreviewRequest,
     PreviewResponse,
     ReorderSegmentsRequest,
+    RenderJobPhase,
     RenderProfile,
     RenderProfilePatchRequest,
     RenderProfileListResponse,
@@ -88,12 +94,12 @@ from backend.app.services.edit_asset_store import EditAssetStore
 from backend.app.services.audio_delivery_service import AudioDeliveryService
 from backend.app.services.edit_session_runtime import EditSessionRuntime
 from backend.app.services.edit_session_service import EditSessionService
-from backend.app.services.inference_runtime import InferenceRuntimeController
 from backend.app.services.playback_map_service import PlaybackMapService
 from backend.app.services.render_planner import RenderPlanner, TargetedRenderPlan
 from backend.app.services.render_job_progress_policy import (
     PREPARE_END_PROGRESS,
     PREPARE_START_PROGRESS,
+    build_inference_progress,
     build_prepare_progress,
     build_prepare_progress_from_local,
     build_render_segment_progress,
@@ -158,10 +164,9 @@ class RenderPlan:
     change_reason: str | None = None
     skip_render: bool = False
     skip_compose: bool = False
+    history_label: str = "编辑更新"
     emitted_block_ids: set[str] = field(default_factory=set)
     changed_block_asset_ids: set[str] = field(default_factory=set)
-    inference_task_id: str | None = None
-    inference_total_segments: int = 0
 
 
 @dataclass(frozen=True)
@@ -178,6 +183,7 @@ class QueuedEditJob:
     change_reason: str | None = None
     skip_render: bool = False
     skip_compose: bool = False
+    history_label: str = "编辑更新"
 
 
 class RenderJobService:
@@ -187,7 +193,6 @@ class RenderJobService:
         repository: EditSessionRepository,
         asset_store: EditAssetStore,
         runtime: EditSessionRuntime,
-        inference_runtime: InferenceRuntimeController | None = None,
         session_service: EditSessionService,
         gateway: EditableInferenceGateway,
         block_planner: BlockPlanner | None = None,
@@ -209,11 +214,11 @@ class RenderJobService:
         capability_provider: Callable[[], dict[str, bool]] | None = None,
         run_jobs_in_background: bool = True,
         preview_ttl_seconds: int = 600,
+        text_frontend_cache_max_bytes: int = 128 * 1024 * 1024,
     ) -> None:
         self._repository = repository
         self._asset_store = asset_store
         self._runtime = runtime
-        self._inference_runtime = inference_runtime
         self._session_service = session_service
         self._gateway = gateway
         self._block_planner = block_planner or BlockPlanner()
@@ -250,6 +255,13 @@ class RenderJobService:
         self._preview_ttl_seconds = preview_ttl_seconds
         self._queued_requests: dict[str, InitializeEditSessionRequest] = {}
         self._queued_edit_jobs: dict[str, QueuedEditJob] = {}
+        # Process-local CPU text-frontend cache. Key includes model/processing revision
+        # so a model switch can never reuse stale G2P/BERT output.
+        self._text_frontend_cache: OrderedDict[tuple[Any, ...], TextFrontendArtifact] = OrderedDict()
+        self._text_frontend_cache_sizes: dict[tuple[Any, ...], int] = {}
+        self._text_frontend_cache_bytes: int = 0
+        self._text_frontend_cache_max_bytes: int = max(0, int(text_frontend_cache_max_bytes))
+        self._text_frontend_cache_lock = RLock()
 
     def _assert_can_commit_configuration(self) -> None:
         if self._capability_provider is not None and not self._capability_provider().get("edit", True):
@@ -307,7 +319,17 @@ class RenderJobService:
         if self._run_jobs_in_background:
             worker = threading.Thread(target=self.run_initialize_job, args=(job.job_id,), daemon=True)
             worker.start()
-        return RenderJobAcceptedResponse(job=self.get_job(job.job_id) or job)
+        # 返回受理瞬间的 preparing/model 快照，而不是后台线程已经跑到的参考阶段；
+        # 让前端先稳定显示“模型加载中...”，再由后续 SSE 推进阶段。
+        accepted_job = job.model_copy(
+            deep=True,
+            update={
+                "status": "preparing" if job.status == "queued" else job.status,
+                "phase": "queued",
+                "current_stage": "model",
+            },
+        )
+        return RenderJobAcceptedResponse(job=accepted_job)
 
     def create_insert_segment_job(self, body: CreateSegmentRequest) -> RenderJobAcceptedResponse:
         before_snapshot = self._session_service.get_head_snapshot()
@@ -746,6 +768,481 @@ class RenderJobService:
             impact=TargetedRenderPlan(),
             skip_render=True,
             skip_compose=True,
+            history_label="恢复基线",
+        )
+
+    def undo(self):
+        return self._step_history(direction="undo")
+
+    def redo(self):
+        return self._step_history(direction="redo")
+
+    def _step_history(self, *, direction: str):
+        with self._runtime.lifecycle_lock:
+            self._assert_can_commit_configuration()
+            try:
+                self._runtime.assert_can_start()
+            except RuntimeError as exc:
+                raise ActiveRenderJobConflictError(str(exc)) from exc
+
+            active_session = self._session_service.require_active_session()
+            if direction == "undo":
+                entry = self._repository.resolve_undo_entry(
+                    active_session.document_id,
+                    active_session.history_cursor,
+                )
+                if entry is None:
+                    raise SnapshotStateError("Nothing to undo.")
+            else:
+                entry = self._repository.resolve_redo_entry(
+                    active_session.document_id,
+                    active_session.history_cursor,
+                )
+                if entry is None:
+                    raise SnapshotStateError("Nothing to redo.")
+
+            target_snapshot = self._repository.get_snapshot(entry.snapshot_id)
+            if target_snapshot is None:
+                raise EditSessionNotFoundError(f"History snapshot '{entry.snapshot_id}' not found.")
+
+            with self._repository.transaction():
+                self._checkpoint_service.clear_document_checkpoint(active_session.document_id)
+                self._repository.upsert_active_session(
+                    active_session.model_copy(
+                        update={
+                            "session_status": "ready",
+                            "head_snapshot_id": target_snapshot.snapshot_id,
+                            "history_cursor": entry.seq,
+                            "active_job_id": None,
+                            "updated_at": datetime.now(timezone.utc),
+                        }
+                    )
+                )
+            return self._session_service.get_snapshot()
+
+    def apply_changes(self, request: ApplyChangesRequest) -> ApplyChangesResponse:
+        with self._runtime.lifecycle_lock:
+            return self._apply_changes_locked(request)
+
+    def _apply_changes_locked(self, request: ApplyChangesRequest) -> ApplyChangesResponse:
+        self._assert_can_commit_configuration()
+        try:
+            self._runtime.assert_can_start()
+        except RuntimeError as exc:
+            raise ActiveRenderJobConflictError(str(exc)) from exc
+
+        active_session = self._session_service.require_active_session()
+        before_snapshot = self._session_service.get_head_snapshot()
+        self._assert_document_version_matches(
+            expected_version=request.base_document_version,
+            actual_version=before_snapshot.document_version,
+        )
+
+        working = before_snapshot.model_copy(
+            deep=True,
+            update={
+                "snapshot_id": f"head-{uuid4().hex}",
+                "snapshot_kind": "head",
+                "document_version": before_snapshot.document_version + 1,
+                "block_ids": [],
+                "composition_manifest_id": None,
+                "playback_map_version": None,
+            },
+        )
+
+        id_mapping: dict[str, str] = {}
+        dirty_text_or_new_ids: set[str] = set()
+        modified_existing_ids: set[str] = set()
+        delete_happened = False
+        has_any_mutation = bool(
+            request.default_config_patch is not None
+            or request.apply_default_to_all
+            or request.segment_ops
+            or request.ordered_ids is not None
+            or request.edge_patches
+        )
+
+        # 1. 项目默认配置与可选“应用到全部段”
+        if request.default_config_patch is not None:
+            if request.default_config_patch.render_profile is not None:
+                prepared_patch = self._prepare_render_profile_patch(request.default_config_patch.render_profile)
+                working = self._segment_group_service.update_session_render_profile(
+                    prepared_patch,
+                    snapshot=working,
+                )
+            if request.default_config_patch.voice_binding is not None:
+                working = self._segment_group_service.update_session_voice_binding(
+                    request.default_config_patch.voice_binding,
+                    snapshot=working,
+                )
+
+        if request.apply_default_to_all:
+            working.segments = [
+                segment.model_copy(
+                    deep=True,
+                    update={
+                        "render_profile_id": None,
+                        "voice_binding_id": None,
+                    },
+                )
+                for segment in working.segments
+            ]
+
+        # 2. 确定性段操作顺序：delete -> insert -> update
+        delete_ops = [op for op in request.segment_ops if op.op == "delete"]
+        insert_ops = [op for op in request.segment_ops if op.op == "insert"]
+        update_ops = [op for op in request.segment_ops if op.op == "update"]
+
+        for op in delete_ops:
+            target_id = op.segment_id
+            next_segments = [item for item in working.segments if item.segment_id != target_id]
+            if len(next_segments) == len(working.segments):
+                raise EditSessionNotFoundError(f"Segment '{target_id}' not found.")
+            working.segments = next_segments
+            delete_happened = True
+
+        default_lang = (
+            active_session.initialize_request.text_language
+            if active_session.initialize_request is not None
+            else "auto"
+        )
+        for op in insert_ops:
+            assert op.local_id is not None and op.text is not None
+            if op.local_id in id_mapping:
+                raise ValueError(f"Duplicate local_id '{op.local_id}' in apply-changes.")
+            insert_index = 0
+            if op.after_id is not None:
+                anchor_id = id_mapping.get(op.after_id, op.after_id)
+                insert_index = next(
+                    (idx + 1 for idx, item in enumerate(working.segments) if item.segment_id == anchor_id),
+                    -1,
+                )
+                if insert_index < 0:
+                    raise EditSessionNotFoundError(f"Segment '{op.after_id}' not found.")
+
+            seg_lang = op.text_language or default_lang
+            standardized = standardize_segment_text(op.text, seg_lang)
+            profile_id: str | None = None
+            binding_id: str | None = None
+            if op.render_profile is not None:
+                prepared_patch = self._prepare_render_profile_patch(op.render_profile)
+                working, created_profile = self._segment_group_service.create_render_profile(
+                    snapshot=working,
+                    scope="segment",
+                    patch=prepared_patch,
+                    base_profile_id=working.default_render_profile_id,
+                )
+                profile_id = created_profile.render_profile_id
+            if op.binding is not None:
+                working, created_binding = self._segment_group_service.create_voice_binding(
+                    snapshot=working,
+                    scope="segment",
+                    patch=op.binding,
+                    base_binding_id=working.default_voice_binding_id,
+                )
+                binding_id = created_binding.voice_binding_id
+
+            new_segment = self._segment_service._build_editable_segment(
+                document_id=working.document_id,
+                text_language=seg_lang,
+                standardized=standardized,
+                render_profile_id=profile_id,
+                voice_binding_id=binding_id,
+            )
+            working.segments.insert(insert_index, new_segment)
+            id_mapping[op.local_id] = new_segment.segment_id
+            dirty_text_or_new_ids.add(new_segment.segment_id)
+
+        if not working.segments:
+            raise ValueError("Document must retain at least one segment.")
+
+        for op in update_ops:
+            assert op.segment_id is not None
+            target_id = id_mapping.get(op.segment_id, op.segment_id)
+            target_index = next(
+                (idx for idx, item in enumerate(working.segments) if item.segment_id == target_id),
+                None,
+            )
+            if target_index is None:
+                raise EditSessionNotFoundError(f"Segment '{op.segment_id}' not found.")
+
+            current_seg = working.segments[target_index]
+            updated_seg = current_seg.model_copy(deep=True)
+            if op.text is not None or op.text_language is not None:
+                next_lang = op.text_language or current_seg.text_language
+                next_text = op.text if op.text is not None else current_seg.text
+                standardized = standardize_segment_text(next_text, next_lang)
+                if any(
+                    (
+                        standardized.text != current_seg.text,
+                        next_lang != current_seg.text_language,
+                        standardized.detected_language != current_seg.detected_language,
+                        standardized.inference_exclusion_reason != current_seg.inference_exclusion_reason,
+                        standardized.risk_flags != current_seg.risk_flags,
+                    )
+                ):
+                    updated_seg.text = standardized.text
+                    updated_seg.text_language = next_lang
+                    updated_seg.detected_language = standardized.detected_language
+                    updated_seg.inference_exclusion_reason = standardized.inference_exclusion_reason
+                    updated_seg.risk_flags = standardized.risk_flags
+                    dirty_text_or_new_ids.add(target_id)
+                    modified_existing_ids.add(target_id)
+
+            if op.clear_render_profile_override:
+                updated_seg.render_profile_id = None
+            elif op.render_profile is not None:
+                prepared_patch = self._prepare_render_profile_patch(op.render_profile)
+                working, created_profile = self._segment_group_service.create_render_profile(
+                    snapshot=working,
+                    scope="segment",
+                    patch=prepared_patch,
+                    base_profile_id=self._resolve_segment_assigned_render_profile_id(working, target_id),
+                )
+                updated_seg.render_profile_id = created_profile.render_profile_id
+
+            if op.clear_binding_override:
+                updated_seg.voice_binding_id = None
+            elif op.binding is not None:
+                working, created_binding = self._segment_group_service.create_voice_binding(
+                    snapshot=working,
+                    scope="segment",
+                    patch=op.binding,
+                    base_binding_id=self._resolve_segment_assigned_voice_binding_id(working, target_id),
+                )
+                updated_seg.voice_binding_id = created_binding.voice_binding_id
+
+            working.segments[target_index] = updated_seg
+
+        # 3. 重排
+        order_changed = False
+        if request.ordered_ids is not None:
+            mapped_order = [id_mapping.get(item, item) for item in request.ordered_ids]
+            if len(set(mapped_order)) != len(mapped_order):
+                raise ValueError("ordered_ids must be unique.")
+            segment_by_id = {segment.segment_id: segment for segment in working.segments}
+            if len(mapped_order) != len(segment_by_id) or set(mapped_order) != set(segment_by_id):
+                raise ValueError("ordered_ids must match surviving segments exactly.")
+            if [segment.segment_id for segment in working.segments] != mapped_order:
+                order_changed = True
+                working.segments = [segment_by_id[segment_id] for segment_id in mapped_order]
+
+        working.segments = self._segment_service._normalize_segment_order(working.segments)
+
+        # 4. 重建邻接边并应用 edge_patches
+        before_pairs = {(edge.left_segment_id, edge.right_segment_id) for edge in before_snapshot.edges}
+        working.edges = self._edge_service.rebuild_neighbor_edges(
+            working.segments,
+            existing_edges=before_snapshot.edges,
+            default_pause_duration_seconds=self._segment_service._default_pause_duration_seconds(),
+            default_boundary_strategy="crossfade_only" if order_changed else "latent_overlap_then_equal_power_crossfade",
+            lock_new_boundary_strategy=order_changed,
+        )
+        new_neighbor_edge_ids = {
+            edge.edge_id
+            for edge in working.edges
+            if (edge.left_segment_id, edge.right_segment_id) not in before_pairs
+        }
+        changed_edge_ids: set[str] = set()
+        pause_changed = False
+        edge_index_by_pair = {
+            (edge.left_segment_id, edge.right_segment_id): idx
+            for idx, edge in enumerate(working.edges)
+        }
+        for edge_patch in request.edge_patches:
+            left_id = id_mapping.get(edge_patch.left_id, edge_patch.left_id)
+            right_id = id_mapping.get(edge_patch.right_id, edge_patch.right_id)
+            edge_idx = edge_index_by_pair.get((left_id, right_id))
+            if edge_idx is None:
+                raise EditSessionNotFoundError(
+                    f"Edge between '{edge_patch.left_id}' and '{edge_patch.right_id}' not found."
+                )
+            current_edge = working.edges[edge_idx]
+            next_edge = current_edge.model_copy(deep=True)
+            if (
+                edge_patch.pause_duration_seconds is not None
+                and edge_patch.pause_duration_seconds != current_edge.pause_duration_seconds
+            ):
+                next_edge.pause_duration_seconds = edge_patch.pause_duration_seconds
+                pause_changed = True
+            if edge_patch.boundary_strategy is not None:
+                if (
+                    current_edge.boundary_strategy_locked
+                    and edge_patch.boundary_strategy != current_edge.boundary_strategy
+                ):
+                    raise ValueError("该拼接边界策略已锁定，暂不支持修改。")
+                if edge_patch.boundary_strategy != current_edge.boundary_strategy:
+                    next_edge.boundary_strategy = edge_patch.boundary_strategy
+                    next_edge.edge_version = current_edge.edge_version + 1
+                    changed_edge_ids.add(next_edge.edge_id)
+            working.edges[edge_idx] = next_edge
+
+        # 5. 计算配置指纹变更导致的受影响段
+        config_changed_ids = self._collect_changed_segment_ids(
+            before_snapshot=before_snapshot,
+            after_snapshot=working,
+        )
+        inserted_ids_set = set(id_mapping.values())
+        dirty_all_ids = dirty_text_or_new_ids | config_changed_ids
+        existing_bump_ids = (dirty_all_ids - inserted_ids_set) | modified_existing_ids
+
+        if request.target_segment_ids:
+            surviving_ids = {segment.segment_id for segment in working.segments}
+            explicit_targets: set[str] = set()
+            for raw_id in request.target_segment_ids:
+                mapped_id = id_mapping.get(raw_id, raw_id)
+                if mapped_id not in surviving_ids:
+                    raise EditSessionNotFoundError(f"Segment '{raw_id}' not found.")
+                explicit_targets.add(mapped_id)
+            dirty_all_ids |= explicit_targets
+            existing_bump_ids |= explicit_targets - inserted_ids_set
+
+        if existing_bump_ids:
+            working = self._mark_segments_for_rerender(
+                snapshot=working,
+                segment_ids=existing_bump_ids,
+            )
+
+        working.segment_ids = [segment.segment_id for segment in working.segments]
+        working.edge_ids = [edge.edge_id for edge in working.edges]
+
+        history_label = request.history_label or "批编辑更新"
+
+        # 6. 非触发渲染分支：直接单事务保存草稿态快照并记入历史
+        if not request.trigger_render:
+            if not has_any_mutation:
+                summary = self._repository.get_history_summary(
+                    active_session.document_id,
+                    active_session.history_cursor,
+                )
+                return ApplyChangesResponse(
+                    document_version=before_snapshot.document_version,
+                    id_mapping=id_mapping,
+                    job=None,
+                    snapshot=self._session_service.get_snapshot(),
+                    history=summary,
+                )
+            if working.timeline_manifest_id is not None:
+                current_timeline = self._asset_store.load_timeline_manifest(working.timeline_manifest_id)
+                next_timeline = self._session_service._build_committed_timeline_manifest(  # noqa: SLF001
+                    current_timeline=current_timeline,
+                    snapshot=working,
+                    document_version=working.document_version,
+                )
+                self._asset_store.write_formal_json_atomic(
+                    f"timelines/{next_timeline.timeline_manifest_id}/manifest.json",
+                    next_timeline.model_dump(mode="json"),
+                )
+                working = working.model_copy(
+                    deep=True,
+                    update={
+                        "timeline_manifest_id": next_timeline.timeline_manifest_id,
+                        "block_ids": [entry.block_asset_id for entry in next_timeline.block_entries],
+                        "playback_map_version": working.document_version,
+                    },
+                )
+            with self._repository.transaction():
+                self._repository.save_snapshot(working)
+                self._checkpoint_service.clear_document_checkpoint(active_session.document_id)
+                history_cursor, summary = self._repository.push_history_entry(
+                    active_session.document_id,
+                    working.snapshot_id,
+                    history_label,
+                    current_cursor=active_session.history_cursor,
+                )
+                self._repository.upsert_active_session(
+                    active_session.model_copy(
+                        update={
+                            "session_status": "ready",
+                            "head_snapshot_id": working.snapshot_id,
+                            "history_cursor": history_cursor,
+                            "active_job_id": None,
+                            "updated_at": datetime.now(timezone.utc),
+                        }
+                    )
+                )
+            return ApplyChangesResponse(
+                document_version=working.document_version,
+                id_mapping=id_mapping,
+                job=None,
+                snapshot=self._session_service.get_snapshot(),
+                history=summary,
+            )
+
+        # 7. 触发渲染分支：合并所有 pending/未产出段与受影响边并原子入队渲染
+        pending_segment_ids = {
+            segment.segment_id
+            for segment in working.segments
+            if segment.render_status != "ready" or not segment.render_asset_id
+        }
+        render_target_ids = dirty_all_ids | pending_segment_ids
+        touching_edges = {
+            edge.edge_id
+            for edge in working.edges
+            if edge.left_segment_id in render_target_ids or edge.right_segment_id in render_target_ids
+        }
+        target_edge_ids = touching_edges | changed_edge_ids | new_neighbor_edge_ids
+
+        if not render_target_ids and not target_edge_ids and not pause_changed and not order_changed and not delete_happened:
+            summary = self._repository.get_history_summary(
+                active_session.document_id,
+                active_session.history_cursor,
+            )
+            return ApplyChangesResponse(
+                document_version=before_snapshot.document_version,
+                id_mapping=id_mapping,
+                job=None,
+                snapshot=self._session_service.get_snapshot(),
+                history=summary,
+            )
+
+        compose_only = len(render_target_ids) == 0 and len(target_edge_ids) == 0
+        affected_for_blocks = render_target_ids | {
+            seg_id
+            for edge in working.edges
+            if edge.edge_id in target_edge_ids or pause_changed
+            for seg_id in (edge.left_segment_id, edge.right_segment_id)
+        }
+        if delete_happened or order_changed or not affected_for_blocks:
+            affected_for_blocks = {segment.segment_id for segment in working.segments}
+
+        impact = self._render_planner.for_snapshot_change(
+            before_snapshot=before_snapshot,
+            after_snapshot=working,
+            changed_segment_ids=render_target_ids,
+            change_reason="apply_changes",
+            compose_only=compose_only,
+            target_edge_ids=target_edge_ids,
+        )
+        impact = TargetedRenderPlan(
+            target_segment_ids=impact.target_segment_ids,
+            target_edge_ids=impact.target_edge_ids,
+            target_block_ids=self._render_planner._collect_block_ids(working, affected_for_blocks),
+            compose_only=compose_only,
+            earliest_changed_order_key=min(
+                (segment.order_key for segment in working.segments if segment.segment_id in affected_for_blocks),
+                default=1,
+            ),
+            timeline_reflow_required=True,
+            change_reason="apply_changes",
+        )
+        accepted = self._enqueue_edit_job_locked(
+            job_kind="apply_changes",
+            message="已创建批变更渲染作业。",
+            snapshot=working,
+            impact=impact,
+            history_label=history_label,
+        )
+        summary = self._repository.get_history_summary(
+            active_session.document_id,
+            active_session.history_cursor,
+        )
+        return ApplyChangesResponse(
+            document_version=working.document_version,
+            id_mapping=id_mapping,
+            job=accepted.job,
+            snapshot=None,
+            history=summary,
         )
 
     def commit_update_edge(self, edge_id: str, patch: UpdateEdgeRequest) -> ConfigurationCommitResponse:
@@ -939,23 +1436,28 @@ class RenderJobService:
             job_kind="initialize",
             document_id=job.document_id,
             request=request,
+            history_label="初始化生成",
         )
         try:
             self._run_transaction(plan)
             completed_job = self._runtime.get_job(job_id)
             if completed_job is not None and completed_job.status != "completed":
-                self._runtime.update_job(
+                self._publish_terminal_job_state(
                     job_id,
                     status="completed",
+                    phase="completed",
+                    progress_mode="determinate",
                     progress=1.0,
                     message="初始化渲染完成。",
                     result_document_version=1,
+                    completed_segments=len(plan.segments),
+                    total_segments=len(plan.segments),
+                    current_segment_id=None,
                     current_segment_index=len(plan.segments),
                     total_segment_count=len(plan.segments),
                     current_block_index=len(plan.blocks),
                     total_block_count=len(plan.blocks),
                 )
-                self._persist_runtime_job(job_id)
         except _PartialRenderCommitted:
             self._persist_runtime_job(job_id)
         except (_CancelledJobError, InferenceCancelledError) as exc:
@@ -1020,23 +1522,30 @@ class RenderJobService:
             change_reason=queued_job.change_reason,
             skip_render=queued_job.skip_render,
             skip_compose=queued_job.skip_compose,
+            history_label=queued_job.history_label,
         )
         try:
             self._run_transaction(plan)
             completed_job = self._runtime.get_job(job_id)
             if completed_job is not None and completed_job.status != "completed":
-                self._runtime.update_job(
+                completed_count = self._edit_inference_target_count(plan)
+                self._publish_terminal_job_state(
                     job_id,
                     status="completed",
+                    phase="completed",
+                    progress_mode="determinate",
                     progress=1.0,
                     message="编辑作业已完成。",
                     result_document_version=plan.document_version,
-                    current_segment_index=len(plan.target_segment_ids) or len(plan.segments),
-                    total_segment_count=len(plan.target_segment_ids) or len(plan.segments),
+                    completed_segments=completed_count,
+                    total_segments=completed_count,
+                    current_segment_id=None,
+                    current_segment_index=completed_count,
+                    total_segment_count=completed_count,
+                    document_segment_count=len(plan.segments),
                     current_block_index=len(plan.blocks),
                     total_block_count=len(plan.blocks),
                 )
-                self._persist_runtime_job(job_id)
         except _PartialRenderCommitted:
             self._persist_runtime_job(job_id)
         except (_CancelledJobError, InferenceCancelledError) as exc:
@@ -1442,12 +1951,195 @@ class RenderJobService:
         self._compose(plan)
         self._commit_edit(plan)
 
-    def _prepare(self, plan: RenderPlan) -> None:
+    def _update_stage(self, job_id: str, stage: str, **changes: Any) -> None:
+        self._runtime.update_stage(job_id, stage, **changes)
+
+    def _enter_stage(
+        self,
+        job_id: str,
+        *,
+        phase: str,
+        current_stage: str,
+        stage: str,
+        total: int,
+        message: str,
+        progress_mode: str = "indeterminate",
+    ) -> None:
+        self._update_stage(
+            job_id,
+            stage,
+            state="running",
+            completed=0,
+            total=max(0, total),
+            progress=0.0,
+            current_checkpoint=None,
+            current_id=None,
+            message=message,
+        )
         self._runtime.update_job(
+            job_id,
+            phase=phase,
+            current_stage=current_stage,
+            progress_mode=progress_mode,
+            message=message,
+        )
+
+    def _complete_stage(self, job_id: str, stage: str, *, total: int, message: str = "") -> None:
+        self._update_stage(
+            job_id,
+            stage,
+            state="completed",
+            completed=total,
+            total=total,
+            progress=1.0,
+            current_id=None,
+            current_checkpoint=None,
+            message=message,
+        )
+
+    def _skip_stage(self, job_id: str, stage: str, *, message: str = "本作业无需执行该阶段。") -> None:
+        self._update_stage(
+            job_id,
+            stage,
+            state="skipped",
+            completed=0,
+            total=0,
+            progress=0.0,
+            current_id=None,
+            current_checkpoint=None,
+            message=message,
+        )
+
+    @staticmethod
+    def _text_frontend_cache_key(segment, context: ReferenceContext) -> tuple[Any, ...]:
+        return (
+            context.runtime_model_revision or context.model_revision,
+            context.runtime_processing_revision,
+            context.backend_cache_key,
+            context.reference_language,
+            segment.text,
+            getattr(segment, "text_language", "auto"),
+            getattr(segment, "detected_language", "unknown"),
+        )
+
+    @classmethod
+    def _estimate_artifact_bytes(cls, value: Any, *, _seen: set[int] | None = None) -> int:
+        if value is None:
+            return 0
+        if _seen is None:
+            _seen = set()
+        object_id = id(value)
+        if object_id in _seen:
+            return 0
+        if isinstance(value, (int, float, bool)):
+            return 8
+        if isinstance(value, str):
+            return len(value.encode("utf-8", errors="ignore"))
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return len(value)
+        _seen.add(object_id)
+        numel = getattr(value, "numel", None)
+        element_size = getattr(value, "element_size", None)
+        if callable(numel) and callable(element_size):
+            return int(numel()) * int(element_size())
+        if isinstance(value, np.ndarray):
+            return int(value.nbytes)
+        if isinstance(value, Mapping):
+            return sum(
+                cls._estimate_artifact_bytes(k, _seen=_seen) + cls._estimate_artifact_bytes(v, _seen=_seen)
+                for k, v in value.items()
+            )
+        if isinstance(value, (tuple, list, set, frozenset)):
+            return sum(cls._estimate_artifact_bytes(item, _seen=_seen) for item in value)
+        if is_dataclass(value):
+            return sum(
+                cls._estimate_artifact_bytes(getattr(value, item.name), _seen=_seen)
+                for item in fields(value)
+            )
+        if hasattr(value, "__dict__"):
+            return sum(cls._estimate_artifact_bytes(item, _seen=_seen) for item in vars(value).values())
+        return 0
+
+    def _get_cached_text_artifact(self, key: tuple[Any, ...]) -> TextFrontendArtifact | None:
+        with self._text_frontend_cache_lock:
+            artifact = self._text_frontend_cache.get(key)
+            if artifact is not None:
+                self._text_frontend_cache.move_to_end(key)
+            return artifact
+
+    def _put_cached_text_artifact(self, key: tuple[Any, ...], artifact: TextFrontendArtifact) -> None:
+        size = max(1, self._estimate_artifact_bytes(artifact))
+        with self._text_frontend_cache_lock:
+            self._text_frontend_cache_bytes -= self._text_frontend_cache_sizes.pop(key, 0)
+            self._text_frontend_cache.pop(key, None)
+            # 单条超过总预算时不保留，确保缓存字节占用始终不越界。
+            if self._text_frontend_cache_max_bytes <= 0 or size > self._text_frontend_cache_max_bytes:
+                return
+            self._text_frontend_cache[key] = artifact
+            self._text_frontend_cache.move_to_end(key)
+            self._text_frontend_cache_sizes[key] = size
+            self._text_frontend_cache_bytes += size
+            while self._text_frontend_cache and self._text_frontend_cache_bytes > self._text_frontend_cache_max_bytes:
+                evicted_key, _ = self._text_frontend_cache.popitem(last=False)
+                self._text_frontend_cache_bytes -= self._text_frontend_cache_sizes.pop(evicted_key, 0)
+
+    def _get_all_cached_text_artifacts(
+        self,
+        entries: Iterable[tuple[Any, ReferenceContext]],
+    ) -> dict[str, TextFrontendArtifact] | None:
+        resolved: dict[str, TextFrontendArtifact] = {}
+        with self._text_frontend_cache_lock:
+            for segment, context in entries:
+                key = self._text_frontend_cache_key(segment, context)
+                artifact = self._text_frontend_cache.get(key)
+                if artifact is None:
+                    return None
+                self._text_frontend_cache.move_to_end(key)
+                resolved[segment.segment_id] = artifact
+        return resolved if resolved else None
+
+    def _prepare_text_artifact(
+        self,
+        *,
+        plan: RenderPlan,
+        segment,
+        context: ReferenceContext,
+    ) -> TextFrontendArtifact | None:
+        key = self._text_frontend_cache_key(segment, context)
+        cached = self._get_cached_text_artifact(key)
+        if cached is not None:
+            return cached
+        artifact = self._gateway.prepare_segment_text(
+            segment,
+            context,
+            progress_callback=self._build_segment_stage_callback(plan.job_id, "text_frontend"),
+            should_cancel=self._build_cancel_checker(plan),
+        )
+        if artifact is not None:
+            self._put_cached_text_artifact(key, artifact)
+        return artifact
+
+    def _ensure_model_ready_stage(self, job_id: str, resolved_context: ResolvedRenderContext) -> None:
+        readiness = self._gateway.ensure_model_ready(resolved_context)
+        if isinstance(readiness, dict) and readiness.get("ready"):
+            self._complete_stage(job_id, "model", total=1, message="模型已就绪。")
+        else:
+            self._skip_stage(job_id, "model", message="当前后端未启用独立模型加载阶段。")
+
+    @staticmethod
+    def _edit_inference_target_count(plan: RenderPlan) -> int:
+        if plan.skip_render or plan.compose_only:
+            return 0
+        return sum(1 for segment in plan.segments if segment.segment_id in plan.target_segment_ids)
+
+    def _prepare(self, plan: RenderPlan) -> None:
+        self._enter_stage(
             plan.job_id,
-            status="preparing",
-            progress=PREPARE_START_PROGRESS,
-            message="正在准备参考上下文。",
+            phase="loading_model",
+            current_stage="model",
+            stage="model",
+            total=1,
+            message="模型加载中...",
         )
         default_render_profile, default_voice_binding = self._build_default_configuration(plan.request)
         plan.render_profiles = [default_render_profile]
@@ -1464,6 +2156,9 @@ class RenderJobService:
         segments = self._split_raw_segments(
             plan.request.raw_text,
             segment_boundary_mode=plan.request.segment_boundary_mode,
+            soft_max_chars=plan.request.split_soft_max_chars,
+            hard_max_chars=plan.request.split_hard_max_chars,
+            merge_short_within_line=plan.request.split_merge_short_within_line,
         )
         render_job_logger.info(
             "initialize segment split completed job_id={} segment_count={} elapsed_ms={:.2f}",
@@ -1519,15 +2214,22 @@ class RenderJobService:
             resolved_context.temperature,
             resolved_context.noise_scale,
         )
+        self._ensure_model_ready_stage(plan.job_id, resolved_context)
+        self._enter_stage(
+            plan.job_id,
+            phase="preparing_reference",
+            current_stage="reference",
+            stage="reference",
+            total=1,
+            message="准备参考中...",
+        )
         context_started = time.perf_counter()
         plan.context = self._gateway.build_reference_context(
             resolved_context,
-            progress_callback=self._build_prepare_progress_callback(
-                job_id=plan.job_id,
-                default_message="正在准备参考上下文。",
-            ),
+            progress_callback=self._build_reference_progress_callback(plan.job_id),
             should_cancel=self._build_cancel_checker(plan),
         )
+        self._complete_stage(plan.job_id, "reference", total=1, message="参考准备完成。")
         render_job_logger.info(
             "initialize reference context built voice_id={} reference_context_id={} elapsed_ms={:.2f}",
             resolved_context.voice_id,
@@ -1557,7 +2259,9 @@ class RenderJobService:
             self._repository.save_snapshot(init_working_snapshot)
         self._runtime.update_job(
             plan.job_id,
+            total_segments=len(plan.segments),
             total_segment_count=len(plan.segments),
+            document_segment_count=len(plan.segments),
             message=f"文本切分完成，共 {len(plan.segments)} 段。",
         )
         self._runtime.emit_event(
@@ -1592,13 +2296,38 @@ class RenderJobService:
 
     def _prepare_edit(self, plan: RenderPlan) -> None:
         self._ensure_not_cancelled(plan.job_id)
+        needs_reference = self._should_prepare_edit_reference_context(plan)
+        target_total = self._edit_inference_target_count(plan)
         self._runtime.update_job(
             plan.job_id,
             status="preparing",
-            progress=PREPARE_START_PROGRESS,
+            phase="queued",
+            progress_mode="indeterminate",
+            total_segments=target_total,
+            total_segment_count=target_total,
+            document_segment_count=len(plan.segments),
+            progress=0.0,
             message="正在准备编辑作业。",
         )
-        if self._should_prepare_edit_reference_context(plan):
+        if plan.skip_render or plan.compose_only:
+            for stage in ("model", "reference", "text_frontend", "inference"):
+                self._skip_stage(plan.job_id, stage)
+            self._runtime.update_job(
+                plan.job_id,
+                phase="composing_audio",
+                current_stage="compose",
+                progress_mode="determinate",
+                message="正在准备合成。",
+            )
+        else:
+            self._enter_stage(
+                plan.job_id,
+                phase="loading_model",
+                current_stage="model",
+                stage="model",
+                total=1,
+                message="模型加载中...",
+            )
             snapshot = plan.snapshot
             if snapshot is None or not plan.segments:
                 raise SnapshotStateError("Edit job snapshot is missing its segment configuration.")
@@ -1611,25 +2340,47 @@ class RenderJobService:
                 snapshot=snapshot,
                 segment=target_segment,
             )
-            plan.context = self._gateway.build_reference_context(
-                resolved_context,
-                progress_callback=self._build_prepare_progress_callback(
-                    job_id=plan.job_id,
-                    default_message="正在准备编辑作业。",
-                ),
-                should_cancel=self._build_cancel_checker(plan),
-            )
-        else:
-            self._runtime.update_job(
-                plan.job_id,
-                progress=build_prepare_progress(completed_stages=1, total_stages=1),
-            )
+            self._ensure_model_ready_stage(plan.job_id, resolved_context)
+            if needs_reference:
+                self._enter_stage(
+                    plan.job_id,
+                    phase="preparing_reference",
+                    current_stage="reference",
+                    stage="reference",
+                    total=1,
+                    message="准备参考中...",
+                )
+                plan.context = self._gateway.build_reference_context(
+                    resolved_context,
+                    progress_callback=self._build_reference_progress_callback(plan.job_id),
+                    should_cancel=self._build_cancel_checker(plan),
+                )
+                self._complete_stage(plan.job_id, "reference", total=1, message="参考准备完成。")
+            else:
+                self._skip_stage(plan.job_id, "reference", message="本作业复用已有参考。")
         self._runtime.update_job(
             plan.job_id,
-            total_segment_count=len(plan.target_segment_ids) or len(plan.segments),
+            total_segments=target_total,
+            total_segment_count=target_total,
+            document_segment_count=len(plan.segments),
             message=f"编辑快照准备完成，版本将更新为 {plan.document_version}。",
         )
         self._persist_runtime_job(plan.job_id)
+
+    def _build_reference_progress_callback(self, job_id: str) -> Callable[[dict], None]:
+        def _progress_callback(event: dict) -> None:
+            checkpoint = event.get("checkpoint")
+            message = event.get("message") or "准备参考中..."
+            self._runtime.update_job(
+                job_id,
+                phase="preparing_reference",
+                current_stage="reference",
+                progress_mode="indeterminate",
+                current_checkpoint=str(checkpoint) if checkpoint else None,
+                message=message,
+            )
+
+        return _progress_callback
 
     def _build_prepare_progress_callback(
         self,
@@ -1639,13 +2390,21 @@ class RenderJobService:
     ) -> Callable[[dict], None]:
         def _progress_callback(event: dict) -> None:
             raw_progress = event.get("progress")
+            raw_phase = event.get("phase") or event.get("stage")
+            raw_message = event.get("message")
+            phase: RenderJobPhase = "preparing_reference"
+            if isinstance(raw_phase, str) and ("model" in raw_phase.lower() or "load" in raw_phase.lower()):
+                phase = "loading_model"
+            elif isinstance(raw_message, str) and ("加载模型" in raw_message or "model" in raw_message.lower()):
+                phase = "loading_model"
             update_payload: dict[str, object] = {
                 "status": "preparing",
+                "phase": phase,
+                "progress_mode": "indeterminate",
             }
             if isinstance(raw_progress, (int, float)):
                 update_payload["progress"] = build_prepare_progress_from_local(local_progress=float(raw_progress))
 
-            raw_message = event.get("message")
             update_payload["message"] = raw_message if isinstance(raw_message, str) else default_message
             self._runtime.update_job(job_id, **update_payload)
 
@@ -1660,108 +2419,153 @@ class RenderJobService:
         return True
 
     @staticmethod
-    def _split_raw_segments(raw_text: str, *, segment_boundary_mode: str) -> list[str]:
+    def _split_raw_segments(
+        raw_text: str,
+        *,
+        segment_boundary_mode: str,
+        soft_max_chars: int | None = None,
+        hard_max_chars: int | None = None,
+        merge_short_within_line: bool | None = None,
+    ) -> list[str]:
         if segment_boundary_mode in {"raw_strong_punctuation", "zh_period", "default"}:
-            return split_text(raw_text)
+            kwargs: dict[str, object] = {}
+            if soft_max_chars is not None:
+                kwargs["soft_max_chars"] = soft_max_chars
+            if hard_max_chars is not None:
+                kwargs["hard_max_chars"] = hard_max_chars
+            if merge_short_within_line is not None:
+                kwargs["merge_short_within_line"] = merge_short_within_line
+            return split_text(raw_text, **kwargs)
         raise ValueError(f"Unsupported segment_boundary_mode '{segment_boundary_mode}'.")
 
-    def _start_inference_tracking(self, plan: RenderPlan, *, total_segments: int, message: str) -> None:
-        if self._inference_runtime is None or total_segments <= 0 or plan.inference_task_id is not None:
-            return
-        try:
-            task_id = self._inference_runtime.start_task(message=message)
-        except RuntimeError as exc:
-            render_job_logger.warning("failed to start inference tracking for render job {}: {}", plan.job_id, exc)
-            return
-        plan.inference_task_id = task_id
-        plan.inference_total_segments = total_segments
-        self._inference_runtime.update_progress(
-            task_id=task_id,
-            status="preparing",
-            progress=0.0,
-            message=message,
-            current_segment=0,
-            total_segments=total_segments,
-        )
-
-    def _build_segment_progress_callback(
-        self,
-        plan: RenderPlan,
-        *,
-        current_segment_index: int,
-        total_segments: int,
-    ) -> Callable[[dict], None]:
+    def _build_segment_stage_callback(self, job_id: str, stage: str) -> Callable[[dict], None]:
         def _progress_callback(event: dict) -> None:
-            if self._inference_runtime is None or plan.inference_task_id is None or total_segments <= 0:
-                return
-
-            raw_progress = event.get("progress")
-            if isinstance(raw_progress, (int, float)):
-                local_progress = max(0.0, min(1.0, float(raw_progress)))
-                global_progress = ((current_segment_index - 1) + local_progress) / total_segments
+            raw_phase = str(event.get("phase") or "")
+            if stage == "text_frontend":
+                current_stage = "text_frontend"
+                coarse_phase = "rendering"
+                mode = "indeterminate"
             else:
-                global_progress = None
-
-            raw_status = event.get("status")
-            mapped_status = raw_status if raw_status in {"preparing", "inferencing", "cancelling"} else None
-            mapped_current_segment = max(0, current_segment_index - 1)
-            if raw_status == "completed":
-                mapped_status = "inferencing"
-                mapped_current_segment = current_segment_index
-
-            raw_message = event.get("message")
-            self._inference_runtime.update_progress(
-                task_id=plan.inference_task_id,
-                status=mapped_status,
-                progress=global_progress,
-                message=raw_message if isinstance(raw_message, str) else None,
-                current_segment=mapped_current_segment,
-                total_segments=total_segments,
-            )
+                current_stage = "inference" if raw_phase in {"semantic", "acoustic"} else "inference"
+                coarse_phase = "rendering"
+                mode = "determinate"
+            checkpoint = event.get("checkpoint")
+            message = event.get("message")
+            update_payload: dict[str, Any] = {
+                "phase": coarse_phase,
+                "current_stage": current_stage,
+                "progress_mode": mode,
+                "current_checkpoint": str(checkpoint) if checkpoint else None,
+            }
+            # 推理阶段保留段落级稳定文案，不被 semantic/acoustic 子检查点反复覆盖。
+            if stage == "text_frontend" and isinstance(message, str) and message:
+                update_payload["message"] = message
+            self._runtime.update_job(job_id, **update_payload)
 
         return _progress_callback
 
-    def _complete_inference_tracking(self, plan: RenderPlan, *, message: str) -> None:
-        if self._inference_runtime is None or plan.inference_task_id is None:
-            return
-        self._inference_runtime.mark_completed(task_id=plan.inference_task_id, message=message)
-        plan.inference_task_id = None
-
-    def _fail_inference_tracking(self, plan: RenderPlan, message: str) -> None:
-        if self._inference_runtime is None or plan.inference_task_id is None:
-            return
-        self._inference_runtime.mark_failed(task_id=plan.inference_task_id, message=message)
-        plan.inference_task_id = None
-
-    def _cancel_inference_tracking(self, plan: RenderPlan, message: str) -> None:
-        if self._inference_runtime is None or plan.inference_task_id is None:
-            return
-        self._inference_runtime.mark_cancelled(task_id=plan.inference_task_id, message=message)
-        plan.inference_task_id = None
-
     def _render(self, plan: RenderPlan) -> None:
         assert plan.context is not None
-        self._runtime.update_job(
-            plan.job_id,
-            status="rendering",
-            progress=PREPARE_END_PROGRESS,
-            message="正在渲染段级资产。",
-        )
         total_segments = len(plan.segments)
-        self._start_inference_tracking(plan, total_segments=total_segments, message="正在准备本次推理")
+        text_artifacts: dict[str, TextFrontendArtifact | None] = {}
+        cached_artifacts = (
+            self._get_all_cached_text_artifacts((segment, plan.context) for segment in plan.segments)
+            if plan.segments
+            else None
+        )
+        all_text_cached = cached_artifacts is not None
+        if all_text_cached and cached_artifacts is not None:
+            text_artifacts.update(cached_artifacts)
+            self._skip_stage(plan.job_id, "text_frontend", message="语言前端缓存命中，跳过语言处理。")
+            self._runtime.update_job(
+                plan.job_id,
+                status="rendering",
+                phase="rendering",
+                current_stage="inference",
+                progress_mode="determinate",
+                completed_segments=0,
+                total_segments=total_segments,
+                current_segment_id=None,
+                progress=0.0,
+                message="正在推理...",
+            )
+        else:
+            self._enter_stage(
+                plan.job_id,
+                phase="rendering",
+                current_stage="text_frontend",
+                stage="text_frontend",
+                total=total_segments,
+                message="语言处理中...",
+                progress_mode="indeterminate",
+            )
+            self._runtime.update_job(
+                plan.job_id,
+                status="rendering",
+                completed_segments=0,
+                total_segments=total_segments,
+                current_segment_id=None,
+                progress=0.0,
+                message="语言处理中...",
+            )
         try:
+            if not all_text_cached:
+                for index, segment in enumerate(plan.segments, start=1):
+                    self._runtime.update_job(
+                        plan.job_id,
+                        current_segment_id=segment.segment_id,
+                        current_segment_order_key=segment.order_key,
+                    )
+                    text_started = time.perf_counter()
+                    text_artifacts[segment.segment_id] = self._prepare_text_artifact(
+                        plan=plan,
+                        segment=segment,
+                        context=plan.context,
+                    )
+                    self._update_stage(
+                        plan.job_id,
+                        "text_frontend",
+                        state="running",
+                        completed=index,
+                        total=total_segments,
+                        progress=index / total_segments if total_segments else 1.0,
+                        current_id=segment.segment_id,
+                        current_checkpoint=None,
+                        message=f"语言处理中（{index}/{total_segments}）",
+                    )
+                    render_job_logger.info(
+                        "initialize text frontend completed segment_id={} index={}/{} elapsed_ms={:.2f}",
+                        segment.segment_id,
+                        index,
+                        total_segments,
+                        (time.perf_counter() - text_started) * 1000,
+                    )
+                self._complete_stage(plan.job_id, "text_frontend", total=total_segments, message="语言处理完成。")
+
+            self._enter_stage(
+                plan.job_id,
+                phase="rendering",
+                current_stage="inference",
+                stage="inference",
+                total=total_segments,
+                message="正在推理...",
+                progress_mode="determinate",
+            )
             for index, segment in enumerate(plan.segments, start=1):
-                segment_started = time.perf_counter()
-                asset = self._gateway.render_segment_base(
-                    segment,
-                    plan.context,
-                    progress_callback=self._build_segment_progress_callback(
-                        plan,
-                        current_segment_index=index,
-                        total_segments=total_segments,
-                    ),
-                    should_cancel=self._build_cancel_checker(plan),
+                self._runtime.update_job(
+                    plan.job_id,
+                    current_segment_id=segment.segment_id,
+                    current_segment_order_key=segment.order_key,
                 )
+                segment_started = time.perf_counter()
+                kwargs = {
+                    "progress_callback": self._build_segment_stage_callback(plan.job_id, "inference"),
+                    "should_cancel": self._build_cancel_checker(plan),
+                }
+                text_frontend = text_artifacts.get(segment.segment_id)
+                if text_frontend is not None:
+                    kwargs["text_frontend"] = text_frontend
+                asset = self._gateway.render_segment_base(segment, plan.context, **kwargs)
                 render_elapsed_ms = (time.perf_counter() - segment_started) * 1000
                 plan.segment_assets[segment.segment_id] = asset
                 segment.render_asset_id = asset.render_asset_id
@@ -1780,18 +2584,32 @@ class RenderJobService:
                     write_elapsed_ms,
                     (time.perf_counter() - segment_started) * 1000,
                 )
+                progress = build_inference_progress(
+                    completed_segments=index,
+                    total_segments=total_segments,
+                )
+                self._update_stage(
+                    plan.job_id,
+                    "inference",
+                    state="running",
+                    completed=index,
+                    total=total_segments,
+                    progress=progress,
+                    current_id=segment.segment_id,
+                    current_checkpoint=None,
+                    message=f"正在推理 {index}/{total_segments} 段...",
+                )
                 self._runtime.update_job(
                     plan.job_id,
+                    completed_segments=index,
+                    total_segments=total_segments,
+                    current_segment_id=segment.segment_id,
                     current_segment_index=index,
                     total_segment_count=total_segments,
-                    progress=build_render_segment_progress(
-                        completed_segments=index,
-                        total_segments=total_segments,
-                        start_progress=PREPARE_END_PROGRESS,
-                        end_progress=0.6,
-                    ),
-                    message=f"已完成第 {index}/{total_segments} 段渲染。",
+                    progress=progress,
+                    message=f"正在推理 {index}/{total_segments} 段...",
                 )
+                job = self._runtime.get_job(plan.job_id)
                 self._runtime.emit_event(
                     plan.job_id,
                     "segment_completed",
@@ -1801,22 +2619,26 @@ class RenderJobService:
                         "render_asset_id": asset.render_asset_id,
                         "render_status": segment.render_status,
                         "effective_duration_samples": segment.effective_duration_samples,
+                        "progress_seq": job.progress_seq if job is not None else None,
                     },
                 )
                 control_action = self._get_control_action(plan.job_id)
                 if control_action is not None:
                     self._commit_partial_after_segment(plan, status=control_action)
+            self._complete_stage(plan.job_id, "inference", total=total_segments, message="推理完成。")
         except _PartialRenderCommitted:
             raise
         except InferenceCancelledError as exc:
-            self._cancel_inference_tracking(plan, str(exc))
             raise _CancelledJobError(str(exc)) from exc
-        except Exception as exc:
-            self._fail_inference_tracking(plan, str(exc))
-            raise
-        else:
-            self._complete_inference_tracking(plan, message="本次推理已完成")
 
+        self._runtime.update_job(
+            plan.job_id,
+            status="composing",
+            phase="composing_audio",
+            current_stage="compose",
+            progress_mode="indeterminate",
+            message="正在合成音频...",
+        )
         config_snapshot = self._build_temporary_snapshot(plan)
         for edge in plan.edges:
             self._ensure_not_cancelled(plan.job_id)
@@ -1841,52 +2663,144 @@ class RenderJobService:
         if plan.skip_render:
             return
 
-        if not plan.compose_only:
-            self._runtime.update_job(
-                plan.job_id,
-                status="rendering",
-                progress=PREPARE_END_PROGRESS,
-                message="正在重渲染受影响资产。",
-            )
-
+        target_segments = [
+            segment for segment in plan.segments
+            if segment.segment_id in plan.target_segment_ids
+        ]
+        total_targets = len(target_segments)
         config_snapshot = self._build_temporary_snapshot(plan)
-        total_targets = len(plan.target_segment_ids)
-        target_total = max(1, total_targets)
-        completed_targets = 0
-        self._start_inference_tracking(plan, total_segments=total_targets, message="正在准备本次推理")
+        text_artifacts: dict[str, TextFrontendArtifact | None] = {}
+        target_contexts = {
+            segment.segment_id: self._get_segment_context(plan=plan, snapshot=config_snapshot, segment=segment)
+            for segment in target_segments
+        } if target_segments else {}
+        cached_artifacts = (
+            self._get_all_cached_text_artifacts(
+                (segment, target_contexts[segment.segment_id]) for segment in target_segments
+            )
+            if target_segments
+            else None
+        )
+        all_text_cached = cached_artifacts is not None
+        if not plan.compose_only and total_targets > 0:
+            if all_text_cached and cached_artifacts is not None:
+                text_artifacts.update(cached_artifacts)
+                self._skip_stage(plan.job_id, "text_frontend", message="语言前端缓存命中，跳过语言处理。")
+                self._runtime.update_job(
+                    plan.job_id,
+                    status="rendering",
+                    phase="rendering",
+                    current_stage="inference",
+                    progress_mode="determinate",
+                    completed_segments=0,
+                    total_segments=total_targets,
+                    current_segment_id=None,
+                    progress=0.0,
+                    message="正在推理...",
+                )
+            else:
+                self._enter_stage(
+                    plan.job_id,
+                    phase="rendering",
+                    current_stage="text_frontend",
+                    stage="text_frontend",
+                    total=total_targets,
+                    message="语言处理中...",
+                    progress_mode="indeterminate",
+                )
+                self._runtime.update_job(
+                    plan.job_id,
+                    status="rendering",
+                    completed_segments=0,
+                    total_segments=total_targets,
+                    current_segment_id=None,
+                    progress=0.0,
+                    message="语言处理中...",
+                )
         try:
-            for segment in plan.segments:
-                if segment.segment_id in plan.target_segment_ids:
-                    completed_targets += 1
-                    context = self._get_segment_context(plan=plan, snapshot=config_snapshot, segment=segment)
-                    asset = self._gateway.render_segment_base(
-                        segment,
-                        context,
-                        progress_callback=self._build_segment_progress_callback(
-                            plan,
-                            current_segment_index=completed_targets,
-                            total_segments=target_total,
-                        ),
-                        should_cancel=self._build_cancel_checker(plan),
+            if not plan.compose_only:
+                if not all_text_cached:
+                    for index, segment in enumerate(target_segments, start=1):
+                        context = target_contexts[segment.segment_id]
+                        self._runtime.update_job(
+                            plan.job_id,
+                            current_segment_id=segment.segment_id,
+                            current_segment_order_key=segment.order_key,
+                        )
+                        text_artifacts[segment.segment_id] = self._prepare_text_artifact(
+                            plan=plan,
+                            segment=segment,
+                            context=context,
+                        )
+                        self._update_stage(
+                            plan.job_id,
+                            "text_frontend",
+                            state="running",
+                            completed=index,
+                            total=total_targets,
+                            progress=index / total_targets if total_targets else 1.0,
+                            current_id=segment.segment_id,
+                            current_checkpoint=None,
+                            message=f"语言处理中（{index}/{total_targets}）",
+                        )
+                    self._complete_stage(plan.job_id, "text_frontend", total=total_targets, message="语言处理完成。")
+
+                self._enter_stage(
+                    plan.job_id,
+                    phase="rendering",
+                    current_stage="inference",
+                    stage="inference",
+                    total=total_targets,
+                    message="正在推理...",
+                    progress_mode="determinate",
+                )
+                for index, segment in enumerate(target_segments, start=1):
+                    context = target_contexts[segment.segment_id]
+                    self._runtime.update_job(
+                        plan.job_id,
+                        current_segment_id=segment.segment_id,
+                        current_segment_order_key=segment.order_key,
                     )
+                    kwargs = {
+                        "progress_callback": self._build_segment_stage_callback(plan.job_id, "inference"),
+                        "should_cancel": self._build_cancel_checker(plan),
+                    }
+                    text_frontend = text_artifacts.get(segment.segment_id)
+                    if text_frontend is not None:
+                        kwargs["text_frontend"] = text_frontend
+                    asset = self._gateway.render_segment_base(segment, context, **kwargs)
                     segment.render_asset_id = asset.render_asset_id
                     segment.assembled_audio_span = (0, asset.audio_sample_count)
                     segment.render_status = "ready"
                     segment.effective_duration_samples = asset.audio_sample_count
                     self._write_segment_asset(plan.job_id, asset)
                     plan.segment_assets[segment.segment_id] = asset
+                    progress = build_inference_progress(
+                        completed_segments=index,
+                        total_segments=total_targets,
+                    )
+                    self._update_stage(
+                        plan.job_id,
+                        "inference",
+                        state="running",
+                        completed=index,
+                        total=total_targets,
+                        progress=progress,
+                        current_id=segment.segment_id,
+                        current_checkpoint=None,
+                        message=f"已完成 {index}/{total_targets} 段推理。",
+                    )
                     self._runtime.update_job(
                         plan.job_id,
-                        current_segment_index=completed_targets,
-                        total_segment_count=len(plan.target_segment_ids),
-                        progress=build_render_segment_progress(
-                            completed_segments=completed_targets,
-                            total_segments=target_total,
-                            start_progress=PREPARE_END_PROGRESS,
-                            end_progress=0.45,
-                        ),
-                        message=f"已重渲染 {completed_targets}/{len(plan.target_segment_ids)} 个目标段。",
+                        completed_segments=index,
+                        total_segments=total_targets,
+                        current_segment_id=segment.segment_id,
+                        current_segment_index=index,
+                        total_segment_count=total_targets,
+                        progress=progress,
+                        message=f"正在推理 {index}/{total_targets} 个目标段...",
                     )
+                    job = self._runtime.get_job(plan.job_id)
                     self._runtime.emit_event(
                         plan.job_id,
                         "segment_completed",
@@ -1896,28 +2810,36 @@ class RenderJobService:
                             "render_asset_id": asset.render_asset_id,
                             "render_status": segment.render_status,
                             "effective_duration_samples": segment.effective_duration_samples,
+                            "progress_seq": job.progress_seq if job is not None else None,
                         },
                     )
                     control_action = self._get_control_action(plan.job_id)
                     if control_action is not None:
                         self._commit_partial_after_segment(plan, status=control_action)
-                else:
-                    if segment.render_asset_id is None:
-                        raise EditSessionNotFoundError(f"Segment '{segment.segment_id}' asset is missing.")
-                    asset = self._asset_store.load_segment_asset(segment.render_asset_id)
-                    plan.segment_assets[segment.segment_id] = asset
+                self._complete_stage(plan.job_id, "inference", total=total_targets, message="推理完成。")
+
+            for segment in plan.segments:
+                if segment.segment_id in plan.target_segment_ids:
+                    continue
+                if segment.render_asset_id is None:
+                    raise EditSessionNotFoundError(f"Segment '{segment.segment_id}' asset is missing.")
+                asset = self._asset_store.load_segment_asset(segment.render_asset_id)
+                plan.segment_assets[segment.segment_id] = asset
                 segment.assembled_audio_span = (0, asset.audio_sample_count)
                 segment.effective_duration_samples = asset.audio_sample_count
         except _PartialRenderCommitted:
             raise
         except InferenceCancelledError as exc:
-            self._cancel_inference_tracking(plan, str(exc))
             raise _CancelledJobError(str(exc)) from exc
-        except Exception as exc:
-            self._fail_inference_tracking(plan, str(exc))
-            raise
-        else:
-            self._complete_inference_tracking(plan, message="本次推理已完成")
+
+        self._runtime.update_job(
+            plan.job_id,
+            status="composing",
+            phase="composing_audio",
+            current_stage="compose",
+            progress_mode="indeterminate",
+            message="正在合成音频...",
+        )
 
         for edge in plan.edges:
             self._ensure_not_cancelled(plan.job_id)
@@ -1933,17 +2855,13 @@ class RenderJobService:
                         edge.model_copy(update={"boundary_strategy": effective_boundary_strategy}),
                     )
                 else:
-                    boundary_context = self._get_segment_context(
+                    boundary_asset = self._render_boundary_asset_safe(
                         plan=plan,
                         snapshot=config_snapshot,
-                        segment=next(item for item in plan.segments if item.segment_id == edge.left_segment_id),
-                    )
-                    boundary_asset = self._gateway.render_boundary_asset(
-                        left_asset,
-                        right_asset,
-                        edge.model_copy(update={"boundary_strategy": effective_boundary_strategy}),
-                        boundary_context,
-                        should_cancel=self._build_cancel_checker(plan),
+                        edge=edge,
+                        left_asset=left_asset,
+                        right_asset=right_asset,
+                        effective_boundary_strategy=effective_boundary_strategy,
                     )
                 self._write_boundary_asset(plan.job_id, boundary_asset)
             else:
@@ -1992,20 +2910,55 @@ class RenderJobService:
                 effective_boundary_strategy,
             )
 
-        boundary_context = self._get_segment_context(
+        boundary_asset = self._render_boundary_asset_safe(
             plan=plan,
             snapshot=snapshot,
-            segment=next(item for item in plan.segments if item.segment_id == edge.left_segment_id),
-        )
-        boundary_asset = self._gateway.render_boundary_asset(
-            left_asset,
-            right_asset,
-            edge.model_copy(update={"boundary_strategy": effective_boundary_strategy}),
-            boundary_context,
-            should_cancel=self._build_cancel_checker(plan),
+            edge=edge,
+            left_asset=left_asset,
+            right_asset=right_asset,
+            effective_boundary_strategy=effective_boundary_strategy,
         )
         self._write_boundary_asset(plan.job_id, boundary_asset)
         return boundary_asset
+
+    def _render_boundary_asset_safe(
+        self,
+        *,
+        plan: RenderPlan,
+        snapshot: DocumentSnapshot,
+        edge: EditableEdge,
+        left_asset: SegmentRenderAssetPayload,
+        right_asset: SegmentRenderAssetPayload,
+        effective_boundary_strategy: str,
+    ) -> BoundaryAssetPayload:
+        edge_with_strategy = edge.model_copy(update={"boundary_strategy": effective_boundary_strategy})
+        boundary_context: ReferenceContext | None = None
+        last_exc: Exception | None = None
+        for seg_id in (edge.left_segment_id, edge.right_segment_id):
+            seg = next(item for item in plan.segments if item.segment_id == seg_id)
+            try:
+                boundary_context = self._get_segment_context(
+                    plan=plan,
+                    snapshot=snapshot,
+                    segment=seg,
+                )
+                break
+            except (LookupError, ValueError) as exc:
+                last_exc = exc
+                if effective_boundary_strategy != "crossfade_only":
+                    raise
+        if boundary_context is None:
+            if effective_boundary_strategy == "crossfade_only":
+                return self._build_fallback_boundary_asset(left_asset, right_asset, edge_with_strategy)
+            assert last_exc is not None
+            raise last_exc
+        return self._gateway.render_boundary_asset(
+            left_asset,
+            right_asset,
+            edge_with_strategy,
+            boundary_context,
+            should_cancel=self._build_cancel_checker(plan),
+        )
 
     def _build_fallback_boundary_asset(
         self,
@@ -2054,6 +3007,7 @@ class RenderJobService:
 
     def _compose(self, plan: RenderPlan) -> None:
         if plan.skip_compose:
+            self._skip_stage(plan.job_id, "compose", message="本作业复用已有音频，无需重新合成。")
             return
         self._ensure_not_cancelled(plan.job_id)
         plan.changed_block_asset_ids.clear()
@@ -2066,8 +3020,23 @@ class RenderJobService:
                 )
             else:
                 compose_message = f"正在装配 block 与文档音频，按 {plan.change_reason or 'edit'} 重排时间线。"
-        self._runtime.update_job(plan.job_id, status="composing", progress=0.7, message=compose_message)
+        self._enter_stage(
+            plan.job_id,
+            phase="composing_audio",
+            current_stage="compose",
+            stage="compose",
+            total=1,
+            message=compose_message,
+            progress_mode="indeterminate",
+        )
+        self._runtime.update_job(
+            plan.job_id,
+            status="composing",
+            current_segment_id=None,
+            message=compose_message,
+        )
         plan.blocks = self._block_planner.build_blocks(plan.segments, edges=plan.edges)
+        self._update_stage(plan.job_id, "compose", total=max(1, len(plan.blocks)))
         self._runtime.update_job(plan.job_id, total_block_count=len(plan.blocks))
         previous_timeline = self._load_previous_timeline(plan)
         edge_by_pair = {
@@ -2133,12 +3102,22 @@ class RenderJobService:
             else:
                 block_asset = self._asset_store.load_block_asset(reusable_block_asset_id)
             plan.block_assets.append(block_asset)
+            block_progress = index / max(1, len(plan.blocks))
+            self._update_stage(
+                plan.job_id,
+                "compose",
+                state="running",
+                completed=index,
+                total=max(1, len(plan.blocks)),
+                progress=block_progress,
+                current_id=block.block_id,
+                message=f"正在合成 {index}/{len(plan.blocks)} 个 block...",
+            )
             self._runtime.update_job(
                 plan.job_id,
                 current_block_index=index,
                 total_block_count=len(plan.blocks),
-                progress=0.7 + 0.15 * (index / max(1, len(plan.blocks))),
-                message=f"已完成第 {index}/{len(plan.blocks)} 个 block 装配。",
+                message=f"正在合成 {index}/{len(plan.blocks)} 个 block...",
             )
             self._runtime.emit_event(
                 plan.job_id,
@@ -2150,6 +3129,7 @@ class RenderJobService:
                 },
             )
 
+        self._complete_stage(plan.job_id, "compose", total=max(1, len(plan.blocks)), message="音频合成完成。")
         temporary_snapshot = self._build_temporary_snapshot(plan)
         plan.timeline_manifest, playback_map = self._timeline_manifest_service.build(
             snapshot=temporary_snapshot,
@@ -2166,7 +3146,21 @@ class RenderJobService:
     def _commit(self, plan: RenderPlan) -> None:
         assert plan.timeline_manifest is not None
         self._ensure_not_cancelled(plan.job_id)
-        self._runtime.update_job(plan.job_id, status="committing", progress=0.9, message="正在提交快照与资产。")
+        self._enter_stage(
+            plan.job_id,
+            phase="committing",
+            current_stage="commit",
+            stage="commit",
+            total=1,
+            message="正在提交快照与资产。",
+            progress_mode="indeterminate",
+        )
+        self._runtime.update_job(
+            plan.job_id,
+            status="committing",
+            current_segment_id=None,
+            message="正在提交快照与资产。",
+        )
         staging_root = self._asset_store._staging_root / plan.job_id  # noqa: SLF001
         if staging_root.exists():
             self._asset_store.promote_staging_tree(plan.job_id, "formal")
@@ -2199,20 +3193,28 @@ class RenderJobService:
             snapshot_kind="head",
             **snapshot_payload,
         )
-        self._repository.save_snapshot(baseline_snapshot)
-        self._repository.save_snapshot(head_snapshot)
-        self._checkpoint_service.clear_document_checkpoint(plan.document_id)
-        active_session = ActiveDocumentState(
-            document_id=plan.document_id,
-            session_status="ready",
-            baseline_snapshot_id=baseline_snapshot.snapshot_id,
-            head_snapshot_id=head_snapshot.snapshot_id,
-            active_job_id=None,
-            editable_mode="segment",
-            initialize_request=plan.request,
-            updated_at=datetime.now(timezone.utc),
-        )
-        self._repository.upsert_active_session(active_session)
+        with self._repository.transaction():
+            self._repository.save_snapshot(baseline_snapshot)
+            self._repository.save_snapshot(head_snapshot)
+            self._checkpoint_service.clear_document_checkpoint(plan.document_id)
+            self._repository.clear_history(plan.document_id)
+            history_cursor, _ = self._repository.push_history_entry(
+                plan.document_id,
+                head_snapshot.snapshot_id,
+                plan.history_label or "初始化生成",
+            )
+            active_session = ActiveDocumentState(
+                document_id=plan.document_id,
+                session_status="ready",
+                baseline_snapshot_id=baseline_snapshot.snapshot_id,
+                head_snapshot_id=head_snapshot.snapshot_id,
+                history_cursor=history_cursor,
+                active_job_id=None,
+                editable_mode="segment",
+                initialize_request=plan.request,
+                updated_at=datetime.now(timezone.utc),
+            )
+            self._repository.upsert_active_session(active_session)
         committed_block_asset_ids = self._update_job_committed_state(
             job_id=plan.job_id,
             document_version=plan.document_version,
@@ -2230,23 +3232,42 @@ class RenderJobService:
                 "changed_block_asset_ids": committed_block_asset_ids,
             },
         )
-        self._runtime.update_job(
+        self._complete_stage(plan.job_id, "commit", total=1, message="提交完成。")
+        self._publish_terminal_job_state(
             plan.job_id,
             status="completed",
+            phase="completed",
+            progress_mode="determinate",
             progress=1.0,
             message="初始化渲染完成。",
             result_document_version=plan.document_version,
+            completed_segments=len(plan.segments),
+            total_segments=len(plan.segments),
+            current_segment_id=None,
             current_segment_index=len(plan.segments),
             total_segment_count=len(plan.segments),
             current_block_index=len(plan.blocks),
             total_block_count=len(plan.blocks),
         )
-        self._persist_runtime_job(plan.job_id)
 
     def _commit_edit(self, plan: RenderPlan) -> None:
         active_session = self._session_service.require_active_session()
         self._ensure_not_cancelled(plan.job_id)
-        self._runtime.update_job(plan.job_id, status="committing", progress=0.9, message="正在提交编辑版本。")
+        self._enter_stage(
+            plan.job_id,
+            phase="committing",
+            current_stage="commit",
+            stage="commit",
+            total=1,
+            message="正在提交编辑版本。",
+            progress_mode="indeterminate",
+        )
+        self._runtime.update_job(
+            plan.job_id,
+            status="committing",
+            current_segment_id=None,
+            message="正在提交编辑版本。",
+        )
         staging_root = self._asset_store._staging_root / plan.job_id  # noqa: SLF001
         if staging_root.exists():
             self._asset_store.promote_staging_tree(plan.job_id, "formal")
@@ -2282,18 +3303,27 @@ class RenderJobService:
             segments=plan.segments,
             edges=plan.edges,
         )
-        self._repository.save_snapshot(head_snapshot)
-        self._checkpoint_service.clear_document_checkpoint(plan.document_id)
-        self._repository.upsert_active_session(
-            active_session.model_copy(
-                update={
-                    "session_status": "ready",
-                    "head_snapshot_id": head_snapshot.snapshot_id,
-                    "active_job_id": None,
-                    "updated_at": datetime.now(timezone.utc),
-                }
+        with self._repository.transaction():
+            self._repository.save_snapshot(head_snapshot)
+            self._checkpoint_service.clear_document_checkpoint(plan.document_id)
+            latest_session = self._repository.get_active_session() or active_session
+            history_cursor, _ = self._repository.push_history_entry(
+                plan.document_id,
+                head_snapshot.snapshot_id,
+                plan.history_label or "编辑更新",
+                current_cursor=latest_session.history_cursor,
             )
-        )
+            self._repository.upsert_active_session(
+                latest_session.model_copy(
+                    update={
+                        "session_status": "ready",
+                        "head_snapshot_id": head_snapshot.snapshot_id,
+                        "history_cursor": history_cursor,
+                        "active_job_id": None,
+                        "updated_at": datetime.now(timezone.utc),
+                    }
+                )
+            )
         if plan.timeline_manifest is not None:
             committed_block_asset_ids = self._update_job_committed_state(
                 job_id=plan.job_id,
@@ -2312,6 +3342,7 @@ class RenderJobService:
                     "changed_block_asset_ids": committed_block_asset_ids,
                 },
             )
+        self._complete_stage(plan.job_id, "commit", total=1, message="提交完成。")
         self._persist_runtime_job(plan.job_id)
 
     def _build_temporary_snapshot(self, plan: RenderPlan) -> DocumentSnapshot:
@@ -2686,13 +3717,7 @@ class RenderJobService:
     def _build_cancel_checker(self, plan: RenderPlan) -> Callable[[], bool]:
         def _should_cancel() -> bool:
             job = self._runtime.get_job(plan.job_id)
-            if job is not None and job.cancel_requested:
-                return True
-            return bool(
-                self._inference_runtime is not None
-                and plan.inference_task_id is not None
-                and self._inference_runtime.should_cancel(plan.inference_task_id)
-            )
+            return job is not None and job.cancel_requested
 
         return _should_cancel
 
@@ -2733,17 +3758,27 @@ class RenderJobService:
             boundary_assets=plan.boundary_assets,
             status=status,
         )
-        self._repository.upsert_active_session(
-            active_session.model_copy(
-                update={
-                    "session_status": "ready",
-                    "baseline_snapshot_id": active_session.baseline_snapshot_id or partial_snapshot.snapshot_id,
-                    "head_snapshot_id": partial_snapshot.snapshot_id,
-                    "active_job_id": None,
-                    "updated_at": datetime.now(timezone.utc),
-                }
+        with self._repository.transaction():
+            latest_session = self._repository.get_active_session() or active_session
+            partial_label = "部分完成（暂停）" if status == "paused" else "部分完成（取消）"
+            history_cursor, _ = self._repository.push_history_entry(
+                plan.document_id,
+                partial_snapshot.snapshot_id,
+                partial_label,
+                current_cursor=latest_session.history_cursor,
             )
-        )
+            self._repository.upsert_active_session(
+                latest_session.model_copy(
+                    update={
+                        "session_status": "ready",
+                        "baseline_snapshot_id": latest_session.baseline_snapshot_id or partial_snapshot.snapshot_id,
+                        "head_snapshot_id": partial_snapshot.snapshot_id,
+                        "history_cursor": history_cursor,
+                        "active_job_id": None,
+                        "updated_at": datetime.now(timezone.utc),
+                    }
+                )
+            )
         self._runtime.emit_event(
             plan.job_id,
             "checkpoint_saved",
@@ -2780,10 +3815,9 @@ class RenderJobService:
                 "changed_block_asset_ids": committed_block_asset_ids,
             },
         )
-        terminal_event = "job_paused" if status == "paused" else "job_cancelled_partial"
         terminal_message = "当前段已完成，作业已暂停并提交 partial head。" if status == "paused" else "当前段已完成，作业已取消并保留 partial head。"
-        self._cancel_inference_tracking(plan, terminal_message)
-        self._runtime.update_job(
+        terminal_event = "job_paused" if status == "paused" else "job_cancelled_partial"
+        self._publish_terminal_job_state(
             plan.job_id,
             status=status,
             message=terminal_message,
@@ -2812,11 +3846,8 @@ class RenderJobService:
         if job is not None and job.cancel_requested:
             raise _CancelledJobError("Render job cancelled.")
 
-    def _persist_runtime_job(self, job_id: str) -> None:
-        job = self._runtime.get_job(job_id)
-        if job is None:
-            return
-        existing = self._repository.get_render_job(job_id)
+    def _persist_job_snapshot(self, job: RenderJobRecord | Any) -> None:
+        existing = self._repository.get_render_job(job.job_id)
         record = RenderJobRecord(
             job_id=job.job_id,
             document_id=job.document_id,
@@ -2845,11 +3876,74 @@ class RenderJobService:
             resume_token=job.resume_token,
             updated_at=job.updated_at,
         )
-        self._repository.save_render_job(record)
+        with self._repository.transaction():
+            self._repository.save_render_job(record)
+            if job.status in {"completed", "paused", "cancelled_partial", "failed"}:
+                receipt = self._repository.get_operation_receipt_by_job_id(job.job_id)
+                if receipt is not None and receipt.status != "finished":
+                    active_session = self._repository.get_active_session()
+                    committed = bool(
+                        job.committed_document_version is not None
+                        or job.status in {"completed", "paused", "cancelled_partial"}
+                    )
+                    error_code = job.error_code
+                    error_detail = job.message if job.status == "failed" else None
+                    self._repository.upsert_operation_receipt(
+                        receipt.model_copy(
+                            update={
+                                "status": "finished",
+                                "outcome": job.status,
+                                "committed": committed,
+                                "result_document_id": job.document_id,
+                                "result_document_version": job.committed_document_version or job.result_document_version,
+                                "result_snapshot_id": (
+                                    active_session.head_snapshot_id
+                                    if active_session is not None and active_session.document_id == job.document_id
+                                    else receipt.result_snapshot_id
+                                ),
+                                "result_checkpoint_id": job.checkpoint_id,
+                                "result_state_revision": self._repository.get_state_revision(),
+                                "error_code": error_code,
+                                "error_detail": error_detail,
+                                "updated_at": datetime.now(timezone.utc),
+                            }
+                        )
+                    )
+
+    def _persist_runtime_job(self, job_id: str) -> None:
+        job = self._runtime.get_job(job_id)
+        if job is None:
+            return
+        self._persist_job_snapshot(job)
+
+    def _publish_terminal_job_state(self, job_id: str, **updates: Any) -> None:
+        """先在同一事务中落盘作业终态与操作回执，再发布内存运行态，消除 completed/accepted 可观察窗口（F10）。"""
+        job = self._runtime.get_job(job_id)
+        if job is not None:
+            terminal_snapshot = job.model_copy(
+                update={**updates, "updated_at": datetime.now(timezone.utc)},
+            )
+            self._persist_job_snapshot(terminal_snapshot)
+        self._runtime.update_job(job_id, **updates)
 
     def _mark_terminal(self, job_id: str, *, status: str, message: str) -> None:
-        self._runtime.update_job(job_id, status=status, progress=1.0 if status == "completed" else 0.0, message=message)
-        self._persist_runtime_job(job_id)
+        job = self._runtime.get_job(job_id)
+        if job is not None and status != "completed":
+            self._update_stage(
+                job_id,
+                job.current_stage,
+                state="failed",
+                current_checkpoint=job.current_checkpoint,
+                message=message,
+            )
+        updates: dict[str, Any] = {
+            "status": status,
+            "phase": "failed" if status == "failed" else ("completed" if status == "completed" else job.phase if job else "queued"),
+            "message": message,
+        }
+        if status == "completed":
+            updates["progress"] = 1.0
+        self._publish_terminal_job_state(job_id, **updates)
 
     def _handle_runtime_failure(self, plan: RenderPlan, exc: RuntimeFailure) -> None:
         report_failure(None, exc)
@@ -2868,9 +3962,8 @@ class RenderJobService:
             plan.job_id, error["code"], error["phase"], error["checkpoint"],
         )
         self._rollback_uncommitted_assets(plan.job_id)
-        if self._inference_runtime is not None and plan.inference_task_id is not None:
-            self._inference_runtime.mark_failed(task_id=plan.inference_task_id, message=error["message"], runtime_error=error)
         self._runtime.update_job(plan.job_id, error_code=error["code"], runtime_error=error)
+        self._mark_terminal(plan.job_id, status="failed", message=error["message"])
         self._runtime.emit_event(plan.job_id, "runtime_error", error)
         self._runtime.emit_event(
             plan.job_id,
@@ -2882,7 +3975,6 @@ class RenderJobService:
                 "runtime_error": error,
             },
         )
-        self._mark_terminal(plan.job_id, status="failed", message=error["message"])
 
     def _handle_unexpected_failure(self, plan: RenderPlan, phase: str, exc: Exception) -> None:
         """S4-A3: 将后台作业中未分类 Exception 统一包装为 UNEXPECTED_RUNTIME_ERROR envelope。"""
@@ -2952,11 +4044,12 @@ class RenderJobService:
         impact: TargetedRenderPlan,
         skip_render: bool = False,
         skip_compose: bool = False,
+        history_label: str = "编辑更新",
     ) -> RenderJobAcceptedResponse:
         with self._runtime.lifecycle_lock:
             return self._enqueue_edit_job_locked(
                 job_kind=job_kind, message=message, snapshot=snapshot, impact=impact,
-                skip_render=skip_render, skip_compose=skip_compose,
+                skip_render=skip_render, skip_compose=skip_compose, history_label=history_label,
             )
 
     def _enqueue_edit_job_locked(
@@ -2968,6 +4061,7 @@ class RenderJobService:
         impact: TargetedRenderPlan,
         skip_render: bool = False,
         skip_compose: bool = False,
+        history_label: str = "编辑更新",
     ) -> RenderJobAcceptedResponse:
         if self._capability_provider is not None and not self._capability_provider().get("edit", True):
             raise ProjectReadOnlyError("Project is read-only degraded; editing is unavailable.")
@@ -2983,7 +4077,16 @@ class RenderJobService:
         if snapshot.document_version != current_head.document_version + 1:
             raise SnapshotStateError("The document head changed while the edit was being planned.")
         if self._stored_voice_binding_validator is not None:
-            for segment in snapshot.segments:
+            # 仅校验本次需渲染或尚无有效音频的段；保留旧音频且未重推理的段允许暂存 reference_missing 状态
+            segments_to_validate = [
+                segment
+                for segment in snapshot.segments
+                if (
+                    segment.segment_id in impact.target_segment_ids
+                    or (not skip_render and (segment.render_status != "ready" or not segment.render_asset_id))
+                )
+            ]
+            for segment in segments_to_validate:
                 binding = self._render_config_resolver._resolve_voice_binding(snapshot=snapshot, segment=segment)
                 self._stored_voice_binding_validator(binding)
         request = self._require_initialize_request(active_session)
@@ -3011,6 +4114,7 @@ class RenderJobService:
             change_reason=impact.change_reason,
             skip_render=skip_render,
             skip_compose=skip_compose,
+            history_label=history_label,
         )
         self._repository.upsert_active_session(
             active_session.model_copy(
@@ -3043,7 +4147,15 @@ class RenderJobService:
         if self._run_jobs_in_background:
             worker = threading.Thread(target=self.run_edit_job, args=(job.job_id,), daemon=True)
             worker.start()
-        return RenderJobAcceptedResponse(job=self.get_job(job.job_id) or job)
+        accepted_job = job.model_copy(
+            deep=True,
+            update={
+                "status": "preparing" if job.status == "queued" else job.status,
+                "phase": "queued",
+                "current_stage": "model",
+            },
+        )
+        return RenderJobAcceptedResponse(job=accepted_job)
 
     def _enqueue_configuration_job(
         self,
@@ -3082,6 +4194,19 @@ class RenderJobService:
             impact=impact,
         )
 
+    @staticmethod
+    def _segment_raw_config_key(
+        resolver: RenderConfigResolver,
+        snapshot: DocumentSnapshot,
+        segment: EditableSegment,
+    ) -> tuple[dict[str, object], dict[str, object]]:
+        profile = resolver._resolve_render_profile(snapshot=snapshot, segment=segment)
+        binding = resolver._resolve_voice_binding(snapshot=snapshot, segment=segment)
+        return (
+            profile.model_dump(mode="json", exclude={"render_profile_id", "scope"}),
+            binding.model_dump(mode="json", exclude={"voice_binding_id", "scope"}),
+        )
+
     def _collect_changed_segment_ids(
         self,
         *,
@@ -3089,20 +4214,42 @@ class RenderJobService:
         after_snapshot: DocumentSnapshot,
     ) -> set[str]:
         self._preserve_custom_reference_bindings(before_snapshot, after_snapshot)
-        before_segments = {segment.segment_id for segment in before_snapshot.segments}
+        before_by_id = {segment.segment_id: segment for segment in before_snapshot.segments}
         changed_segment_ids: set[str] = set()
         for segment in after_snapshot.segments:
-            if segment.segment_id not in before_segments:
+            before_seg = before_by_id.get(segment.segment_id)
+            if before_seg is None:
                 changed_segment_ids.add(segment.segment_id)
                 continue
-            before_resolved = self._render_config_resolver.resolve_segment(
-                snapshot=before_snapshot,
-                segment_id=segment.segment_id,
-            )
-            after_resolved = self._render_config_resolver.resolve_segment(
-                snapshot=after_snapshot,
-                segment_id=segment.segment_id,
-            )
+            try:
+                after_resolved = self._render_config_resolver.resolve_segment(
+                    snapshot=after_snapshot,
+                    segment_id=segment.segment_id,
+                )
+            except EditSessionNotFoundError:
+                raise
+            except (LookupError, ValueError):
+                # 旧/新预设均缺失时，若该段配置未变且已有就绪音频则保留现状，避免误标或阻断其他段
+                if (
+                    segment.render_status == "ready"
+                    and segment.render_asset_id
+                    and self._segment_raw_config_key(self._render_config_resolver, before_snapshot, before_seg)
+                    == self._segment_raw_config_key(self._render_config_resolver, after_snapshot, segment)
+                ):
+                    continue
+                changed_segment_ids.add(segment.segment_id)
+                continue
+            try:
+                before_resolved = self._render_config_resolver.resolve_segment(
+                    snapshot=before_snapshot,
+                    segment_id=segment.segment_id,
+                )
+            except EditSessionNotFoundError:
+                raise
+            except (LookupError, ValueError):
+                # before_snapshot 引用的旧预设已删或失效，而 after_snapshot 已解析为有效预设，判定为配置变更
+                changed_segment_ids.add(segment.segment_id)
+                continue
             if before_resolved.render_context_fingerprint != after_resolved.render_context_fingerprint:
                 changed_segment_ids.add(segment.segment_id)
                 continue
@@ -3185,10 +4332,13 @@ class RenderJobService:
         return snapshot.model_copy(deep=True, update={"segments": next_segments})
 
     def _resolve_segment_assigned_render_profile_id(self, snapshot: DocumentSnapshot, segment_id: str) -> str | None:
-        return self._render_config_resolver.resolve_segment(
+        segment = next((item for item in snapshot.segments if item.segment_id == segment_id), None)
+        if segment is None:
+            raise EditSessionNotFoundError(f"Segment '{segment_id}' not found.")
+        return self._render_config_resolver._resolve_render_profile(
             snapshot=snapshot,
-            segment_id=segment_id,
-        ).render_profile.render_profile_id
+            segment=segment,
+        ).render_profile_id
 
     def _prepare_render_profile_patch(self, patch: RenderProfilePatchRequest) -> RenderProfilePatchRequest:
         reference_override = patch.reference_override
@@ -3218,10 +4368,13 @@ class RenderJobService:
         )
 
     def _resolve_segment_assigned_voice_binding_id(self, snapshot: DocumentSnapshot, segment_id: str) -> str | None:
-        return self._render_config_resolver.resolve_segment(
+        segment = next((item for item in snapshot.segments if item.segment_id == segment_id), None)
+        if segment is None:
+            raise EditSessionNotFoundError(f"Segment '{segment_id}' not found.")
+        return self._render_config_resolver._resolve_voice_binding(
             snapshot=snapshot,
-            segment_id=segment_id,
-        ).voice_binding.voice_binding_id
+            segment=segment,
+        ).voice_binding_id
 
     @staticmethod
     def _build_default_configuration(request: InitializeEditSessionRequest) -> tuple[RenderProfile, VoiceBinding]:

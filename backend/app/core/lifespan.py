@@ -11,12 +11,11 @@ from backend.app.core.path_resolution import resolve_runtime_path
 from backend.app.repositories.edit_session_repository import EditSessionRepository
 from backend.app.repositories.voice_repository import VoiceRepository
 from backend.app.services.edit_asset_store import EditAssetStore
+from backend.app.services.app_preferences_service import AppPreferencesService
 from backend.app.services.edit_session_maintenance_service import EditSessionMaintenanceService
 from backend.app.services.edit_session_runtime import EditSessionRuntime
 from backend.app.services.export_service import ExportService
 from backend.app.services.inference_params_cache import InferenceParamsCacheStore
-from backend.app.services.inference_runtime import InferenceRuntimeController
-from backend.app.services.synthesis_result_store import SynthesisResultStore
 from backend.app.services.project_library_service import ProjectLibraryService
 from backend.app.services.project_session_service import ProjectSessionService
 from backend.app.services.model_catalog import ModelCatalogService
@@ -50,7 +49,6 @@ def _ensure_windows_neo_file_association(settings) -> None:
 
 @asynccontextmanager
 async def app_lifespan(app: FastAPI):
-    from backend.app.inference.engine import PyTorchInferenceEngine
     from backend.app.inference.model_cache import PyTorchModelCache, build_model_cache_from_settings
 
     settings = app.state.settings
@@ -58,15 +56,6 @@ async def app_lifespan(app: FastAPI):
     model_cache = build_model_cache_from_settings(
         settings=settings,
         model_cache_cls=PyTorchModelCache,
-    )
-    inference_engine = PyTorchInferenceEngine(
-        model_cache=model_cache,
-        project_root=settings.project_root,
-    )
-    inference_runtime = InferenceRuntimeController()
-    synthesis_result_store = SynthesisResultStore(
-        project_root=settings.project_root,
-        results_dir=settings.synthesis_results_dir,
     )
     inference_params_cache_store = InferenceParamsCacheStore(
         project_root=settings.project_root,
@@ -88,6 +77,10 @@ async def app_lifespan(app: FastAPI):
         user_data_root=settings.user_data_root,
         default_projects_dir=settings.projects_dir,
     )
+    app_preferences_service = AppPreferencesService(
+        user_data_root=settings.user_data_root,
+        settings=settings,
+    )
     project_session_service = ProjectSessionService(
         user_data_root=settings.user_data_root,
         asset_store=edit_asset_store,
@@ -100,6 +93,7 @@ async def app_lifespan(app: FastAPI):
         asset_store=edit_asset_store,
         asset_pinner=project_session_service.pin_assets,
         lifecycle_lock=edit_session_runtime.lifecycle_lock,
+        app_preferences=app_preferences_service,
     )
     try:
         builtin_voices = VoiceRepository(
@@ -128,9 +122,6 @@ async def app_lifespan(app: FastAPI):
     await edit_session_maintenance_service.reconcile_on_startup()
     cleanup_task = asyncio.create_task(edit_session_maintenance_service.run_periodic_loop())
     app.state.model_cache = model_cache
-    app.state.inference_engine = inference_engine
-    app.state.inference_runtime = inference_runtime
-    app.state.synthesis_result_store = synthesis_result_store
     app.state.inference_params_cache_store = inference_params_cache_store
     app.state.edit_session_repository = edit_session_repository
     app.state.edit_asset_store = edit_asset_store
@@ -140,6 +131,7 @@ async def app_lifespan(app: FastAPI):
     app.state.edit_session_cleanup_task = cleanup_task
     app.state.project_library_service = project_library_service
     app.state.project_session_service = project_session_service
+    app.state.app_preferences_service = app_preferences_service
     warmup = ModelWarmupService(settings=settings, model_cache=model_cache, catalog=app.state.model_catalog)
     app.state.model_warmup = warmup
     warmup.start()

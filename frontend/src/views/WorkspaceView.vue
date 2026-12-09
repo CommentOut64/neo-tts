@@ -1,22 +1,22 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick, h } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
+import { ElMessage } from 'element-plus'
 import { useRoute, useRouter } from 'vue-router'
 import { useEditSession } from '@/composables/useEditSession'
-import { useInputDraft, type InputTextLanguage } from '@/composables/useInputDraft'
+import { useInputDraft } from '@/composables/useInputDraft'
 import { useInferenceParamsCache } from '@/composables/useInferenceParamsCache'
 import { buildInitializeRequest } from '@/api/editSessionContract'
-import { uploadEditSessionReferenceAudio } from '@/api/editSession'
-import WorkspaceEmptyState from '@/components/workspace/WorkspaceEmptyState.vue'
+import { materializeCheckpoint, uploadEditSessionReferenceAudio } from '@/api/editSession'
 import WorkspaceFailedState from '@/components/workspace/WorkspaceFailedState.vue'
-import WorkspaceInitForm from '@/components/workspace/WorkspaceInitForm.vue'
 import ParameterPanelHost from '@/components/workspace/ParameterPanelHost.vue'
 import WorkspaceEditorHost from '@/components/workspace/WorkspaceEditorHost.vue'
 import MainActionButton from '@/components/workspace/MainActionButton.vue'
+import GlobalParameterPanel from '@/components/workspace/parameter-panel/GlobalParameterPanel.vue'
 import WaveformStrip from '@/components/workspace/WaveformStrip.vue'
 import TransportControlBar from '@/components/workspace/TransportControlBar.vue'
 import RenderJobProgressBar from '@/components/workspace/RenderJobProgressBar.vue'
-import { fetchVoices } from '@/api/voices'
+import { getModelCatalogTree } from '@/api/modelCatalog'
+import { buildVoiceProfilesFromCatalog } from '@/features/catalogVoiceProfiles'
 import {
   buildReferenceSelectionEntry,
   resolveReferenceSelectionBySource,
@@ -25,28 +25,31 @@ import {
 } from '@/features/reference-binding'
 import type { ReferenceSelectionByBinding, VoiceProfile } from '@/types/tts'
 import { useRuntimeState } from '@/composables/useRuntimeState'
-import { formatRuntimeError } from '@/utils/runtimeErrorMapper'
+import { useErrorPresenter } from '@/composables/useErrorPresenter'
 import { resolveInitializeReferenceAudioPath } from '@/utils/referenceAudioSelection'
 import { useParameterPanel } from '@/composables/useParameterPanel'
+import { useGlobalInitConfig } from '@/composables/useGlobalInitConfig'
+import { useAppSettings } from '@/composables/useAppSettings'
 import { useWorkspaceDialogState } from '@/composables/useWorkspaceDialogState'
 import ExportDialog from '@/components/workspace/ExportDialog.vue'
-import ParameterDraftConfirm from '@/components/workspace/ParameterDraftConfirm.vue'
 import { resolveWorkspaceEntryAction } from '@/components/workspace/sessionHandoff'
 import { createRebuildPromptGate } from '@/components/workspace/rebuildPromptGate'
-import { buildTextLanguageResolutionDialogModel } from '@/utils/textLanguageResolution'
 import ReadOnlyCapabilityBanner from '@/components/project/ReadOnlyCapabilityBanner.vue'
 import { useProjectController } from '@/composables/useProjectController'
+import { useWorkspaceEditor } from '@/composables/useWorkspaceEditor'
 import { useWorkspaceDraftPersistence } from '@/composables/useWorkspaceDraftPersistence'
-import { useWorkspaceLightEdit } from '@/composables/useWorkspaceLightEdit'
-import { useWorkspaceReorderDraft } from '@/composables/useWorkspaceReorderDraft'
+import { normalizeLegacyEnvelopeToWorking } from '@/utils/workspaceDocKernel'
+import { buildSegmentDisplayText } from '@/utils/segmentTextDisplay'
 import type { ProjectPayload } from '@/types/projects'
 
 const route = useRoute()
 const router = useRouter()
+const appSettings = useAppSettings()
 const {
   sessionStatus,
   discoverSession,
   initialize,
+  refreshFormalSessionState,
   clearSession,
   resetSessionState,
   backfillInputDraftFromAppliedText,
@@ -70,19 +73,31 @@ const {
   source,
   consumeRebuildHandoff,
   setText,
-  setTextLanguage,
 } = useInputDraft()
-const { currentRenderJob, recoverableCheckpoint, isResumingCheckpoint, resumeJob, lastRuntimeError } = useRuntimeState()
+const {
+  currentRenderJob,
+  recoverableCheckpoint,
+  isResumingCheckpoint,
+  resumeJob,
+  clearPausedCheckpointState,
+  lastRuntimeError,
+} = useRuntimeState()
+const isMaterializingCheckpoint = ref(false)
+const { presentError } = useErrorPresenter()
 
-watch(lastRuntimeError, (runtimeErr) => {
-  if (runtimeErr) {
-    ElMessage.error(formatRuntimeError(runtimeErr).summary)
-  }
-})
+watch(
+  lastRuntimeError,
+  (runtimeErr) => {
+    if (runtimeErr) {
+      presentError(runtimeErr, { operation: '推理任务' })
+    }
+  },
+  { immediate: true },
+)
 const parameterPanel = useParameterPanel()
+const globalConfig = useGlobalInitConfig()
+const editor = useWorkspaceEditor()
 const workspaceDraftPersistence = useWorkspaceDraftPersistence()
-const lightEdit = useWorkspaceLightEdit()
-const reorderDraft = useWorkspaceReorderDraft()
 const suppressRebuildPrompt = ref(false)
 const isRestoringProject = ref(false)
 const restoredProjectSession = ref(false)
@@ -100,9 +115,7 @@ const workspaceEntryAction = computed(() =>
     suppressRebuildPrompt: suppressRebuildPrompt.value,
   }),
 )
-const handoffConfirmVisible = ref(false)
 const promptedRebuildRevision = ref<number | null>(null)
-let pendingGuardedAction: (() => Promise<void>) | null = null
 const rebuildPromptGate = createRebuildPromptGate()
 const rebuildConfirmVisible = ref(false)
 const rebuildExplicitHandoff = ref(false)
@@ -116,8 +129,6 @@ function invalidateRebuildPrompt() {
   rebuildPromptGate.invalidate()
   rebuildTicket = null
   rebuildConfirmVisible.value = false
-  pendingGuardedAction = null
-  handoffConfirmVisible.value = false
 }
 
 interface WorkspaceInitParams {
@@ -306,9 +317,9 @@ function buildProjectPayload(): ProjectPayload {
     documentId,
     baseSnapshotId: snapshotId,
     inputRevision: draftRevision.value,
-    parameterPatch: parameterPanel.draftPatch.value as Record<string, unknown>,
-    stagedOrder: reorderDraft.stagedOrder.value,
-    segmentTextDrafts: lightEdit.exportSegmentTextDrafts(),
+    parameterPatch: {},
+    stagedOrder: null,
+    segmentDiff: editor.baseline.value?.documentId === documentId ? editor.exportDraftDiff() : null,
     inputDraft: {
       text: text.value,
       draftRevision: draftRevision.value,
@@ -358,13 +369,7 @@ function buildProjectPayload(): ProjectPayload {
         segment_id: segment.segment_id,
         position,
         group_id: segment.group_id,
-        text: {
-          stem: segment.stem,
-          terminal_raw: segment.terminal_raw ?? "",
-          terminal_closer_suffix: segment.terminal_closer_suffix ?? "",
-          terminal_source: segment.terminal_source ?? "synthetic",
-          text_language: segment.text_language,
-        },
+        text: segment.text ?? buildSegmentDisplayText(segment),
         binding: voiceBindings.value.find((binding) => binding.voice_binding_id === segment.voice_binding_id) ?? {},
         parameters: segment.inference_override,
         status: {
@@ -412,9 +417,8 @@ function clearLocalProjectDrafts() {
   const alreadySuppressed = suppressRebuildPrompt.value
   suppressRebuildPrompt.value = true
   workspaceDraftPersistence.clearAllSnapshots()
-  lightEdit.clearAll()
   parameterPanel.discardDraft()
-  reorderDraft.clearDraft()
+  editor.reset()
   setText("")
   if (!alreadySuppressed) {
     void nextTick(() => { suppressRebuildPrompt.value = false })
@@ -444,9 +448,7 @@ async function restoreProjectIntoWorkspace(
     clearLocalProjectDrafts()
   }
   const hadLocalTextInput = text.value.trim().length > 0 && draftRevision.value > 0
-  const hadLocalParameterDraft = parameterPanel.hasDirty.value
-  const hadLocalLightEditDraft = lightEdit.dirtyCount.value > 0
-  const hadLocalReorderDraft = reorderDraft.hasDraft.value
+  const hadLocalEditorDraft = editor.hasPendingChanges.value
   const rawDraft = project && typeof project.draft_payload === "object"
     ? project.draft_payload
     : null
@@ -455,9 +457,8 @@ async function restoreProjectIntoWorkspace(
   // before adopting any draft layers, and keep local drafts on conflict.
   try {
     await discoverSession()
+    await editor.hydrateFromSession({ force: true, restoreLocalDraft: false })
     const currentDocumentId = snapshot.value?.document_id ?? null
-    const currentSegmentIds = (snapshot.value?.segments ?? segments.value).map((s) => s.segment_id)
-    const segmentIdSet = new Set(currentSegmentIds)
     const isEnvelopeCompatible = Boolean(
       restoredEnvelope &&
       (!currentDocumentId || restoredEnvelope.documentId === currentDocumentId),
@@ -484,27 +485,18 @@ async function restoreProjectIntoWorkspace(
       backfillInputDraftFromAppliedText(appliedText.value)
     }
 
-    if (isEnvelopeCompatible && restoredEnvelope) {
-      if (!hadLocalParameterDraft) {
-        parameterPanel.restoreDraftPatch(restoredEnvelope.parameterPatch)
-      }
-      if (!hadLocalLightEditDraft) {
-        const compatibleSegmentDrafts = Object.fromEntries(
-          Object.entries(restoredEnvelope.segmentTextDrafts).filter(([segId]) => segmentIdSet.has(segId)),
+    if (isEnvelopeCompatible && restoredEnvelope && !hadLocalEditorDraft) {
+      if (restoredEnvelope.segmentDiff) {
+        editor.restoreDraftDiff(restoredEnvelope.segmentDiff)
+      } else if (editor.baseline.value) {
+        // 旧 Envelope 缺 segmentDiff 时一次性将 parameterPatch / stagedOrder 归一到 working
+        const normalized = normalizeLegacyEnvelopeToWorking(
+          editor.baseline.value,
+          editor.working.value,
+          restoredEnvelope.parameterPatch,
+          restoredEnvelope.stagedOrder,
         )
-        lightEdit.restoreSegmentTextDrafts(compatibleSegmentDrafts)
-      }
-      if (!hadLocalReorderDraft && Array.isArray(restoredEnvelope.stagedOrder)) {
-        const staged = restoredEnvelope.stagedOrder
-        const matchesAllSegments =
-          staged.length === currentSegmentIds.length &&
-          staged.every((id) => segmentIdSet.has(id)) &&
-          new Set(staged).size === currentSegmentIds.length
-        if (matchesAllSegments) {
-          reorderDraft.setStagedOrder(staged, currentSegmentIds)
-        } else {
-          reorderDraft.clearDraft()
-        }
+        editor.doc.value = { ...editor.doc.value, working: normalized }
       }
     }
   } finally {
@@ -524,18 +516,17 @@ const unregisterProjectHooks = projectController.registerWorkspaceHooks({
   resetSession: () => {
     invalidateRebuildPrompt()
     resetSessionState()
+    editor.reset()
     restoredProjectSession.value = false
   },
 })
 
+// 工程标脏仅监听三个标量（draftRevision / documentVersion / editor.draftSignature），移除 8 源 deep watch
 watch(
   [
     draftRevision,
     documentVersion,
-    () => parameterPanel.draftPatch.value,
-    () => lightEdit.draftTextBySegmentId.value,
-    () => reorderDraft.stagedOrder.value,
-    sessionStatus,
+    () => editor.draftSignature.value,
   ],
   () => {
     if (
@@ -548,7 +539,6 @@ watch(
       projectController.markDirty(true)
     }
   },
-  { deep: true },
 )
 
 function applyVoiceDefaults(params: WorkspaceInitParams, voice: VoiceProfile | null): WorkspaceInitParams {
@@ -663,19 +653,20 @@ watch(
 async function hydrateWorkspaceRoute() {
   try {
     const pendingRestore = projectController.consumePendingRestore()
-    const [, , loadedVoices] = pendingRestore
+    const [, , loadedTree] = pendingRestore
       ? await Promise.all([
           Promise.resolve(null),
           Promise.resolve(),
-          fetchVoices(),
+          getModelCatalogTree(),
         ])
       : await Promise.all([
           projectController.hydrateState(),
           discoverSession(),
-          fetchVoices(),
+          getModelCatalogTree(),
         ])
-    voices.value = loadedVoices
-    parameterPanel.setVoices(loadedVoices)
+    voices.value = buildVoiceProfilesFromCatalog(loadedTree)
+    parameterPanel.setVoices(voices.value)
+    await globalConfig.hydrateCatalogAndConfig()
     if (voices.value.length > 0) {
       isRestoring.value = true
       const cached = await restoreCache()
@@ -686,9 +677,12 @@ async function hydrateWorkspaceRoute() {
         : p && typeof p.voice === 'string'
           ? p.voice
           : null
-      const initialVoiceId = cachedVoiceId && voices.value.some(v => v.name === cachedVoiceId)
-        ? cachedVoiceId
-        : voices.value[0].name
+      const configModelId = globalConfig.config.value.model_id
+      const initialVoiceId = configModelId && voices.value.some(v => v.name === configModelId)
+        ? configModelId
+        : cachedVoiceId && voices.value.some(v => v.name === cachedVoiceId)
+          ? cachedVoiceId
+          : voices.value[0].name
 
       let nextParams: WorkspaceInitParams = {
         ...initParams.value,
@@ -735,56 +729,13 @@ async function hydrateWorkspaceRoute() {
   }
 }
 
-function handleInitParamsChange(nextParams: WorkspaceInitParams) {
-  initParams.value = syncReferenceSelectionForCurrentVoice({
-    ...nextParams,
-    text_lang: textLanguage.value,
-  })
-}
-
-async function handleRequestTextLanguageChange(nextLanguage: InputTextLanguage) {
-  const currentLanguage = textLanguage.value
-  if (nextLanguage === currentLanguage) {
-    return
-  }
-
-  const dialogModel = buildTextLanguageResolutionDialogModel(currentLanguage, nextLanguage)
-
-  try {
-    await ElMessageBox.confirm(
-      h('div', { class: 'space-y-3 leading-6' }, [
-        h('p', { class: 'text-sm text-foreground' }, dialogModel.intro),
-        h('div', { class: 'rounded-md border border-border bg-muted/30 p-3' }, [
-          h('p', { class: 'text-xs font-semibold text-foreground' }, dialogModel.currentOption.actionLabel),
-          h('p', { class: 'mt-1 text-xs text-muted-fg' }, dialogModel.currentOption.description),
-        ]),
-        h('div', { class: 'rounded-md border border-accent/30 bg-accent/5 p-3' }, [
-          h('p', { class: 'text-xs font-semibold text-foreground' }, dialogModel.nextOption.actionLabel),
-          h('p', { class: 'mt-1 text-xs text-muted-fg' }, dialogModel.nextOption.description),
-        ]),
-      ]),
-      dialogModel.title,
-      {
-        confirmButtonText: dialogModel.nextOption.actionLabel,
-        cancelButtonText: dialogModel.currentOption.actionLabel,
-        distinguishCancelAndClose: true,
-        closeOnClickModal: false,
-        closeOnPressEscape: false,
-        lockScroll: false,
-      },
-    )
-  } catch {
-    return
-  }
-
-  setTextLanguage(nextLanguage)
-}
 
 onMounted(() => {
   void hydrateWorkspaceRoute()
 })
 
 onBeforeUnmount(() => {
+  globalConfig.consumeAutoStartGenerate()
   invalidateRebuildPrompt()
   unregisterProjectHooks()
   closeExportDialog()
@@ -800,48 +751,15 @@ watch(
 )
 
 async function requestParameterDraftResolution(action: () => Promise<void>) {
-  if (pendingGuardedAction) return
-  if (!parameterPanel.hasDirty.value) {
-    await action()
-    return
-  }
-
-  pendingGuardedAction = action
-  handoffConfirmVisible.value = true
-}
-
-function clearPendingGuardedAction() {
-  pendingGuardedAction = null
-  handoffConfirmVisible.value = false
-}
-
-function cancelParameterDraftResolution() {
-  clearPendingGuardedAction()
-  invalidateRebuildPrompt()
-}
-
-async function runPendingGuardedAction() {
-  const action = pendingGuardedAction
-  clearPendingGuardedAction()
-  if (action) {
-    await action()
-  }
-}
-
-async function handleDiscardDraftAndContinue() {
-  parameterPanel.discardDraft()
-  await runPendingGuardedAction()
-}
-
-async function handleSubmitDraftAndContinue() {
-  await parameterPanel.submitDraft()
-  await runPendingGuardedAction()
+  await action()
 }
 
 const handleInit = async () => {
-  if (!initParams.value.voice_id || !text.value) return
+  const hasModelIdentity =
+    Boolean(globalConfig.config.value.model_id) || Boolean(initParams.value.voice_id)
+  if (!hasModelIdentity || !text.value.trim()) return
   if (projectFileReadOnly.value) {
-    ElMessage.error("当前导入项目处于只读降级状态，不能重新初始化会话")
+    ElMessage.error("当前项目处于只读降级状态，不能重新初始化")
     return
   }
   // A restored project must use its installed active session.  If hydration
@@ -851,7 +769,7 @@ const handleInit = async () => {
     await discoverSession()
     const refreshedStatus: string = sessionStatus.value
     if (refreshedStatus !== "ready") {
-      ElMessage.error("项目会话尚未恢复，已取消重新初始化")
+      ElMessage.error("项目尚未恢复，已取消重新初始化")
       return
     }
   }
@@ -859,7 +777,7 @@ const handleInit = async () => {
     try {
       await clearSession()
     } catch (err) {
-      ElMessage.error(`清理旧会话失败: ${(err as Error).message}`)
+      presentError(err, { operation: '清理工作区', surface: 'toast' })
       return
     }
   }
@@ -908,7 +826,7 @@ const handleInit = async () => {
       },
     })
   } catch (err) {
-    ElMessage.error(`参考音频上传失败: ${(err as Error).message}`)
+    presentError(err, { operation: '上传参考音频', surface: 'toast' })
     return
   }
 
@@ -928,22 +846,41 @@ const handleInit = async () => {
     })
   }
 
-  const accepted = await initialize(buildInitializeRequest({
+  const initRequest = buildInitializeRequest({
     text: text.value,
-    voiceId: initParams.value.voice_id,
+    voiceId: globalConfig.config.value.model_id || initParams.value.voice_id,
+    modelId: globalConfig.config.value.model_id || initParams.value.voice_id,
+    modelRevision: globalConfig.config.value.model_revision,
+    presetId: globalConfig.config.value.preset_id || null,
+    presetRevision: globalConfig.config.value.preset_revision,
     textLang: initParams.value.text_lang,
-    speed: initParams.value.speed,
-    temperature: initParams.value.temperature,
-    topP: initParams.value.top_p,
-    topK: initParams.value.top_k,
-    noiseScale: initParams.value.noise_scale,
-    pauseLength: initParams.value.pause_length,
+    speed: globalConfig.config.value.speed,
+    temperature: globalConfig.config.value.temperature,
+    topP: globalConfig.config.value.top_p,
+    topK: globalConfig.config.value.top_k,
+    noiseScale: globalConfig.config.value.noise_scale,
+    pauseLength: globalConfig.config.value.pause_length,
     refSource: effectiveReferenceSelection.source,
     refText: effectiveReferenceSelection.ref_text,
     refLang: effectiveReferenceSelection.ref_lang,
     customRefFile: initParams.value.custom_ref_file,
     customRefPath: customReferenceAudioPath ?? null,
-  }, selectedVoice.value ? { refAudio: selectedVoice.value.ref_audio } : undefined))
+  }, selectedVoice.value ? { refAudio: selectedVoice.value.ref_audio } : undefined)
+  if (!appSettings.preferences.value) {
+    await appSettings.loadAll(Boolean(appSettings.loadError.value))
+  }
+  const textDefaults = appSettings.preferences.value?.text_defaults
+  if (!textDefaults) {
+    presentError(
+      new Error(appSettings.loadError.value || '全局切分设置不可用，请重试或检查设置后继续'),
+      { operation: '读取切分设置', surface: 'toast' },
+    )
+    return
+  }
+  initRequest.split_soft_max_chars = textDefaults.soft_max_chars
+  initRequest.split_hard_max_chars = textDefaults.hard_max_chars
+  initRequest.split_merge_short_within_line = textDefaults.merge_short_within_line
+  const accepted = await initialize(initRequest)
 
   if (accepted) {
     rememberSessionInitialText(text.value)
@@ -955,7 +892,6 @@ async function promptWorkspaceRebuild(
   currentRevision: number,
   options: { explicitHandoff?: boolean } = {},
 ) {
-  if (pendingGuardedAction) return
   const ticket = rebuildPromptGate.begin(rebuildContext())
   if (!ticket) return
   rebuildTicket = ticket
@@ -977,57 +913,62 @@ async function confirmWorkspaceRebuild() {
 
 async function resumeCheckpoint() {
   try {
+    if (editor.activePausedCheckpoint.value) {
+      const ok = await editor.resumeCheckpoint()
+      if (!ok && editor.lastError.value) {
+        ElMessage.error(editor.lastError.value)
+      }
+      return
+    }
     await resumeJob()
   } catch (error) {
-    ElMessage.error(`继续生成失败：${formatRuntimeError(error).summary}`)
+    presentError(error, { operation: '继续生成' })
+  }
+}
+
+async function abandonPausedCheckpoint() {
+  const checkpoint = editor.activePausedCheckpoint.value ?? recoverableCheckpoint.value
+  if (!checkpoint || isMaterializingCheckpoint.value || isResumingCheckpoint.value || projectFileReadOnly.value) {
+    return
+  }
+  isMaterializingCheckpoint.value = true
+  try {
+    if (editor.activePausedCheckpoint.value) {
+      const ok = await editor.abandonPausedCheckpoint()
+      if (!ok && editor.lastError.value) {
+        ElMessage.error(editor.lastError.value)
+      }
+      return
+    }
+    await materializeCheckpoint(checkpoint.checkpoint_id, {
+      document_id: checkpoint.document_id,
+      base_document_version: checkpoint.document_version,
+      working_snapshot_id: checkpoint.working_snapshot_id,
+    })
+    await refreshFormalSessionState()
+    clearPausedCheckpointState()
+  } catch (error) {
+    presentError(error, { operation: '放弃续跑' })
+  } finally {
+    isMaterializingCheckpoint.value = false
   }
 }
 
 watch(rebuildContext, () => invalidateRebuildPrompt(), { flush: 'sync' })
 
-const handleUploadCustomRef = async (file: File) => {
-  try {
-    const response = await uploadEditSessionReferenceAudio(file)
-    initParams.value = syncReferenceSelectionForCurrentVoice({
-      ...initParams.value,
-      custom_ref_path: response.reference_audio_path,
-      referenceSelectionsByBinding: upsertReferenceSelectionByBinding({
-        selections: initParams.value.referenceSelectionsByBinding,
-        voiceId: initParams.value.voice_id,
-        entry: buildReferenceSelectionEntry({
-          source: "custom",
-          sessionReferenceAssetId: response.reference_asset_id,
-          customRefPath: response.reference_audio_path,
-          refText: initParams.value.ref_text,
-          refLang: initParams.value.ref_lang,
-          referenceAudioFingerprint: response.reference_audio_fingerprint,
-          referenceTextFingerprint: response.reference_text_fingerprint,
-        }),
-      }),
-    })
-    ElMessage.success(`参考音频已上传：${response.filename}`)
-  } catch (err) {
-    initParams.value = syncReferenceSelectionForCurrentVoice({
-      ...initParams.value,
-      custom_ref_path: null,
-    })
-    ElMessage.error(`参考音频上传失败: ${(err as Error).message}`)
-  }
+async function handlePresetSaved() {
+  await globalConfig.hydrateCatalogAndConfig({ force: true })
+  parameterPanel.refreshPresetTree(globalConfig.catalogTree.value)
 }
 
-const handleResetParams = () => {
-  const v = voices.value.find((v) => v.name === initParams.value.voice_id)
-  if (v && v.defaults) {
-    initParams.value = syncReferenceSelectionForCurrentVoice({
-      ...applyVoiceDefaults(initParams.value, v),
-      ref_source: 'preset',
-      custom_ref_path: null,
-      ref_text: v.ref_text || '',
-      ref_lang: v.ref_lang || 'auto',
-    })
+async function handlePresetDelete(payload: { modelId: string; presetId: string }) {
+  const ok = await parameterPanel.deletePresetInScope(payload.modelId, payload.presetId)
+  if (ok) {
+    ElMessage.success('预设已删除')
+    await globalConfig.hydrateCatalogAndConfig({ force: true })
+    parameterPanel.refreshPresetTree(globalConfig.catalogTree.value)
   }
 }
-
 watch(
   () => ({
     bootstrapping: isBootstrappingWorkspace.value,
@@ -1051,18 +992,50 @@ watch(
     }
     if (projectFileReadOnly.value) {
       if (explicitHandoff) {
-        ElMessage.warning('当前工程处于只读降级状态，不能重新初始化会话')
+        ElMessage.warning('当前工程处于只读降级状态，不能重新初始化')
       }
       return
     }
     if (projectController.renderJobActive.value) {
       if (explicitHandoff) {
-        ElMessage.warning('后台渲染任务进行中，请先暂停或取消后再重建会话')
+        ElMessage.warning('后台渲染任务进行中，请先暂停或取消后再重建')
       }
       return
     }
 
     await promptWorkspaceRebuild(revision, { explicitHandoff })
+  },
+  { immediate: true },
+)
+
+// 「开始生成」直达：/text-input 已配置好全局默认，进入工作区即启动首次渲染
+let autoStartConsumed = false
+watch(
+  () => [isBootstrappingWorkspace.value, sessionStatus.value] as const,
+  async ([bootstrapping, status]) => {
+    if (bootstrapping) return
+    if (autoStartConsumed) return
+    if (!globalConfig.pendingAutoStartGenerate.value) return
+    autoStartConsumed = true
+    globalConfig.consumeAutoStartGenerate()
+    if (status !== 'empty') return
+    if (!text.value.trim()) {
+      ElMessage.warning('正文为空，无法开始生成')
+      return
+    }
+    if (projectFileReadOnly.value) {
+      ElMessage.warning('当前工程处于只读降级状态，不能开始生成')
+      return
+    }
+    if (projectController.renderJobActive.value) {
+      ElMessage.warning('后台渲染任务进行中，请先暂停或取消后再开始生成')
+      return
+    }
+    if (!globalConfig.canStartGenerate.value) {
+      ElMessage.warning('请先在「项目默认配置」中选择可用的模型与预设')
+      return
+    }
+    await handleInit()
   },
   { immediate: true },
 )
@@ -1078,14 +1051,30 @@ watch(
         v-else-if="sessionStatus === 'ready'"
         :voices="voices"
       />
-      <WorkspaceInitForm
+      <GlobalParameterPanel
         v-else
-        :model-value="initParams"
-        :voices="voices"
-        @update:model-value="handleInitParamsChange"
-        @request-text-language-change="handleRequestTextLanguageChange"
-        @upload-custom-ref="handleUploadCustomRef"
-        @reset="handleResetParams"
+        :tree="globalConfig.catalogTree.value"
+        :model-id="globalConfig.config.value.model_id"
+        :preset-id="globalConfig.config.value.preset_id"
+        :speed="globalConfig.config.value.speed"
+        :temperature="globalConfig.config.value.temperature"
+        :top-p="globalConfig.config.value.top_p"
+        :top-k="globalConfig.config.value.top_k"
+        :noise-scale="globalConfig.config.value.noise_scale"
+        :pause-length="globalConfig.config.value.pause_length"
+        :loading="globalConfig.isLoadingCatalog.value"
+        :disabled="projectFileReadOnly || projectController.renderJobActive.value"
+        @update:model="globalConfig.selectModel($event)"
+        @update:preset="globalConfig.selectPreset($event.modelId, $event.presetId)"
+        @update:param="
+          globalConfig.updateParam(
+            $event.field as 'speed' | 'temperature' | 'top_p' | 'top_k' | 'noise_scale' | 'pause_length',
+            $event.value,
+          )
+        "
+        @apply-preset-defaults="globalConfig.applyPresetDefaults()"
+        @preset-saved="handlePresetSaved"
+        @delete-preset="handlePresetDelete"
       />
     </aside>
     
@@ -1098,14 +1087,30 @@ watch(
         @save-as="projectController.handleSaveProjectAs()"
       />
       <div v-if="isBootstrappingWorkspace" class="h-full"></div>
-      <WorkspaceEmptyState 
-        v-else-if="sessionStatus === 'empty'" 
-        :text="text" 
-        :can-submit="!projectFileReadOnly && !!initParams.voice_id && !!text"
-        @submit="handleInit" 
-        @open-project="projectController.handleOpenProject(router)"
-        @go-projects="router.push('/projects')"
-      />
+      <div
+        v-else-if="sessionStatus === 'empty'"
+        class="h-full flex flex-col items-center justify-center gap-3 rounded-card border border-dashed border-border bg-card p-6 text-center"
+      >
+        <h2 class="text-lg font-semibold text-foreground">尚未开始生成</h2>
+        <p class="max-w-md text-sm text-muted-fg">
+          左侧已就绪的「项目默认配置」可以直接开始生成；也可以回到文本输入页调整正文与切分。
+        </p>
+        <div class="flex items-center gap-2">
+          <el-button
+            type="primary"
+            :disabled="
+              !globalConfig.canStartGenerate.value ||
+              !text.trim() ||
+              projectFileReadOnly ||
+              projectController.renderJobActive.value
+            "
+            @click="handleInit"
+          >
+            开始生成
+          </el-button>
+          <el-button plain @click="router.push('/text-input')">返回文本输入</el-button>
+        </div>
+      </div>
       <WorkspaceFailedState v-else-if="sessionStatus === 'failed'" />
       
       <div v-else-if="sessionStatus === 'ready' || sessionStatus === 'initializing'" class="w-full flex-1 min-h-0 flex flex-col pt-2 gap-3">
@@ -1118,14 +1123,20 @@ watch(
         <!-- 底部传输控制 + 主按钮 -->
         <div v-if="recoverableCheckpoint && !currentRenderJob" class="mb-3 flex items-center justify-between gap-3 rounded border border-accent/30 px-4 py-3 text-sm" role="status">
           <span>发现可恢复的生成进度：已完成 {{ recoverableCheckpoint.completed_segment_ids.length }} / {{ recoverableCheckpoint.completed_segment_ids.length + recoverableCheckpoint.remaining_segment_ids.length }} 段</span>
-          <el-button type="primary" :loading="isResumingCheckpoint" :disabled="projectFileReadOnly || isResumingCheckpoint" @click="resumeCheckpoint">继续生成</el-button>
+          <div class="flex items-center gap-2 shrink-0">
+            <el-button :loading="isMaterializingCheckpoint" :disabled="projectFileReadOnly || isResumingCheckpoint || isMaterializingCheckpoint" @click="abandonPausedCheckpoint">放弃续跑并继续编辑</el-button>
+            <el-button type="primary" :loading="isResumingCheckpoint" :disabled="projectFileReadOnly || isResumingCheckpoint || isMaterializingCheckpoint" @click="resumeCheckpoint">继续生成</el-button>
+          </div>
+        </div>
+        <div v-if="currentRenderJob?.status === 'failed'" class="shrink-0">
+          <RenderJobProgressBar />
         </div>
         <div class="shrink-0 mb-4 flex items-center gap-3">
           <MainActionButton :session-status="sessionStatus" />
 
           <!-- 右侧进度/播放控制区域（去除了原本的外层包装 div） -->
           <div class="flex-1 min-w-0 flex">
-            <RenderJobProgressBar v-if="currentRenderJob && !['completed', 'failed', 'cancelled_partial'].includes(currentRenderJob.status)" />
+            <RenderJobProgressBar v-if="currentRenderJob && !['completed', 'cancelled_partial', 'failed'].includes(currentRenderJob.status)" />
             <TransportControlBar v-else />
           </div>
         </div>
@@ -1134,17 +1145,11 @@ watch(
   </div>
 
   <ExportDialog v-model:visible="exportDialogVisible" />
-  <el-dialog :model-value="rebuildConfirmVisible" :title="rebuildExplicitHandoff ? '结束当前会话并重新初始化' : '用当前输入稿重建会话'" width="480px" :close-on-click-modal="false" :close-on-press-escape="false" :lock-scroll="false" @update:model-value="invalidateRebuildPrompt">
-    <p>{{ rebuildExplicitHandoff ? '当前已有活动语音合成会话，将结束当前会话并用文本输入页内容重新初始化，是否继续？' : '检测到文本输入页已有更新稿，是否用当前输入稿重建语音合成会话？' }}</p>
+  <el-dialog :model-value="rebuildConfirmVisible" :title="rebuildExplicitHandoff ? '结束当前工作区并重新初始化' : '用当前输入稿重建工作区'" width="480px" :close-on-click-modal="false" :close-on-press-escape="false" :lock-scroll="false" @update:model-value="invalidateRebuildPrompt">
+    <p>{{ rebuildExplicitHandoff ? '当前已有活动工作区，将结束它并用文本输入页内容重新初始化，是否继续？' : '检测到文本输入页已有更新稿，是否用当前输入稿重建工作区？' }}</p>
     <template #footer>
       <el-button @click="invalidateRebuildPrompt">暂不重建</el-button>
-      <el-button type="primary" @click="confirmWorkspaceRebuild">重建会话</el-button>
+      <el-button type="primary" @click="confirmWorkspaceRebuild">重建工作区</el-button>
     </template>
   </el-dialog>
-  <ParameterDraftConfirm
-    :visible="handoffConfirmVisible"
-    @cancel="cancelParameterDraftResolution"
-    @discard="handleDiscardDraftAndContinue"
-    @submit="handleSubmitDraftAndContinue"
-  />
 </template>

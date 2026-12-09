@@ -1,14 +1,21 @@
 import json
+import os
 import subprocess
 import sys
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
+from backend.app.schemas.preferences import (
+    AppPreferencesResponse,
+    AppPreferencesUpdate,
+    CacheClearResponse,
+    DiagnosticsResponse,
+    RuntimePreferences,
+)
 from backend.app.schemas.system import PrepareExitResponse, SystemVersionResponse
 from backend.app.services.app_exit_service import AppExitService
-from backend.app.services.inference_residual_service import InferenceResidualService
-from backend.app.services.synthesis_result_store import SynthesisResultStore
 from backend.app.core.logging import get_logger
 
 router = APIRouter(prefix="/v1/system", tags=["System"])
@@ -40,25 +47,169 @@ def set_model_loading(body: ModelLoadingPreferences, request: Request):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-def _build_result_store(request: Request) -> SynthesisResultStore:
-    existing = getattr(request.app.state, "synthesis_result_store", None)
-    if existing is not None:
-        return existing
+def _preferences(request: Request):
+    service = getattr(request.app.state, "app_preferences_service", None)
+    if service is None:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "RUNTIME_NOT_INITIALIZED", "message": "应用偏好服务尚未初始化。"},
+        )
+    return service
+
+
+def _preferences_response(service) -> AppPreferencesResponse:
+    doc = service.get()
+    return AppPreferencesResponse(
+        **doc.model_dump(mode="python"),
+        runtime_effective=service.runtime_effective(),
+    )
+
+
+@router.get("/app-preferences", response_model=AppPreferencesResponse)
+def get_app_preferences(request: Request):
+    return _preferences_response(_preferences(request))
+
+
+@router.put("/app-preferences", response_model=AppPreferencesResponse)
+def update_app_preferences(body: AppPreferencesUpdate, request: Request):
+    service = _preferences(request)
+    try:
+        service.update(body)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "SETTINGS_INVALID", "message": str(exc) or "设置参数无效。"},
+        ) from exc
+    except OSError as exc:
+        system_logger.error("app preferences write failed: {}", exc)
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "SETTINGS_WRITE_FAILED", "message": "设置保存失败，请查看本地日志。"},
+        ) from exc
+    return _preferences_response(service)
+
+
+@router.get("/runtime-preferences")
+def get_runtime_preferences(request: Request):
+    service = _preferences(request)
+    return {
+        "effective": service.runtime_effective().model_dump(mode="json"),
+        "preferences": service.get().runtime.model_dump(mode="json"),
+    }
+
+
+@router.put("/runtime-preferences")
+def update_runtime_preferences(body: RuntimePreferences, request: Request):
+    service = _preferences(request)
+    try:
+        service.update(AppPreferencesUpdate(runtime=body))
+    except (ValueError, OSError) as exc:
+        system_logger.error("runtime preferences write failed: {}", exc)
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "SETTINGS_INVALID", "message": str(exc) or "运行设置无效。"},
+        ) from exc
+    return {
+        "effective": service.runtime_effective().model_dump(mode="json"),
+        "preferences": service.get().runtime.model_dump(mode="json"),
+    }
+
+
+def _dir_stats(path: Path) -> tuple[int, int]:
+    entries = 0
+    total_bytes = 0
+    if not path.exists():
+        return entries, total_bytes
+    for child in path.rglob("*"):
+        try:
+            if child.is_file():
+                entries += 1
+                total_bytes += child.stat().st_size
+        except OSError:
+            continue
+    return entries, total_bytes
+
+
+@router.get("/diagnostics", response_model=DiagnosticsResponse)
+def get_diagnostics(request: Request):
+    service = _preferences(request)
     settings = request.app.state.settings
-    store = SynthesisResultStore(
-        project_root=settings.project_root,
-        results_dir=settings.synthesis_results_dir,
+    assets_dir = Path(settings.edit_session_assets_dir)
+    cache_entries, cache_bytes = _dir_stats(assets_dir)
+    staging = assets_dir / "staging"
+    previews = assets_dir / "formal" / "previews"
+    staging_entries, _ = _dir_stats(staging)
+    preview_entries, _ = _dir_stats(previews)
+    resource_items = {
+        "cnhubert": str(settings.cnhubert_base_path),
+        "bert": str(settings.bert_path),
+        "models_root": str(settings.models_root),
+    }
+    resources = {
+        key: {"path": value, "exists": Path(value).exists()}
+        for key, value in resource_items.items()
+    }
+    warmup = getattr(request.app.state, "model_warmup", None)
+    model_loading = warmup.describe() if warmup is not None and hasattr(warmup, "describe") else {}
+    return DiagnosticsResponse(
+        logs_dir=str(settings.logs_dir),
+        cache_entries=cache_entries,
+        cache_bytes=cache_bytes,
+        staging_entries=staging_entries,
+        preview_entries=preview_entries,
+        model_loading=model_loading,
+        resources=resources,
+        runtime_effective=service.runtime_effective(),
     )
-    request.app.state.synthesis_result_store = store
-    return store
 
 
-def _build_inference_residual_service(request: Request) -> InferenceResidualService:
-    return InferenceResidualService(
-        settings=request.app.state.settings,
-        runtime=request.app.state.inference_runtime,
-        result_store=_build_result_store(request),
+@router.post("/maintenance/clear-caches", response_model=CacheClearResponse)
+def clear_caches(request: Request):
+    repository = getattr(request.app.state, "edit_session_repository", None)
+    active_session = repository.get_active_session() if repository is not None else None
+    if active_session is not None:
+        runtime = getattr(request.app.state, "edit_session_runtime", None)
+        if runtime is not None and hasattr(runtime, "has_active_job") and runtime.has_active_job():
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "CACHE_CLEAR_BUSY",
+                    "message": "当前有生成任务正在进行，请先暂停或取消后再清理缓存。",
+                },
+            )
+    asset_store = getattr(request.app.state, "edit_asset_store", None)
+    if asset_store is None:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "RUNTIME_NOT_INITIALIZED", "message": "缓存服务尚未初始化。"},
+        )
+    staging_removed = int(asset_store.cleanup_expired_staging())
+    previews_removed = int(asset_store.purge_expired_preview_assets())
+    return CacheClearResponse(
+        staging_removed=staging_removed,
+        previews_removed=previews_removed,
+        message="已清理过期临时缓存；正式工程与当前生成结果未受影响。",
     )
+
+
+@router.post("/open-logs")
+def open_logs_folder(request: Request):
+    logs_dir = Path(request.app.state.settings.logs_dir).resolve()
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        if sys.platform == "win32":
+            os.startfile(str(logs_dir))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(logs_dir)])
+        else:
+            subprocess.Popen(["xdg-open", str(logs_dir)])
+    except Exception as exc:
+        system_logger.error("open logs folder failed: {}", exc)
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "LOG_DIR_UNAVAILABLE", "message": "无法打开日志目录，请查看本地日志。"},
+        ) from exc
+    return {"ok": True, "path": str(logs_dir)}
 
 
 def _build_app_exit_service(request: Request) -> AppExitService:
@@ -69,8 +220,6 @@ def _build_app_exit_service(request: Request) -> AppExitService:
         settings=request.app.state.settings,
         edit_session_repository=request.app.state.edit_session_repository,
         edit_session_runtime=request.app.state.edit_session_runtime,
-        inference_runtime=request.app.state.inference_runtime,
-        residual_service=_build_inference_residual_service(request),
         model_cache=getattr(request.app.state, "model_cache", None),
         editable_inference_gateway_cache=getattr(request.app.state, "editable_inference_gateway_cache", None),
     )

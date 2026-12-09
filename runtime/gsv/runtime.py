@@ -39,6 +39,7 @@ from .types import (
     RuntimeDescription,
     SegmentRequest,
     SegmentResult,
+    SegmentTextResult,
     SynthesisRequest,
     SynthesisResult,
 )
@@ -208,6 +209,40 @@ class GSVRuntime:
             if len(value) == 3:
                 return value
         return ("", "", "")
+
+    @runtime_entrypoint(RuntimePhase.TEXT_FRONTEND, "text.segment", "TEXT_FRONTEND_FAILED")
+    def prepare_segment_text(self, lease: ModelLease, segment: SegmentRequest, features: ReferenceFeatures, config: RenderConfig, control: Control | None = None, observer=None) -> SegmentTextResult:
+        control = control or Control(segment_id=segment.segment_id)
+        current = None
+        try:
+            current = self._enter(lease, control)
+            if control.segment_id is not None and control.segment_id != segment.segment_id:
+                raise RuntimeFailure(error_info("STALE_REQUEST", checkpoint="segment.identity", message="Segment request identity does not match its control.", control=control))
+            _validate_features(current, features, self.config.processing_revision, control)
+            check_cancelled(control, "text.start", observer)
+            primary_hint = features.metadata.get("reference_language")
+            resolution = self._language.resolve_or_reuse(
+                segment.language,
+                segment.text,
+                segment.language_resolution,
+                primary_hint=primary_hint,
+                observer=observer,
+            )
+            segment = replace(segment, language=resolution.inference_language, language_resolution=resolution)
+            with self._model_compute_lock:
+                method = getattr(current.backend, "prepare_text_frontend", None)
+                if not callable(method):
+                    return SegmentTextResult(segment=segment, text_frontend=None)
+                text_frontend = method(segment, config, control, observer)
+            return SegmentTextResult(segment=segment, text_frontend=text_frontend)
+        except RuntimeFailure as exc:
+            raise report_failure(observer, exc, control)
+        except Exception as exc:
+            info = error_info("TEXT_FRONTEND_FAILED", checkpoint="text.orchestrate", message="Text frontend failed unexpectedly.", control=control)
+            raise fail(observer, info, exc) from exc
+        finally:
+            if current is not None:
+                cleanup_operation("lifecycle.activity_release", lambda: self._leave(current.lease_id))
 
     @runtime_entrypoint(RuntimePhase.SEMANTIC, "semantic.segment", "UNEXPECTED_RUNTIME_ERROR")
     def render_segment(self, lease: ModelLease, segment: SegmentRequest, features: ReferenceFeatures, config: RenderConfig, control: Control | None = None, observer=None) -> SegmentResult:

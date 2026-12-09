@@ -27,7 +27,8 @@ interface ResolveWorkspaceEntryActionInput {
 
 interface SessionSegmentLike {
   segment_id: string;
-  stem: string;
+  text?: string;
+  stem?: string;
   order_key: number;
   text_language?: string | null;
   terminal_raw?: string;
@@ -136,11 +137,16 @@ export function resolveEndSessionGuard(
     return "confirm_with_text_options";
   }
 
-  if (input.hasPendingReorderDraft) {
+  // 仅当无文本/结构/参数/停顿修改的纯重排时才进入专用 confirm_apply_reorder 分支
+  if (
+    input.hasPendingReorderDraft &&
+    !input.hasPendingRerender &&
+    !input.hasDirtyParameterDraft
+  ) {
     return "confirm_apply_reorder";
   }
 
-  if (input.hasPendingRerender || input.hasDirtyParameterDraft) {
+  if (input.hasPendingReorderDraft || input.hasPendingRerender || input.hasDirtyParameterDraft) {
     return "confirm_discard_only";
   }
 

@@ -12,16 +12,65 @@ import type {
   RemoveRecentResponse,
 } from "@/types/projects";
 
-export async function createProject(input: {
-  project_id?: string;
-  workspace_id?: string;
-} = {}): Promise<ProjectActionResponse> {
-  const { data } = await axios.post<ProjectActionResponse>("/v1/projects/new", input);
+export interface FencedProjectOperationMeta {
+  clientRequestId: string;
+  expectedStateRevision: number;
+  expectedProjectId?: string | null;
+  expectedWorkspaceId?: string | null;
+}
+
+function buildProjectFencedHeaders(meta?: FencedProjectOperationMeta): Record<string, string> | undefined {
+  if (!meta) {
+    return undefined;
+  }
+  return {
+    "X-Client-Request-Id": meta.clientRequestId,
+    "X-Expected-State-Revision": String(meta.expectedStateRevision),
+  };
+}
+
+function buildExpectedIdentityBody(meta?: FencedProjectOperationMeta): Record<string, string | null> {
+  if (!meta) {
+    return {};
+  }
+  const result: Record<string, string | null> = {};
+  if (meta.expectedProjectId !== undefined) {
+    result.expected_project_id = meta.expectedProjectId;
+  }
+  if (meta.expectedWorkspaceId !== undefined) {
+    result.expected_workspace_id = meta.expectedWorkspaceId;
+  }
+  return result;
+}
+
+export async function createProject(
+  input: {
+    project_id?: string;
+    workspace_id?: string;
+  } = {},
+  meta?: FencedProjectOperationMeta,
+): Promise<ProjectActionResponse> {
+  const headers = buildProjectFencedHeaders(meta);
+  const body = { ...input, ...buildExpectedIdentityBody(meta) };
+  const { data } = await axios.post<ProjectActionResponse>(
+    "/v1/projects/new",
+    body,
+    headers ? { headers } : undefined,
+  );
   return data;
 }
 
-export async function openProject(path: string): Promise<ProjectActionResponse> {
-  const { data } = await axios.post<ProjectActionResponse>("/v1/projects/open", { path });
+export async function openProject(
+  path: string,
+  meta?: FencedProjectOperationMeta,
+): Promise<ProjectActionResponse> {
+  const headers = buildProjectFencedHeaders(meta);
+  const body = { path, ...buildExpectedIdentityBody(meta) };
+  const { data } = await axios.post<ProjectActionResponse>(
+    "/v1/projects/open",
+    body,
+    headers ? { headers } : undefined,
+  );
   return data;
 }
 
@@ -46,8 +95,16 @@ export async function saveProject(
   return data;
 }
 
-export async function closeProject(): Promise<ProjectActionResponse> {
-  const { data } = await axios.post<ProjectActionResponse>("/v1/projects/close", {});
+export async function closeProject(
+  meta?: FencedProjectOperationMeta,
+): Promise<ProjectActionResponse> {
+  const headers = buildProjectFencedHeaders(meta);
+  const body = buildExpectedIdentityBody(meta);
+  const { data } = await axios.post<ProjectActionResponse>(
+    "/v1/projects/close",
+    body,
+    headers ? { headers } : undefined,
+  );
   return data;
 }
 
@@ -69,11 +126,18 @@ export async function saveProjectAs(
 export async function importLegacyProject(
   path: string,
   projectId?: string,
+  meta?: FencedProjectOperationMeta,
 ): Promise<ProjectActionResponse> {
-  const { data } = await axios.post<ProjectActionResponse>("/v1/projects/import-legacy", {
-    path,
-    ...(projectId ? { project_id: projectId } : {}),
-  });
+  const headers = buildProjectFencedHeaders(meta);
+  const { data } = await axios.post<ProjectActionResponse>(
+    "/v1/projects/import-legacy",
+    {
+      path,
+      ...(projectId ? { project_id: projectId } : {}),
+      ...buildExpectedIdentityBody(meta),
+    },
+    headers ? { headers } : undefined,
+  );
   return data;
 }
 
@@ -103,6 +167,13 @@ export async function clearMissingRecentProjects(): Promise<RemoveRecentResponse
   const { data } = await axios.delete<RemoveRecentResponse>("/v1/projects/recent", {
     data: { remove_missing: true },
   });
+  return data;
+}
+
+export async function clearRecentProjects(): Promise<{ ok: boolean; removed_count: number }> {
+  const { data } = await axios.delete<{ ok: boolean; removed_count: number }>(
+    "/v1/projects/recent/all",
+  );
   return data;
 }
 

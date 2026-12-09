@@ -9,8 +9,11 @@ import {
 import { openFolderDialog } from "@/api/system";
 import { extractStatusCode } from "@/api/requestSupport";
 import { useEditSession } from "@/composables/useEditSession";
+import { useErrorPresenter } from "@/composables/useErrorPresenter";
 import { useRuntimeState } from "@/composables/useRuntimeState";
+import { useWorkspaceEditor } from "@/composables/useWorkspaceEditor";
 import { useWorkspaceProcessing } from "@/composables/useWorkspaceProcessing";
+import { useAppSettings } from "@/composables/useAppSettings";
 import { isExportBlockedByRenderJob } from "./sessionHandoff";
 import type { ExportJobResponse } from "@/types/editSession";
 
@@ -24,7 +27,10 @@ const emit = defineEmits<{
 
 const { snapshot } = useEditSession();
 const { currentRenderJob, trackExportJob } = useRuntimeState();
+const workspaceEditor = useWorkspaceEditor();
 const workspaceProcessing = useWorkspaceProcessing();
+const appSettings = useAppSettings();
+const { presentError } = useErrorPresenter();
 
 const exportType = ref<"composition" | "segments">("composition");
 const includeSrt = ref(false);
@@ -44,15 +50,28 @@ const documentVersion = computed(
 const isRenderBlocked = computed(() =>
   isExportBlockedByRenderJob(currentRenderJob.value),
 );
+const hasPendingLocalChanges = computed(
+  () => workspaceEditor.hasPendingChanges.value || workspaceEditor.pendingRenderCount.value > 0,
+);
 const canStartExport = computed(
   () =>
     documentVersion.value != null &&
     !isRenderBlocked.value &&
+    !hasPendingLocalChanges.value &&
     !workspaceProcessing.isInteractionLocked.value,
 );
 const footerButtonLabel = computed(() =>
   resultFiles.value.length > 0 ? "重新导出" : "开始导出",
 );
+const exportNamingHint = computed(() => {
+  const prefs = appSettings.preferences.value?.export_naming;
+  if (!prefs) return "";
+  const describe = (rule: typeof prefs.wav) =>
+    rule.mode === "fixed_counter" && rule.fixed_name.trim()
+      ? `${rule.fixed_name.trim()}-${"0".repeat(Math.max(1, rule.counter_padding - 1))}1`
+      : "当前时间戳";
+  return `默认命名：WAV ${describe(prefs.wav)}；SRT ${describe(prefs.srt)}（设置中心可修改）`;
+});
 
 async function startExport() {
   if (!targetDir.value.trim()) {
@@ -65,6 +84,10 @@ async function startExport() {
   }
   if (isRenderBlocked.value) {
     ElMessage.warning("推理任务仍在运行，当前版本暂时不可导出");
+    return;
+  }
+  if (hasPendingLocalChanges.value) {
+    ElMessage.warning("当前存在未提交或待生成的修改，请先重新生成后再导出");
     return;
   }
   if (workspaceProcessing.isInteractionLocked.value) {
@@ -97,10 +120,8 @@ async function startExport() {
     const jobResp = await exportAudio(payload);
     trackExportJob(jobResp);
     trackJob(jobResp.export_job_id);
-  } catch (err: any) {
-    ElMessage.error(
-      err?.response?.data?.detail || err.message || "启动导出失败",
-    );
+  } catch (err: unknown) {
+    presentError(err, { operation: "启动导出", surface: "toast" });
     isExporting.value = false;
   }
 }
@@ -124,7 +145,17 @@ function applyJobState(job: ExportJobResponse) {
   if (job.status === "failed") {
     stopTracking();
     isExporting.value = false;
-    ElMessage.error(job.message || "导出失败");
+    presentError(
+      job.runtime_error ?? {
+        code: "EXPORT_FAILED",
+        domain: "export",
+        message: job.message || "导出失败",
+        retryable: true,
+        action: "retry",
+        severity: "error",
+      },
+      { operation: "导出", surface: "toast" },
+    );
     return;
   }
 
@@ -146,11 +177,11 @@ async function pollExportJob(jobId: string) {
   try {
     const job = await getExportJob(jobId);
     applyJobState(job);
-  } catch (err: any) {
+  } catch (err: unknown) {
     stopTracking();
-    statusMessage.value = err?.message || "导出状态查询失败";
+    statusMessage.value = "导出状态查询失败";
     isExporting.value = false;
-    ElMessage.error(statusMessage.value);
+    presentError(err, { operation: "查询导出状态", surface: "toast" });
   }
 }
 
@@ -195,7 +226,7 @@ async function handleSelectFolder() {
       ElMessage.warning("当前后端未提供目录选择接口，请直接手动输入导出目录");
       return;
     }
-    ElMessage.error(err?.message || "选择目录失败");
+    presentError(err, { operation: "选择导出目录", surface: "toast" });
   }
 }
 
@@ -227,6 +258,13 @@ onBeforeUnmount(() => {
     @close="closeDialog"
   >
     <div class="flex w-full flex-col gap-5 px-1 py-1">
+      <div
+        v-if="hasPendingLocalChanges"
+        class="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300"
+        data-export-pending-warning=""
+      >
+        当前存在未提交或待生成的修改，请先完成生成后再导出最新音频。
+      </div>
       <div>
         <label class="mb-2 block text-sm font-medium text-foreground/90"
           >导出类型</label
@@ -251,6 +289,9 @@ onBeforeUnmount(() => {
             >选择目录</el-button
           >
         </div>
+        <p v-if="exportNamingHint" class="mt-1.5 text-xs text-muted-fg">
+          {{ exportNamingHint }}
+        </p>
       </div>
 
       <div class="rounded-lg border border-border/70 bg-muted/20 p-3">

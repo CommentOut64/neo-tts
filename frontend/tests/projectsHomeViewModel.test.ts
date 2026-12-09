@@ -133,7 +133,7 @@ describe("projectLibraryViewModel", () => {
     expect(formatRelativeProjectTime(lastYear, now)).toBe("2025-05-03");
   });
 
-  it("静态检查：路由注册 /projects、AppNavbar 包含 4 个导航项且启动台接入目录设置与启动偏好", () => {
+  it("静态检查：路由注册 /projects、AppNavbar 保留线性三步导航与模型库入口且启动台接入目录设置与启动偏好", () => {
     const routerSource = readFileSync(
       path.join(process.cwd(), "src", "router", "index.ts"),
       "utf-8",
@@ -152,8 +152,12 @@ describe("projectLibraryViewModel", () => {
     expect(navbarSource).toContain("path: '/projects', label: '项目'");
     expect(navbarSource).toContain("path: '/text-input', label: '文本输入'");
     expect(navbarSource).toContain("path: '/workspace', label: '语音合成'");
-    expect(navbarSource).toContain("path: '/voices', label: '模型管理'");
-    expect(homeSource).toContain("ProjectDirectoryConfigDialog");
+    // S5-4 移除旧 /voices 模型管理页；模型库改由 /models 走新的模型目录 API
+    expect(navbarSource).toContain("path: '/models', label: '模型库'");
+    expect(navbarSource).not.toContain("path: '/voices'");
+    expect(routerSource).toContain("path: '/models'");
+    expect(homeSource).toContain("useSettingsDialog");
+    expect(homeSource).toContain("openSettings('storage')");
     expect(homeSource).toContain("show_welcome_on_clean_start");
     expect(homeSource).toContain("resolveAbsolutePathForFile");
   });

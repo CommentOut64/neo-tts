@@ -255,3 +255,36 @@ def test_native_loader_loads_real_supported_checkpoint_without_factory():
     assert lease.identity.sample_rate == 32000
     assert lease.identity.device == "cpu"
     lease.backend.close()
+
+
+def test_prepare_segment_text_checks_cancellation_before_language_resolution_and_keeps_none_fallback(tmp_path):
+    class NoFrontendBackend(Backend):
+        pass
+
+    runtime = GSVRuntime(RuntimeConfig(str(tmp_path)), backend_factory=NoFrontendBackend)
+    lease = runtime.load_model(_spec(tmp_path))
+    features = runtime.prepare_reference(lease, ReferenceRequest(str(tmp_path / "ref.wav"), "hello", "en"))
+
+    ok = runtime.prepare_segment_text(lease, SegmentRequest("seg-ok", "hello", "en"), features, RenderConfig())
+    assert ok.text_frontend is None
+
+    called_language = False
+    original_resolve = runtime._language.resolve_or_reuse  # noqa: SLF001
+
+    def _spy_resolve(*args, **kwargs):
+        nonlocal called_language
+        called_language = True
+        return original_resolve(*args, **kwargs)
+
+    runtime._language.resolve_or_reuse = _spy_resolve  # noqa: SLF001
+    with pytest.raises(RuntimeFailure) as exc:
+        runtime.prepare_segment_text(
+            lease,
+            SegmentRequest("seg-cancel", "hello", "en"),
+            features,
+            RenderConfig(),
+            Control(segment_id="seg-cancel", should_cancel=lambda: True),
+        )
+    assert exc.value.info.error_code == "CANCELLED"
+    assert called_language is False
+    runtime.close()

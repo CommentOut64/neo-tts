@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { WorkspaceSegmentTextDraft } from "../src/components/workspace/workspace-editor/terminalRegionModel";
+import type { WorkspaceDraftDiff } from "../src/types/workspaceEditor";
 
 function createStorage() {
   const store = new Map<string, string>();
@@ -25,15 +25,33 @@ async function loadPersistenceModule() {
   return import("../src/composables/useWorkspaceDraftPersistence");
 }
 
-function createDraft(
-  overrides: Partial<WorkspaceSegmentTextDraft> = {},
-): WorkspaceSegmentTextDraft {
+function createDraftDiff(
+  overrides: Partial<WorkspaceDraftDiff> = {},
+): WorkspaceDraftDiff {
   return {
-    segmentId: "seg-1",
-    stem: "已提交的第一段草稿",
-    terminal_raw: "",
-    terminal_closer_suffix: "",
-    terminal_source: "synthetic",
+    baseDocumentVersion: 3,
+    deletedServerIds: [],
+    segments: [
+      {
+        localId: "seg-1",
+        serverId: "seg-1",
+        text: "正在编辑中的正文",
+        textLanguage: "zh",
+        syncState: "modified",
+        bindingOverride: null,
+        renderProfileOverride: null,
+        clearBindingOverride: false,
+        clearRenderProfileOverride: false,
+      },
+    ],
+    edgePatches: [],
+    projectDefaults: {
+      renderProfilePatch: {},
+      voiceBindingPatch: {},
+      applyDefaultToAll: false,
+      dirty: false,
+      defaultPauseDurationSeconds: 0.3,
+    },
     ...overrides,
   };
 }
@@ -48,65 +66,19 @@ describe("useWorkspaceDraftPersistence", () => {
     });
   });
 
-  it("能保存并按严格匹配恢复工作区草稿快照", async () => {
+  it("能保存并按严格匹配恢复 v4 轻量 diff 草稿快照", async () => {
     const { useWorkspaceDraftPersistence } = await loadPersistenceModule();
     const persistence = useWorkspaceDraftPersistence();
+    const draftDiff = createDraftDiff();
 
     persistence.saveSnapshot({
-      schemaVersion: 3,
+      schemaVersion: 4,
       documentId: "doc-1",
       documentVersion: 3,
       segmentIds: ["seg-1", "seg-2"],
       mode: "editing",
-      editorDoc: {
-        type: "doc",
-        content: [{ type: "paragraph", content: [{ type: "text", text: "正在编辑中的正文" }] }],
-      },
-      sourceDoc: {
-        type: "doc",
-        content: [
-          {
-            type: "paragraph",
-            content: [
-              {
-                type: "text",
-                text: "已规范化的第一段",
-                marks: [{ type: "segmentAnchor", attrs: { segmentId: "seg-1" } }],
-              },
-              {
-                type: "pauseBoundary",
-                attrs: {
-                  edgeId: "edge-1",
-                  leftSegmentId: "seg-1",
-                  rightSegmentId: "seg-2",
-                  pauseDurationSeconds: 0.3,
-                  boundaryStrategy: "crossfade",
-                  layoutMode: "list",
-                  crossBlock: false,
-                },
-              },
-            ],
-          },
-          {
-            type: "paragraph",
-            content: [
-              {
-                type: "text",
-                text: "已规范化的第二段",
-                marks: [{ type: "segmentAnchor", attrs: { segmentId: "seg-2" } }],
-              },
-            ],
-          },
-        ],
-      },
-      segmentDrafts: { "seg-1": createDraft() },
-      effectiveText: "正在编辑中的正文",
-      compositionLayoutHints: {
-        basis: "source_text",
-        segmentIdsByBlock: [["seg-1", "seg-2"]],
-        sourceTextStatus: "aligned",
-      },
-      updatedAt: "2026-04-08T09:00:00.000Z",
+      draftDiff,
+      updatedAt: "2026-12-06T09:00:00.000Z",
     });
 
     expect(
@@ -116,14 +88,9 @@ describe("useWorkspaceDraftPersistence", () => {
         segmentIds: ["seg-1", "seg-2"],
       }),
     ).toMatchObject({
+      schemaVersion: 4,
       mode: "editing",
-      effectiveText: "正在编辑中的正文",
-      segmentDrafts: { "seg-1": createDraft() },
-      compositionLayoutHints: {
-        basis: "source_text",
-        segmentIdsByBlock: [["seg-1", "seg-2"]],
-        sourceTextStatus: "aligned",
-      },
+      draftDiff,
     });
   });
 
@@ -132,25 +99,13 @@ describe("useWorkspaceDraftPersistence", () => {
     const persistence = useWorkspaceDraftPersistence();
 
     persistence.saveSnapshot({
-      schemaVersion: 3,
+      schemaVersion: 4,
       documentId: "doc-1",
       documentVersion: 3,
       segmentIds: ["seg-1"],
       mode: "preview",
-      editorDoc: {
-        type: "doc",
-        content: [{ type: "paragraph", content: [{ type: "text", text: "旧版本草稿" }] }],
-      },
-      sourceDoc: {
-        type: "doc",
-        content: [{ type: "paragraph", content: [{ type: "text", text: "旧版本草稿" }] }],
-      },
-      segmentDrafts: {
-        "seg-1": createDraft({ stem: "旧版本草稿" }),
-      },
-      effectiveText: "旧版本草稿",
-      compositionLayoutHints: null,
-      updatedAt: "2026-04-08T09:00:00.000Z",
+      draftDiff: createDraftDiff(),
+      updatedAt: "2026-12-06T09:00:00.000Z",
     });
 
     expect(
@@ -169,19 +124,12 @@ describe("useWorkspaceDraftPersistence", () => {
     localStorageMock.setItem(
       "neo-tts-workspace-local-draft::doc-legacy",
       JSON.stringify({
-        schemaVersion: 1,
+        schemaVersion: 3,
         documentId: "doc-legacy",
         documentVersion: 2,
         segmentIds: ["seg-1"],
         mode: "preview",
-        editorDoc: {
-          type: "doc",
-          content: [{ type: "paragraph", content: [{ type: "text", text: "旧草稿" }] }],
-        },
-        segmentDrafts: {
-          "seg-1": createDraft({ stem: "旧草稿" }),
-        },
-        effectiveText: "旧草稿",
+        editorDoc: { type: "doc", content: [] },
         updatedAt: "2026-04-08T09:00:00.000Z",
       }),
     );
@@ -202,7 +150,7 @@ describe("useWorkspaceDraftPersistence", () => {
     expect(localStorageMock.getItem("neo-tts-workspace-local-draft::doc-1")).toBeNull();
   });
 
-  it("captureEnvelope/restoreEnvelope 统一保存正文、参数、顺序和输入草稿", async () => {
+  it("captureEnvelope/restoreEnvelope 统一保存轻量 segmentDiff 与输入草稿", async () => {
     const { useWorkspaceDraftPersistence } = await loadPersistenceModule();
     const persistence = useWorkspaceDraftPersistence();
     const envelope = persistence.captureEnvelope({
@@ -211,7 +159,7 @@ describe("useWorkspaceDraftPersistence", () => {
       inputRevision: 4,
       parameterPatch: { speed: 1.1 },
       stagedOrder: ["seg-2", "seg-1"],
-      segmentTextDrafts: { "seg-1": createDraft() },
+      segmentDiff: createDraftDiff(),
       inputDraft: {
         text: "未应用输入",
         draftRevision: 4,

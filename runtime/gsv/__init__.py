@@ -36,6 +36,7 @@ from .types import (
     RuntimeDescription,
     SegmentRequest,
     SegmentResult,
+    SegmentTextResult,
     SynthesisRequest,
     SynthesisResult,
 )
@@ -43,7 +44,7 @@ from .types import (
 __all__ = [
     "BoundaryRequest", "BoundaryResult", "Control", "GSVRuntime", "ModelLease", "ModelSpec",
     "ReferenceBundle", "ReferenceFeatures", "ReferenceRequest", "SpeakerFeatureKey", "SpeakerFeatures", "StyleSemanticKey", "StyleFeatures", "StyleTextKey", "RenderConfig", "RuntimeConfig", "RuntimeDescription",
-    "RuntimeDiagnostic", "RuntimeDiagnosticCollector", "RuntimeErrorInfo", "RuntimeEventSink", "RuntimeFailure", "SegmentRequest", "SegmentResult", "ModelIdentity",
+    "RuntimeDiagnostic", "RuntimeDiagnosticCollector", "RuntimeErrorInfo", "RuntimeEventSink", "RuntimeFailure", "SegmentRequest", "SegmentResult", "SegmentTextResult", "ModelIdentity",
     "SynthesisRequest", "SynthesisResult", "close", "describe", "load_model", "prepare_reference", "release",
     "render_boundary", "render_segment", "synthesize",
 ]

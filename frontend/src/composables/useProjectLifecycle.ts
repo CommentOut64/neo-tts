@@ -8,6 +8,7 @@ import {
   renameProject,
   saveProject,
   saveProjectAs,
+  type FencedProjectOperationMeta,
 } from "@/api/projects";
 import { ApiRequestError } from "@/api/requestSupport";
 import type {
@@ -60,6 +61,19 @@ export function useProjectCapability() {
     lastSaveStale: computed(() => activeLastSaveStale.value),
     modelDiagnostics: computed(() => activeModelDiagnostics.value),
   };
+}
+
+/**
+ * R3: 后端返回 423（模型不可用/锁定）时主动降级当前活动工程为只读能力态，保留本地草稿供查看与导出。
+ */
+export function degradeActiveProjectToReadOnly(): void {
+  activeCapability.value = {
+    ...activeCapability.value,
+    edit: false,
+    render: false,
+    boundary: false,
+  };
+  activeLifecycleState.value = "degraded_readonly";
 }
 
 class DraftFlushError extends Error {
@@ -253,6 +267,7 @@ export function useProjectLifecycle(options: {
   async function runAction(
     action: () => Promise<ProjectActionResponse>,
     kind: "saving" | "opening" | null = null,
+    options?: { rethrow?: boolean },
   ): Promise<ProjectActionResponse | null> {
     if (isBusy.value) {
       return null;
@@ -266,6 +281,9 @@ export function useProjectLifecycle(options: {
     } catch (error) {
       // A failed save/open must not clear the current session or dirty flag.
       lastError.value = errorFromUnknown(error);
+      if (options?.rethrow) {
+        throw error;
+      }
       return null;
     } finally {
       activeAction.value = null;
@@ -293,18 +311,26 @@ export function useProjectLifecycle(options: {
     return response;
   }
 
-  async function createNew(input: { project_id?: string; workspace_id?: string } = {}) {
-    const response = await runAction(() => createProject(input), "opening");
+  async function createNew(
+    input: { project_id?: string; workspace_id?: string } = {},
+    meta?: FencedProjectOperationMeta,
+    actionOptions?: { rethrow?: boolean },
+  ) {
+    const response = await runAction(() => createProject(input, meta), "opening", actionOptions);
     return response ? restoreResponse(response) : null;
   }
 
-  async function open(path: string) {
+  async function open(
+    path: string,
+    meta?: FencedProjectOperationMeta,
+    actionOptions?: { rethrow?: boolean },
+  ) {
     if (!path.trim()) {
       lastError.value = errorFromUnknown(new Error("请选择 .neo 项目文件"));
       syncActiveCapability();
       return null;
     }
-    const response = await runAction(() => openProject(path), "opening");
+    const response = await runAction(() => openProject(path, meta), "opening", actionOptions);
     return response ? restoreResponse(response) : null;
   }
 
@@ -365,8 +391,17 @@ export function useProjectLifecycle(options: {
     return response;
   }
 
-  async function importLegacy(path: string, importedProjectId?: string) {
-    const response = await runAction(() => importLegacyProject(path, importedProjectId), "opening");
+  async function importLegacy(
+    path: string,
+    importedProjectId?: string,
+    meta?: FencedProjectOperationMeta,
+    actionOptions?: { rethrow?: boolean },
+  ) {
+    const response = await runAction(
+      () => importLegacyProject(path, importedProjectId, meta),
+      "opening",
+      actionOptions,
+    );
     return response ? restoreResponse(response) : null;
   }
 
@@ -390,8 +425,11 @@ export function useProjectLifecycle(options: {
     syncActiveCapability();
   }
 
-  async function close(): Promise<ProjectActionResponse | null> {
-    const response = await runAction(() => closeProject());
+  async function close(
+    meta?: FencedProjectOperationMeta,
+    actionOptions?: { rethrow?: boolean },
+  ): Promise<ProjectActionResponse | null> {
+    const response = await runAction(() => closeProject(meta), null, actionOptions);
     if (!response) {
       return null;
     }

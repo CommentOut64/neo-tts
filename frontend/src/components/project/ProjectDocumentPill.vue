@@ -2,6 +2,7 @@
 import { computed, ref } from "vue";
 import { useRouter } from "vue-router";
 import { Icon } from "@iconify/vue";
+import { ElMessage, ElMessageBox } from "element-plus";
 import { useProjectController } from "@/composables/useProjectController";
 
 type PillMenuCommand =
@@ -12,6 +13,7 @@ type PillMenuCommand =
   | { type: "save" }
   | { type: "save-as" }
   | { type: "rename" }
+  | { type: "reimport-text" }
   | { type: "import-legacy" }
   | { type: "close" };
 
@@ -67,8 +69,32 @@ function onVisibleChange(visible: boolean) {
   }
 }
 
+async function handleReimportText() {
+  if (controller.renderJobActive.value) {
+    ElMessage.warning("渲染任务进行中，请先暂停或取消后再重新导入全文");
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(
+      "重新导入全文会用新的正文重建当前项目的工作区内容，已有的分段、参数与音频将被替换。是否继续？",
+      "重新导入全文",
+      {
+        type: "warning",
+        confirmButtonText: "继续导入",
+        cancelButtonText: "取消",
+      },
+    );
+  } catch {
+    return;
+  }
+  void router.push("/text-input");
+}
+
 function handleCommand(command: PillMenuCommand) {
   switch (command.type) {
+    case "reimport-text":
+      void handleReimportText();
+      return;
     case "rename":
       void controller.handleRenameProject();
       return;
@@ -288,6 +314,18 @@ function handleCommand(command: PillMenuCommand) {
               <span>另存为...</span>
             </span>
             <kbd class="font-sans text-[11px] text-muted-fg">Ctrl+Shift+S</kbd>
+          </div>
+        </el-dropdown-item>
+
+        <el-dropdown-item
+          divided
+          :command="{ type: 'reimport-text' }"
+          :disabled="controller.busy.value || switchBlockedByRender"
+          :title="switchBlockedByRender ? '渲染任务进行中，请先暂停或取消' : undefined"
+        >
+          <div class="flex w-full items-center gap-2">
+            <Icon icon="uil:edit-alt" width="15" height="15" class="text-muted-fg" />
+            <span>重新导入全文...</span>
           </div>
         </el-dropdown-item>
 

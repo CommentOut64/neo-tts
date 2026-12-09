@@ -7,14 +7,18 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 from backend.app.inference.editable_types import build_boundary_asset_id
 from backend.app.schemas.edit_session import (
     ActiveDocumentState,
     CheckpointState,
     DocumentSnapshot,
+    EditHistoryEntryRecord,
+    EditHistorySummary,
     EditableEdge,
     EditableSegment,
+    EditorOperationReceipt,
     ExportJobRecord,
     RenderJobRecord,
 )
@@ -25,6 +29,7 @@ from backend.app.services.reference_binding import (
 
 TERMINAL_JOB_STATUSES = {"paused", "cancelled_partial", "completed", "failed"}
 TERMINAL_EXPORT_JOB_STATUSES = {"completed", "failed"}
+DEFAULT_HISTORY_MAX_DEPTH = 20
 
 
 @dataclass(frozen=True)
@@ -133,6 +138,36 @@ class EditSessionRepository:
                     updated_at TEXT NOT NULL,
                     payload TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS edit_history_entries (
+                    entry_id TEXT PRIMARY KEY,
+                    document_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    snapshot_id TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_edit_history_document_seq
+                ON edit_history_entries (document_id, seq);
+
+                CREATE TABLE IF NOT EXISTS editor_state (
+                    singleton_key TEXT PRIMARY KEY CHECK (singleton_key = 'active'),
+                    state_revision INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS editor_operations (
+                    client_request_id TEXT PRIMARY KEY,
+                    job_id TEXT,
+                    status TEXT NOT NULL,
+                    result_state_revision INTEGER,
+                    updated_at TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_editor_operations_job_id
+                ON editor_operations (job_id);
                 """
             )
             self._migrate_legacy_snapshot_tables(connection)
@@ -547,6 +582,15 @@ class EditSessionRepository:
                 if working_snapshot is not None:
                     snapshots.append(working_snapshot)
 
+            seen_snapshot_ids = {item.snapshot_id for item in snapshots}
+            for entry in self.list_history_entries(active_session.document_id):
+                if entry.snapshot_id in seen_snapshot_ids:
+                    continue
+                history_snapshot = self.get_snapshot(entry.snapshot_id)
+                if history_snapshot is not None:
+                    snapshots.append(history_snapshot)
+                    seen_snapshot_ids.add(history_snapshot.snapshot_id)
+
         if not snapshots:
             return ReferencedAssetGraph()
 
@@ -591,6 +635,169 @@ class EditSessionRepository:
             connection.execute("DELETE FROM render_jobs")
             connection.execute("DELETE FROM checkpoints")
             connection.execute("DELETE FROM export_jobs")
+            connection.execute("DELETE FROM edit_history_entries")
+
+    def push_history_entry(
+        self,
+        document_id: str,
+        snapshot_id: str,
+        label: str,
+        *,
+        current_cursor: int | None = None,
+        max_depth: int = DEFAULT_HISTORY_MAX_DEPTH,
+    ) -> tuple[int, EditHistorySummary]:
+        now = datetime.now(timezone.utc)
+        with self._lock, self._connect() as connection:
+            if current_cursor is not None:
+                connection.execute(
+                    "DELETE FROM edit_history_entries WHERE document_id = ? AND seq > ?",
+                    (document_id, current_cursor),
+                )
+            row = connection.execute(
+                "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM edit_history_entries WHERE document_id = ?",
+                (document_id,),
+            ).fetchone()
+            next_seq = int(row["max_seq"]) + 1 if row is not None else 1
+            connection.execute(
+                """
+                INSERT INTO edit_history_entries(entry_id, document_id, seq, snapshot_id, label, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"hist-{uuid4().hex}",
+                    document_id,
+                    next_seq,
+                    snapshot_id,
+                    label,
+                    now.isoformat(),
+                ),
+            )
+            if max_depth > 0:
+                connection.execute(
+                    """
+                    DELETE FROM edit_history_entries
+                    WHERE document_id = ?
+                      AND entry_id NOT IN (
+                          SELECT entry_id FROM edit_history_entries
+                          WHERE document_id = ?
+                          ORDER BY seq DESC
+                          LIMIT ?
+                      )
+                    """,
+                    (document_id, document_id, max_depth),
+                )
+        summary = self.get_history_summary(document_id, next_seq)
+        return next_seq, summary
+
+    def list_history_entries(self, document_id: str) -> list[EditHistoryEntryRecord]:
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT entry_id, document_id, seq, snapshot_id, label, created_at
+                FROM edit_history_entries
+                WHERE document_id = ?
+                ORDER BY seq ASC
+                """,
+                (document_id,),
+            ).fetchall()
+        return [
+            EditHistoryEntryRecord(
+                entry_id=str(row["entry_id"]),
+                document_id=str(row["document_id"]),
+                seq=int(row["seq"]),
+                snapshot_id=str(row["snapshot_id"]),
+                label=str(row["label"]),
+                created_at=datetime.fromisoformat(str(row["created_at"])),
+            )
+            for row in rows
+        ]
+
+    def get_history_summary(self, document_id: str, current_cursor: int | None) -> EditHistorySummary:
+        entries = self.list_history_entries(document_id)
+        if not entries or current_cursor is None:
+            return EditHistorySummary(depth=len(entries), cursor=current_cursor)
+
+        current_index = next((idx for idx, item in enumerate(entries) if item.seq == current_cursor), None)
+        if current_index is None:
+            undo_entry = self.resolve_undo_entry(document_id, current_cursor)
+            redo_entry = self.resolve_redo_entry(document_id, current_cursor)
+            return EditHistorySummary(
+                can_undo=undo_entry is not None,
+                can_redo=redo_entry is not None,
+                undo_label=undo_entry.label if undo_entry is not None else None,
+                redo_label=redo_entry.label if redo_entry is not None else None,
+                cursor=current_cursor,
+                depth=len(entries),
+            )
+
+        current_entry = entries[current_index]
+        can_undo = current_index > 0
+        can_redo = current_index < len(entries) - 1
+        return EditHistorySummary(
+            can_undo=can_undo,
+            can_redo=can_redo,
+            undo_label=current_entry.label if can_undo else None,
+            redo_label=entries[current_index + 1].label if can_redo else None,
+            cursor=current_cursor,
+            depth=len(entries),
+        )
+
+    def resolve_undo_entry(self, document_id: str, current_cursor: int | None) -> EditHistoryEntryRecord | None:
+        if current_cursor is None:
+            return None
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT entry_id, document_id, seq, snapshot_id, label, created_at
+                FROM edit_history_entries
+                WHERE document_id = ? AND seq < ?
+                ORDER BY seq DESC
+                LIMIT 1
+                """,
+                (document_id, current_cursor),
+            ).fetchone()
+        if row is None:
+            return None
+        return EditHistoryEntryRecord(
+            entry_id=str(row["entry_id"]),
+            document_id=str(row["document_id"]),
+            seq=int(row["seq"]),
+            snapshot_id=str(row["snapshot_id"]),
+            label=str(row["label"]),
+            created_at=datetime.fromisoformat(str(row["created_at"])),
+        )
+
+    def resolve_redo_entry(self, document_id: str, current_cursor: int | None) -> EditHistoryEntryRecord | None:
+        if current_cursor is None:
+            return None
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT entry_id, document_id, seq, snapshot_id, label, created_at
+                FROM edit_history_entries
+                WHERE document_id = ? AND seq > ?
+                ORDER BY seq ASC
+                LIMIT 1
+                """,
+                (document_id, current_cursor),
+            ).fetchone()
+        if row is None:
+            return None
+        return EditHistoryEntryRecord(
+            entry_id=str(row["entry_id"]),
+            document_id=str(row["document_id"]),
+            seq=int(row["seq"]),
+            snapshot_id=str(row["snapshot_id"]),
+            label=str(row["label"]),
+            created_at=datetime.fromisoformat(str(row["created_at"])),
+        )
+
+    def clear_history(self, document_id: str | None = None) -> None:
+        with self._lock, self._connect() as connection:
+            if document_id is None:
+                connection.execute("DELETE FROM edit_history_entries")
+            else:
+                connection.execute("DELETE FROM edit_history_entries WHERE document_id = ?", (document_id,))
 
     def record_project_install(self, operation_token: str) -> None:
         with self._lock, self._connect() as connection:
@@ -605,6 +812,98 @@ class EditSessionRepository:
                 "SELECT operation_token FROM project_install_marker WHERE singleton_key='active'",
             ).fetchone()
             return row is not None and row[0] == operation_token
+
+    def get_state_revision(self) -> int:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT state_revision FROM editor_state WHERE singleton_key = 'active'"
+            ).fetchone()
+        return int(row["state_revision"]) if row is not None else 0
+
+    def increment_state_revision(self) -> int:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT state_revision FROM editor_state WHERE singleton_key = 'active'"
+            ).fetchone()
+            next_revision = (int(row["state_revision"]) if row is not None else 0) + 1
+            connection.execute(
+                """
+                INSERT INTO editor_state(singleton_key, state_revision, updated_at)
+                VALUES ('active', ?, ?)
+                ON CONFLICT(singleton_key) DO UPDATE SET
+                    state_revision = excluded.state_revision,
+                    updated_at = excluded.updated_at
+                """,
+                (next_revision, now),
+            )
+        return next_revision
+
+    def get_operation_receipt(self, client_request_id: str) -> EditorOperationReceipt | None:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT payload FROM editor_operations WHERE client_request_id = ?",
+                (client_request_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return EditorOperationReceipt.model_validate_json(row["payload"])
+
+    def get_operation_receipt_by_job_id(self, job_id: str) -> EditorOperationReceipt | None:
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT payload FROM editor_operations WHERE job_id = ? ORDER BY updated_at DESC LIMIT 1",
+                (job_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return EditorOperationReceipt.model_validate_json(row["payload"])
+
+    def upsert_operation_receipt(self, receipt: EditorOperationReceipt) -> None:
+        payload = self._dump_model(receipt)
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO editor_operations(
+                    client_request_id, job_id, status, result_state_revision, updated_at, payload
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(client_request_id) DO UPDATE SET
+                    job_id = excluded.job_id,
+                    status = excluded.status,
+                    result_state_revision = excluded.result_state_revision,
+                    updated_at = excluded.updated_at,
+                    payload = excluded.payload
+                """,
+                (
+                    receipt.client_request_id,
+                    receipt.job_id,
+                    receipt.status,
+                    receipt.result_state_revision,
+                    receipt.updated_at.isoformat(),
+                    payload,
+                ),
+            )
+
+    def list_pending_operation_receipts(self) -> list[EditorOperationReceipt]:
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                "SELECT payload FROM editor_operations WHERE status IN ('registered', 'accepted') ORDER BY updated_at ASC"
+            ).fetchall()
+        return [EditorOperationReceipt.model_validate_json(row["payload"]) for row in rows]
+
+    def prune_finished_operations_before_revision(self, min_revision: int) -> int:
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(
+                """
+                DELETE FROM editor_operations
+                WHERE status = 'finished'
+                  AND result_state_revision IS NOT NULL
+                  AND result_state_revision < ?
+                """,
+                (min_revision,),
+            )
+            return int(cursor.rowcount)
 
     @contextmanager
     def transaction(self):

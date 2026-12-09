@@ -10,6 +10,13 @@ const textInputAreaSource = readFileSync(
   ),
   "utf8",
 );
+const fileImportZoneSource = readFileSync(
+  resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    "../src/components/text-input/FileImportZone.vue",
+  ),
+  "utf8",
+);
 
 describe("text input area actions", () => {
   it("输入页会提供恢复最初版本入口", () => {
@@ -21,5 +28,14 @@ describe("text input area actions", () => {
     expect(textInputAreaSource).not.toContain("仅清空输入文本");
     expect(textInputAreaSource).not.toContain("保留会话正文");
     expect(textInputAreaSource).not.toContain("同步清理会话正文");
+  });
+
+  it("关闭或取消导入弹窗时中止或失效未完成的 FileReader 读取", () => {
+    expect(textInputAreaSource).toContain("cancelPendingRead");
+    expect(textInputAreaSource).toContain('@close="handleImportDialogClose"');
+    expect(textInputAreaSource).toContain("cancelImportDialog");
+    expect(fileImportZoneSource).toContain("activeReader.abort()");
+    expect(fileImportZoneSource).toContain("readToken !== activeReadToken");
+    expect(fileImportZoneSource).toContain("onBeforeUnmount(cancelPendingRead)");
   });
 });

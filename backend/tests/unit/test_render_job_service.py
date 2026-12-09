@@ -37,7 +37,6 @@ from backend.app.schemas.voice import VoiceDefaults, VoiceProfile
 from backend.app.services.edit_asset_store import EditAssetStore
 from backend.app.services.edit_session_runtime import EditSessionRuntime
 from backend.app.services.edit_session_service import EditSessionService
-from backend.app.services.inference_runtime import InferenceRuntimeController
 from backend.app.services.render_job_service import RenderJobService, RenderPlan
 from backend.app.services.reference_binding import build_binding_key
 from runtime.gsv import RuntimeFailure
@@ -175,7 +174,6 @@ def _build_service(
         staging_ttl_seconds=60,
     )
     runtime = EditSessionRuntime()
-    inference_runtime = InferenceRuntimeController()
     session_service = EditSessionService(
         repository=repository,
         asset_store=asset_store,
@@ -189,7 +187,6 @@ def _build_service(
         repository=repository,
         asset_store=asset_store,
         runtime=runtime,
-        inference_runtime=inference_runtime,
         session_service=session_service,
         gateway=gateway,
         block_planner=block_planner,
@@ -724,37 +721,6 @@ def test_run_edit_job_logs_traceback_when_render_raises(tmp_path, monkeypatch):
     )
 
 
-def test_run_initialize_job_updates_inference_runtime_while_segment_is_rendering(tmp_path):
-    gate = threading.Event()
-    service = _build_service(tmp_path, gate=gate)
-    accepted = service.create_initialize_job(
-        InitializeEditSessionRequest(
-            raw_text="第一句。",
-            voice_id="demo",
-        )
-    )
-
-    worker = threading.Thread(target=service.run_initialize_job, args=(accepted.job.job_id,), daemon=True)
-    worker.start()
-
-    deadline = time.time() + 2
-    snapshot = service._inference_runtime.snapshot()  # noqa: SLF001
-    while time.time() < deadline and snapshot.status != "inferencing":
-        time.sleep(0.01)
-        snapshot = service._inference_runtime.snapshot()  # noqa: SLF001
-
-    assert snapshot.status == "inferencing"
-    assert snapshot.progress > 0
-    assert snapshot.total_segments == 1
-
-    gate.set()
-    worker.join(timeout=2)
-
-    final_snapshot = service._inference_runtime.snapshot()  # noqa: SLF001
-    assert final_snapshot.status == "completed"
-    assert final_snapshot.progress == 1.0
-
-
 def test_prepare_updates_job_progress_from_reference_context_callback(tmp_path):
     service = _build_service(tmp_path)
     accepted = service.create_initialize_job(
@@ -778,8 +744,11 @@ def test_prepare_updates_job_progress_from_reference_context_callback(tmp_path):
     job = service.get_job(accepted.job.job_id)
     assert job is not None
     assert job.status == "preparing"
-    assert job.progress > 0.05
-    assert job.progress < 0.2
+    # 新协议：准备阶段不再伪造总进度，模型/参考 stage 各自完成。
+    assert job.progress == 0.0
+    assert job.stages.model.state == "skipped"
+    assert job.stages.reference.state == "completed"
+    assert job.stages.text_frontend.state == "pending"
     assert job.message == "文本切分完成，共 2 段。"
 
 
@@ -1575,3 +1544,145 @@ def test_create_resume_job_accepts_resumable_checkpoint(tmp_path):
 
     assert resumed.job.job_id != edit_job.job.job_id
     assert service._queued_edit_jobs[resumed.job.job_id].job_kind == "resume"  # noqa: SLF001
+
+
+def test_prepare_completes_model_stage_only_when_gateway_reports_ready(tmp_path):
+    class _ReadyBackend(_FakeEditableBackend):
+        def ensure_model_ready(self, resolved_context, *, progress_callback=None):
+            del resolved_context, progress_callback
+            return {"ready": True}
+
+    service = _build_service(tmp_path)
+    service._gateway = EditableInferenceGateway(_ReadyBackend())  # noqa: SLF001
+    accepted = service.create_initialize_job(
+        InitializeEditSessionRequest(
+            raw_text="第一句。",
+            voice_id="demo",
+        )
+    )
+    service.run_initialize_job(accepted.job.job_id)
+
+    job = service.get_job(accepted.job.job_id)
+    assert job is not None
+    assert job.stages.model.state == "completed"
+    assert job.stages.model.message == "模型已就绪。"
+
+
+def test_boundary_only_edit_reports_zero_inference_targets_and_retains_document_segment_count(tmp_path):
+    service = _build_service(tmp_path)
+    accepted = service.create_initialize_job(
+        InitializeEditSessionRequest(
+            raw_text="第一句。第二句。",
+            voice_id="demo",
+        )
+    )
+    service.run_initialize_job(accepted.job.job_id)
+    edge_id = service.get_head_snapshot().edges[0].edge_id
+
+    captured_counts: list[tuple[int, int, int]] = []
+    original_update_job = service._runtime.update_job  # noqa: SLF001
+
+    def _spy_update_job(job_id: str, **changes):
+        original_update_job(job_id, **changes)
+        snapshot = service._runtime.get_job(job_id)  # noqa: SLF001
+        if snapshot is not None and "total_segments" in changes:
+            captured_counts.append(
+                (snapshot.total_segments, snapshot.total_segment_count, snapshot.document_segment_count)
+            )
+
+    service._runtime.update_job = _spy_update_job  # noqa: SLF001
+
+    edge_job = service.create_update_edge_job(
+        edge_id,
+        UpdateEdgeRequest(boundary_strategy="crossfade_only"),
+    )
+    service.run_edit_job(edge_job.job.job_id)
+
+    terminal = service.get_job(edge_job.job.job_id)
+    assert terminal is not None
+    assert terminal.status == "completed"
+    assert terminal.completed_segments == 0
+    assert terminal.total_segments == 0
+    assert terminal.total_segment_count == 0
+    assert terminal.document_segment_count == 2
+    assert captured_counts
+    assert all(item == (0, 0, 2) for item in captured_counts)
+
+
+def test_text_frontend_cache_key_separates_reference_language():
+    from types import SimpleNamespace
+
+    segment = SimpleNamespace(text="Hello", text_language="auto", detected_language="en")
+    base_ctx = ReferenceContext(
+        reference_context_id="ctx-zh",
+        voice_id="demo",
+        model_id="m1",
+        reference_audio_path="a.wav",
+        reference_text="参考",
+        reference_language="zh",
+        reference_semantic_tokens=None,
+        reference_spectrogram=torch.zeros((1, 1)),
+        reference_speaker_embedding=torch.zeros((1, 1)),
+        inference_config_fingerprint="fp",
+    )
+    en_ctx = ReferenceContext(
+        reference_context_id="ctx-en",
+        voice_id="demo",
+        model_id="m1",
+        reference_audio_path="a.wav",
+        reference_text="ref",
+        reference_language="en",
+        reference_semantic_tokens=None,
+        reference_spectrogram=torch.zeros((1, 1)),
+        reference_speaker_embedding=torch.zeros((1, 1)),
+        inference_config_fingerprint="fp",
+    )
+
+    assert RenderJobService._text_frontend_cache_key(segment, base_ctx) != RenderJobService._text_frontend_cache_key(
+        segment, en_ctx
+    )
+
+
+def test_text_frontend_cache_evicts_by_retained_byte_budget(tmp_path):
+    from backend.app.inference.editable_types import TextFrontendArtifact
+    from types import SimpleNamespace
+
+    service = _build_service(tmp_path)
+    service._text_frontend_cache_max_bytes = 300  # noqa: SLF001
+
+    ctx = ReferenceContext(
+        reference_context_id="ctx-1",
+        voice_id="demo",
+        model_id="m1",
+        reference_audio_path="a.wav",
+        reference_text="参考",
+        reference_language="zh",
+        reference_semantic_tokens=None,
+        reference_spectrogram=torch.zeros((1, 1)),
+        reference_speaker_embedding=torch.zeros((1, 1)),
+        inference_config_fingerprint="fp",
+    )
+
+    def _make_artifact(seg_id: str, text: str) -> TextFrontendArtifact:
+        return TextFrontendArtifact(
+            segment_id=seg_id,
+            text=text,
+            language="zh",
+            phones=(1, 2, 3),
+            text_frontend=torch.ones((1, 25), dtype=torch.float32),
+        )
+
+    k1 = service._text_frontend_cache_key(SimpleNamespace(text="一", text_language="zh", detected_language="zh"), ctx)  # noqa: SLF001
+    k2 = service._text_frontend_cache_key(SimpleNamespace(text="二", text_language="zh", detected_language="zh"), ctx)  # noqa: SLF001
+    k3 = service._text_frontend_cache_key(SimpleNamespace(text="三", text_language="zh", detected_language="zh"), ctx)  # noqa: SLF001
+
+    service._put_cached_text_artifact(k1, _make_artifact("s1", "一"))  # noqa: SLF001
+    service._put_cached_text_artifact(k2, _make_artifact("s2", "二"))  # noqa: SLF001
+    # 命中 k1 刷新 LRU，随后插入 k3 应淘汰最久未用的 k2。
+    assert service._get_cached_text_artifact(k1) is not None  # noqa: SLF001
+    service._put_cached_text_artifact(k3, _make_artifact("s3", "三"))  # noqa: SLF001
+
+    assert service._text_frontend_cache_bytes <= 300  # noqa: SLF001
+    assert k2 not in service._text_frontend_cache  # noqa: SLF001
+    assert k1 in service._text_frontend_cache  # noqa: SLF001
+    assert k3 in service._text_frontend_cache  # noqa: SLF001

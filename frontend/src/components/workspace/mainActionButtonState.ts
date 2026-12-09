@@ -51,7 +51,7 @@ export function resolveMainActionButtonState({
 
   return {
     mode: "rerender",
-    label: `重推理(${dirtyCount})`,
+    label: `重新生成(${dirtyCount})`,
     disabled: sessionStatus !== "ready" || dirtyCount === 0 || !canMutate,
   };
 }

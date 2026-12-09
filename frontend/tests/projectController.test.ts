@@ -21,7 +21,10 @@ const projectsApiMock = vi.hoisted(() => ({
 }));
 
 const editSessionApiMock = vi.hoisted(() => ({
+  applyChanges: vi.fn(),
   deleteSession: vi.fn(),
+  getEditorOperationReceipt: vi.fn(),
+  getEditorState: vi.fn(),
   getGroups: vi.fn(),
   getRenderProfiles: vi.fn(),
   getSnapshot: vi.fn(),
@@ -31,6 +34,13 @@ const editSessionApiMock = vi.hoisted(() => ({
   initializeSession: vi.fn(),
   listEdges: vi.fn(),
   listSegments: vi.fn(),
+  materializeCheckpoint: vi.fn(),
+  redoEditSession: vi.fn(),
+  rerenderSegment: vi.fn(),
+  resolveEditorOperation: vi.fn(),
+  resumeRenderJob: vi.fn(),
+  undoEditSession: vi.fn(),
+  getRenderJob: vi.fn(),
 }));
 
 const dialogMock = vi.hoisted(() => ({
@@ -52,11 +62,22 @@ const systemApiMock = vi.hoisted(() => ({
   openFileDialog: vi.fn(),
   openSaveFileDialog: vi.fn(),
   openFolderDialog: vi.fn(),
+  getModelLoading: vi.fn().mockResolvedValue({ preferred_model_id: null }),
+  setModelLoading: vi.fn(),
+}));
+
+const preferencesApiMock = vi.hoisted(() => ({
+  getAppPreferences: vi.fn().mockResolvedValue(null),
+  updateAppPreferences: vi.fn(),
+  getDiagnostics: vi.fn().mockResolvedValue(null),
+  clearSystemCaches: vi.fn(),
+  suggestProjectFileName: vi.fn().mockResolvedValue({ suggested_name: "" }),
 }));
 
 vi.mock("@/api/projects", () => projectsApiMock);
 vi.mock("@/api/editSession", () => editSessionApiMock);
 vi.mock("@/api/system", () => systemApiMock);
+vi.mock("@/api/preferences", () => preferencesApiMock);
 vi.mock("@/platform/projectFileDialog", async () => {
   const actual = await vi.importActual<typeof import("../src/platform/projectFileDialog")>(
     "../src/platform/projectFileDialog",

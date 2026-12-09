@@ -92,6 +92,24 @@ class ResolvedRenderContext:
 
 
 @dataclass(frozen=True)
+class TextFrontendArtifact:
+    """A prepared text-frontend result for one segment.
+
+    The artifact is intentionally process-local: it may carry CPU tensors and
+    must never be serialized into project storage or SSE payloads.
+    """
+
+    segment_id: str
+    text: str
+    language: str
+    phones: tuple[int, ...]
+    norm_text: str = ""
+    language_resolution: Any = field(default=None, repr=False, compare=False)
+    text_frontend: Any = field(default=None, repr=False, compare=False)
+    timings: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class SegmentRenderAssetPayload:
     render_asset_id: str
     segment_id: str

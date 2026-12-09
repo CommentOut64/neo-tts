@@ -1,6 +1,4 @@
-import io
 import os
-import wave
 from dataclasses import replace
 
 import pytest
@@ -13,7 +11,6 @@ from backend.app.repositories.voice_repository import VoiceRepository
 from backend.app.services.voice_service import VoiceService
 from backend.tests.e2e.test_edit_session_real_models import (
     _assert_frontend_consumable_state,
-    _segment_text_patch,
     _wait_for_snapshot_version,
     _wait_for_terminal_job,
 )
@@ -42,14 +39,6 @@ def test_imported_voice_tts_and_editing_with_managed_reference(real_model_app_se
     expected_segments = ["今日はいい天気ですね。", "少し散歩しましょう。"]
     app = create_app(settings=settings)
     with TestClient(app) as client:
-        ordinary = client.post("/v1/audio/speech", json={
-            "input": expected_segments[0], "voice": voice_id, "text_lang": "ja",
-        })
-        assert ordinary.status_code == 200, ordinary.text
-        with wave.open(io.BytesIO(ordinary.content), "rb") as audio:
-            assert audio.getframerate() == 32000
-            assert audio.getnframes() > 0
-
         initialize = client.post("/v1/edit-session/initialize", json={
             "raw_text": "".join(expected_segments), "text_language": "ja", "voice_id": voice_id,
             "segment_boundary_mode": "raw_strong_punctuation",
@@ -68,7 +57,7 @@ def test_imported_voice_tts_and_editing_with_managed_reference(real_model_app_se
 
         expected_segments[0] = "今日はとてもいい天気ですね。"
         update = client.patch(f"/v1/edit-session/segments/{snapshot['segments'][0]['segment_id']}", json={
-            "text_patch": _segment_text_patch(expected_segments[0]), "text_language": "ja",
+            "text": expected_segments[0], "text_language": "ja",
         })
         assert update.status_code == 202, update.text
         _wait_for_terminal_job(client, update.json()["job"]["job_id"])

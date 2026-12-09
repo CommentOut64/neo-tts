@@ -1,4 +1,4 @@
-"""Running voice management must remain selectable without mutating old identities."""
+"""Builtin manifest entries must appear in the catalog without mutating old identities."""
 
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -37,28 +37,16 @@ def _write_relative_voice(settings, name):
     return directory, voice
 
 
-def test_running_upload_appears_in_catalog_and_keeps_existing_revisions(tmp_path, monkeypatch):
+def test_startup_manifest_appears_in_catalog_and_keeps_existing_revisions(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
     monkeypatch.setattr(ModelCatalogService, "_static_validate", staticmethod(lambda *_: ()))
+    _write_relative_voice(settings, "new-voice")
     # Exercise a real lifespan catalog, rather than the router's fallback constructor.
     with TestClient(create_app(settings=settings)) as client:
-        assert client.get("/v1/model-catalog/tree").json() == []
-        response = client.post(
-            "/v1/voices/upload",
-            data={"name": "new-voice", "copy_weights_into_project": "true", "ref_text": "hello", "ref_lang": "en"},
-            files={
-                "gpt_file": ("new.ckpt", b"gpt-new"),
-                "sovits_file": ("new.pth", b"sovits-new"),
-                "ref_audio_file": ("reference.wav", b"RIFFnew"),
-            },
-        )
-        assert response.status_code == 201, response.text
-        response = client.get("/v1/model-catalog/tree")
-        assert response.status_code == 200, response.text
-        tree = response.json()
+        tree = client.get("/v1/model-catalog/tree").json()
         assert [item["model"]["model_id"] for item in tree] == ["new-voice"]
         preset = tree[0]["presets"][0]
-        assert preset["speaker_reference_text"] == "hello"
+        assert preset["speaker_reference_text"] == "original reference"
         assert Path(preset["speaker_reference_audio_path"]).is_file()
         assert client.get("/v1/model-catalog/tree").json() == tree
 
@@ -87,7 +75,7 @@ def test_tree_sync_never_overwrites_existing_identity_and_is_concurrent_safe(tmp
     monkeypatch.setattr(ModelCatalogService, "_static_validate", staticmethod(lambda *_: ()))
     app = create_app(settings=settings)
     with TestClient(app) as client:
-        # This voice appears after startup, matching config reload as well as upload.
+        # This manifest entry appears after startup and must be projected additively.
         directory, voice = _write_relative_voice(settings, "late-voice")
         with ThreadPoolExecutor(max_workers=4) as executor:
             responses = list(executor.map(lambda _: client.get("/v1/model-catalog/tree"), range(4)))
@@ -98,5 +86,4 @@ def test_tree_sync_never_overwrites_existing_identity_and_is_concurrent_safe(tmp
         (directory / "model.ckpt").write_bytes(b"gpt-replaced")
         voice["ref_text"] = "replaced reference"
         settings.voices_config_path.write_text(json.dumps({"late-voice": voice}), encoding="utf-8")
-        assert client.post("/v1/voices/reload").status_code == 200
         assert client.get("/v1/model-catalog/tree").json() == original

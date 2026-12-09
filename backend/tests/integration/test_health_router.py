@@ -21,7 +21,7 @@ def test_app_lifespan_initializes_inference_dependencies(test_app_settings):
     application = create_app(settings=test_app_settings)
     with TestClient(application) as client:
         assert hasattr(client.app.state, "model_cache")
-        assert hasattr(client.app.state, "inference_engine")
+        assert hasattr(client.app.state, "inference_params_cache_store")
 
 
 def test_app_lifespan_initializes_edit_session_dependencies(test_app_settings):

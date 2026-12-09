@@ -29,12 +29,7 @@ const title = computed(() => {
 });
 
 const isDirty = computed(() => {
-  const decorationStorage = (
-    props.editor.storage as unknown as {
-      segmentDecoration?: { state?: { dirtyEdgeIds?: Set<string> } };
-    }
-  ).segmentDecoration;
-  const dirtyEdgeIds = decorationStorage?.state?.dirtyEdgeIds ?? new Set<string>();
+  const dirtyEdgeIds = props.extension.options.edgeViewState?.dirtyEdgeIds ?? new Set<string>();
   return shouldHighlightPauseBoundaryAsDirty({
     edgeId:
       typeof props.node.attrs.edgeId === "string" ? props.node.attrs.edgeId : null,
@@ -42,11 +37,19 @@ const isDirty = computed(() => {
   });
 });
 
+const isSelected = computed(() => {
+  const selectedEdgeId = props.extension.options.edgeViewState?.selectedEdgeId ?? null;
+  const edgeId =
+    typeof props.node.attrs.edgeId === "string" ? props.node.attrs.edgeId : null;
+  return Boolean(edgeId && selectedEdgeId === edgeId);
+});
+
 const chipClass = computed(() => {
-  return resolvePauseBoundaryChipClass({
+  const base = resolvePauseBoundaryChipClass({
     isCrossBlock: isCrossBlock.value,
     isDirty: isDirty.value,
   });
+  return isSelected.value ? `${base} pause-boundary-selected` : base;
 });
 
 function handleClick(event: MouseEvent) {
@@ -65,6 +68,7 @@ function handleClick(event: MouseEvent) {
     :data-layout-mode="props.node.attrs.layoutMode"
     :data-cross-block="isCrossBlock ? 'true' : 'false'"
     :data-edge-dirty="isDirty ? 'true' : 'false'"
+    :data-edge-selected="isSelected ? 'true' : 'false'"
   >
     <button
       type="button"

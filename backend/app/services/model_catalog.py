@@ -143,7 +143,10 @@ class ModelCatalogService:
     def list_tree(self) -> list[CatalogTreeItem]:
         with self._lock:
             data = self._read()
-            models = [ModelRecord.model_validate(item) for item in data["models"]]
+            models = [
+                self._with_probed_status(ModelRecord.model_validate(item))
+                for item in data["models"]
+            ]
             models_by_id = {m.model_id: m for m in models}
             presets_by_model: dict[str, list[PresetRecord]] = {m.model_id: [] for m in models}
             for raw in data["presets"]:
@@ -160,7 +163,30 @@ class ModelCatalogService:
             matched = next((m for m in data["models"] if m["model_id"] == model_id), None)
             if matched is None:
                 raise CatalogNotFoundError("MODEL_NOT_FOUND", f"Model '{model_id}' not found.")
-            return ModelRecord.model_validate(matched)
+            return self._with_probed_status(ModelRecord.model_validate(matched))
+
+    def _with_probed_status(self, model: ModelRecord) -> ModelRecord:
+        """读取时重新校验权重文件存在性。
+
+        外部引用/托管模型只记录一次性路径提示；文件被移动、删除或外置盘拔掉后，
+        旧实现仍把 version_status 报成 supported，导致 UI 显示可用、推理时才失败。
+        这里把「权重缺失」变成读取时即可见的 missing 状态。
+        """
+        return model.model_copy(update={"version_status": self._probe_version_status(model)})
+
+    @staticmethod
+    def _probe_version_status(model: ModelRecord) -> str:
+        if model.version_status in {"failed", "incompatible"}:
+            return model.version_status
+        for path in (model.gpt_path_hint, model.sovits_path_hint):
+            if not path:
+                return "missing"
+            try:
+                if not Path(path).is_file():
+                    return "missing"
+            except OSError:
+                return "missing"
+        return model.version_status
 
     def list_presets(self, model_id: str) -> list[PresetRecord]:
         with self._lock:
@@ -213,7 +239,22 @@ class ModelCatalogService:
                     "MODEL_REVISION_MISMATCH",
                     "Requested model_revision does not match the catalog model.",
                 )
-            if model.version_status in {"failed", "incompatible", "missing", "stale"}:
+            if model.version_status == "missing":
+                missing_path = next(
+                    (
+                        path
+                        for path in (model.gpt_path_hint, model.sovits_path_hint)
+                        if not path or not Path(path).is_file()
+                    ),
+                    "",
+                )
+                basename = Path(missing_path).name if missing_path else "weights"
+                raise CatalogError(
+                    "MODEL_MISSING",
+                    f"模型 '{model_id}' 的权重文件不存在（{basename}），请到模型库重新定位外部路径或重新导入。",
+                    status_code=424,
+                )
+            if model.version_status in {"failed", "incompatible", "stale"}:
                 raise CatalogError(
                     "MODEL_DEGRADED",
                     "Requested model is read-only degraded and cannot render.",
