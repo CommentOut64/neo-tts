@@ -19,7 +19,7 @@ function handleChoose(choice: EndSessionChoice) {
 
 const hasPendingChanges = computed(() => props.mode !== "confirm_plain");
 const dialogTitle = computed(() =>
-  hasPendingChanges.value ? "这些修改还没重推理到音频" : "结束当前工作区？",
+  hasPendingChanges.value ? "这些修改还没重新生成到音频" : "结束当前工作区？",
 );
 </script>
 
@@ -44,7 +44,7 @@ const dialogTitle = computed(() =>
       <p v-else-if="mode === 'confirm_discard_only'">
         现在结束工作区，这些修改不会进入当前音频。你可以继续编辑，或直接结束当前工作区。
       </p>
-      <p v-else>当前没有待重推理修改。结束当前工作区后，将回到首次生成前。</p>
+      <p v-else>当前没有待重新生成的修改。结束当前工作区后，将回到首次生成前。</p>
     </div>
 
     <template #footer>
