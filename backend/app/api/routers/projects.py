@@ -9,6 +9,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Body, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 
+from backend.app.core.error_catalog import build_error_object, get_error_spec
 from backend.app.core.exceptions import SnapshotStateError
 from backend.app.schemas.edit_session import EditorOperationReceipt
 from backend.app.services.edit_session_service import compute_operation_fingerprint
@@ -122,51 +123,40 @@ def _project_error_response(exc: Exception, request: Request) -> JSONResponse:
     request_id = _request_id(request)
     if isinstance(exc, SnapshotStateError):
         code = exc.code or "STATE_REVISION_CONFLICT"
+        spec = get_error_spec(code, "edit_session")
+        error = build_error_object(
+            code=code,
+            domain="edit_session",
+            phase="lifecycle",
+            message=str(exc),
+            request_id=request_id,
+            http_status=409,
+            action=spec.action,
+            retryable=False,
+        )
         return JSONResponse(
             status_code=409,
-            content={
-                "ok": False,
-                "code": code,
-                "detail": str(exc),
-                "error": {
-                    "code": code,
-                    "phase": "lifecycle",
-                    "retryable": False,
-                    "request_id": _request_id(request),
-                    "message": str(exc),
-                },
-            },
+            content={"ok": False, "code": code, "detail": error, "error": error},
         )
     if isinstance(exc, NeoError):
         code = exc.code
-        if code == "READ_ONLY_DEGRADED":
-            status_code, retryable, action, phase = 423, False, "save_as_or_resolve_model", "capability"
-        elif code == "ACTIVE_JOB_CONFLICT":
-            status_code, retryable, action, phase = 409, True, "wait_or_cancel_job", "lifecycle"
-        elif code == "WORKSPACE_CREATE_FAILED":
-            status_code, retryable, action, phase = 500, False, "retry_or_check_disk", "workspace"
-        elif code == "DRAFT_FLUSH_FAILED":
-            status_code, retryable, action, phase = 422, False, "retry_or_discard_draft", "draft"
-        elif code in {"NEO_WRITE_BUSY", "NEO_TARGET_BUSY"}:
-            status_code, retryable, action, phase = 409, True, "retry", "storage"
-        elif code == "NEO_STORAGE_ERROR":
-            status_code, retryable, action, phase = 500, False, "view_logs", "storage"
-        elif code == "PROJECT_RENAME_CONFLICT":
-            status_code, retryable, action, phase = 409, False, "choose_name", "rename"
-        elif code == "PROJECT_TARGET_CHANGED":
-            status_code, retryable, action, phase = 409, True, "refresh_state", "rename"
-        elif code == "PROJECT_NOT_SAVED":
-            status_code, retryable, action, phase = 400, False, "save_first", "rename"
-        elif code == "PROJECT_INVALID_NAME":
-            status_code, retryable, action, phase = 400, False, "fix_request", "rename"
-        elif code == "LIBRARY_DIR_NOT_FOUND":
-            status_code, retryable, action, phase = 404, False, "choose_directory", "library"
-        elif code == "LIBRARY_DIR_INVALID":
-            status_code, retryable, action, phase = 400, False, "choose_directory", "library"
-        elif code == "RECENT_ITEM_NOT_FOUND":
-            status_code, retryable, action, phase = 404, False, "refresh_recent", "library"
-        else:
-            status_code, retryable, action, phase = 422, False, "repair_project", "storage"
+        spec = get_error_spec(code, "project")
+        status_code = spec.http_status
+        retryable = spec.retryable
+        action = spec.action
+        phase = {
+            "READ_ONLY_DEGRADED": "capability",
+            "ACTIVE_JOB_CONFLICT": "lifecycle",
+            "WORKSPACE_CREATE_FAILED": "workspace",
+            "DRAFT_FLUSH_FAILED": "draft",
+            "PROJECT_RENAME_CONFLICT": "rename",
+            "PROJECT_TARGET_CHANGED": "rename",
+            "PROJECT_NOT_SAVED": "rename",
+            "PROJECT_INVALID_NAME": "rename",
+            "LIBRARY_DIR_NOT_FOUND": "library",
+            "LIBRARY_DIR_INVALID": "library",
+            "RECENT_ITEM_NOT_FOUND": "library",
+        }.get(code, "storage")
     elif isinstance(exc, FileNotFoundError):
         code, status_code, retryable, action, phase = "NEO_NOT_FOUND", 404, False, "choose_path", "storage"
     elif isinstance(exc, (KeyError, TypeError, ValueError)):
@@ -205,14 +195,16 @@ def _project_error_response(exc: Exception, request: Request) -> JSONResponse:
         code,
         exc_info=(type(exc), exc, exc.__traceback__),
     )
-    error = {
-        "code": code,
-        "phase": phase,
-        "retryable": retryable,
-        "action": action,
-        "request_id": request_id,
-        "message": message,
-    }
+    error = build_error_object(
+        code=code,
+        domain="project",
+        phase=phase,
+        message=message,
+        request_id=request_id,
+        http_status=status_code,
+        retryable=retryable,
+        action=action,
+    )
     return JSONResponse(
         status_code=status_code,
         content={

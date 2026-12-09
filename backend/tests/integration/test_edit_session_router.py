@@ -435,9 +435,11 @@ def test_upload_reference_audio_rejects_unsupported_extension(test_app_settings)
         )
 
     assert response.status_code == 400
-    assert response.json() == {
-        "detail": "ref_audio_file must use one of: .flac, .mp3, .wav."
-    }
+    payload = response.json()
+    assert payload["detail"] == "ref_audio_file must use one of: .flac, .mp3, .wav."
+    assert payload["error"]["code"] == "HTTP_400"
+    assert payload["error"]["domain"] == "http"
+    assert payload["error"]["http_status"] == 400
 
 
 def test_initialize_route_does_not_construct_real_backend_before_accepted_response(test_app_settings, monkeypatch):
