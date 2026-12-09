@@ -121,44 +121,6 @@ def test_model_loading_preferences_api_is_persistent_and_validated(test_app_sett
     assert saved["preferred_model_id"] is None
 
 
-def test_tts_model_wait_keeps_event_loop_responsive(test_app_settings):
-    import asyncio
-    import httpx
-    import numpy as np
-    from backend.app.services.inference_runtime import InferenceRuntimeController
-
-    entered, proceed = threading.Event(), threading.Event()
-
-    class Engine:
-        def synthesize_stream(self, request, **kwargs):
-            entered.set()
-            assert proceed.wait(3)
-            return 32000, iter([np.zeros(32, dtype=np.float32)])
-
-    async def scenario():
-        app = create_app(settings=test_app_settings)
-        app.state.inference_engine = Engine()
-        app.state.inference_runtime = InferenceRuntimeController()
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test"
-        ) as client:
-            inference = asyncio.create_task(
-                client.post(
-                    "/v1/audio/speech", json={"input": "hello", "voice": "demo"}
-                )
-            )
-            try:
-                assert await asyncio.to_thread(entered.wait, 2)
-                response = await asyncio.wait_for(client.get("/health"), timeout=1)
-                assert response.status_code == 200
-                assert not inference.done()
-            finally:
-                proceed.set()
-            assert (await inference).status_code == 200
-
-    asyncio.run(scenario())
-
-
 def test_simultaneous_warmup_and_request_construct_model_once(tmp_path):
     gpt, sovits = tmp_path / "gpt.ckpt", tmp_path / "sovits.pth"
     gpt.write_bytes(b"gpt")

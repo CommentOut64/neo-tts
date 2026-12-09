@@ -35,10 +35,6 @@ const textInputViewSource = readFileSync(
   resolveFromTests("../src/views/TextInputView.vue"),
   "utf8",
 );
-const ttsStudioSource = readFileSync(
-  resolveFromTests("../src/views/TtsStudioView.vue"),
-  "utf8",
-);
 
 function makePreset(overrides: Partial<ModelPreset> & { model_id: string; preset_id: string }): ModelPreset {
   return {
@@ -240,10 +236,8 @@ describe("presetManagementCrud · 废止自定义上传双轨", () => {
     expect(sharedPanelSource).not.toContain("refSource");
   });
 
-  it("文本输入页与旧版试听页也不再提供 custom 临时上传", () => {
+  it("文本输入页不再提供 custom 临时上传", () => {
     expect(textInputViewSource).not.toContain("自定义上传");
-    expect(ttsStudioSource).not.toContain("自定义上传");
-    expect(ttsStudioSource).not.toContain("customRefFile");
   });
 
   it("已删除的准备就绪页与初始化表单文件不再存在", () => {

@@ -4,12 +4,10 @@ import { useRouter } from 'vue-router'
 import AppNavbar from '@/components/AppNavbar.vue'
 import ProjectErrorDialog from '@/components/project/ProjectErrorDialog.vue'
 import { useHealthCheck } from '@/composables/useHealthCheck'
-import { useInferenceRuntime } from '@/composables/useInferenceRuntime'
 import { useProjectController } from '@/composables/useProjectController'
 
 const router = useRouter()
 const { status } = useHealthCheck()
-const { isProgressStreamConnected } = useInferenceRuntime('App')
 const projectController = useProjectController()
 
 let cleanupProjectBindings: (() => void) | null = null
@@ -28,7 +26,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="app-shell min-h-screen">
     <div aria-hidden="true" class="app-shell__backdrop"></div>
-    <AppNavbar :status="status" :is-progress-stream-connected="isProgressStreamConnected" />
+    <AppNavbar :status="status" />
     <main class="app-shell__main pt-14">
       <RouterView v-slot="{ Component }">
         <KeepAlive :include="['ProjectsHomeView', 'TextInputView']">

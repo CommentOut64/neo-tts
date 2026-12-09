@@ -257,41 +257,6 @@ def test_encapsulated_preset_binding_decoupled_from_voices_json(tmp_path: Path, 
         latest_bindings = client.get("/v1/edit-session/voice-bindings").json()["items"]
         assert any(b["model_id"] == "other-model" and b["preset_id"] == "other-only" for b in latest_bindings)
 
-        # 5. POST /v1/audio/speech 走同一套预设解析链路
-        class _FakeSpeechEngine:
-            def __init__(self) -> None:
-                self.last_request = None
-
-            def synthesize_stream(self, prepared_request, **_kwargs):
-                self.last_request = prepared_request
-                return 16000, iter([np.zeros(800, dtype=np.float32)])
-
-        fake_speech_engine = _FakeSpeechEngine()
-        app.state.inference_engine = fake_speech_engine
-        speech_ok = client.post(
-            "/v1/audio/speech",
-            json={
-                "input": "测试直接合成。",
-                "model_id": "brand-new-model",
-                "preset_id": "happy",
-            },
-        )
-        assert speech_ok.status_code == 200, speech_ok.text
-        assert fake_speech_engine.last_request.preset_id == "happy"
-        assert fake_speech_engine.last_request.preset_revision == p_happy["preset_revision"]
-        assert fake_speech_engine.last_request.ref_text == "开心参考文本。"
-
-        speech_bad = client.post(
-            "/v1/audio/speech",
-            json={
-                "input": "跨模型错误。",
-                "model_id": "brand-new-model",
-                "preset_id": "other-only",
-            },
-        )
-        assert speech_bad.status_code == 400
-
-
 def test_delete_rendered_preset_and_import_new_preset_apply_changes_succeeds(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(ModelCatalogService, "_static_validate", staticmethod(lambda *_: ("sovits_v2",)))
     config = tmp_path / "config" / "voices.json"

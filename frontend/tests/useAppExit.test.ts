@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
   runtimeStateMock,
-  inferenceRuntimeMock,
   parameterPanelMock,
   workspaceExitBridgeMock,
   editSessionApiMock,
@@ -12,43 +11,9 @@ const {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { ref } = require("vue");
 
-  const activeInferenceState = {
-    task_id: "task-1",
-    status: "cancelling",
-    progress: 0.3,
-    message: "cancelling",
-    cancel_requested: true,
-    current_segment: 1,
-    total_segments: 3,
-    result_id: null,
-    updated_at: "2026-04-11T10:00:00.000Z",
-  };
-
   return {
     runtimeStateMock: {
       currentRenderJob: ref(null),
-    },
-    inferenceRuntimeMock: {
-      progress: ref({
-        task_id: null,
-        status: "idle",
-        progress: 0,
-        message: "",
-        cancel_requested: false,
-        current_segment: null,
-        total_segments: null,
-        result_id: null,
-        updated_at: "1970-01-01T00:00:00.000Z",
-      }),
-      requestForcePause: vi.fn().mockResolvedValue({
-        accepted: true,
-        state: activeInferenceState,
-      }),
-      refreshProgress: vi.fn().mockResolvedValue({
-        ...activeInferenceState,
-        status: "cancelled",
-        message: "cancelled",
-      }),
     },
     parameterPanelMock: {
       hasDirty: ref(false),
@@ -88,10 +53,6 @@ vi.mock("@/composables/useRuntimeState", () => ({
   useRuntimeState: () => runtimeStateMock,
 }));
 
-vi.mock("@/composables/useInferenceRuntime", () => ({
-  useInferenceRuntime: () => inferenceRuntimeMock,
-}));
-
 vi.mock("@/composables/useParameterPanel", () => ({
   useParameterPanel: () => parameterPanelMock,
 }));
@@ -123,17 +84,6 @@ describe("useAppExit", () => {
     vi.clearAllMocks();
     Reflect.deleteProperty(globalThis, "window");
     runtimeStateMock.currentRenderJob.value = null;
-    inferenceRuntimeMock.progress.value = {
-      task_id: null,
-      status: "idle",
-      progress: 0,
-      message: "",
-      cancel_requested: false,
-      current_segment: null,
-      total_segments: null,
-      result_id: null,
-      updated_at: "1970-01-01T00:00:00.000Z",
-    };
     parameterPanelMock.hasDirty.value = false;
     workspaceExitBridgeMock.hasPendingTextChanges.mockReturnValue(false);
     workspaceExitBridgeMock.hasDirtyProject.mockReturnValue(false);

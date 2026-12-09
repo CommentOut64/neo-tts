@@ -7,8 +7,6 @@ from backend.app.core.settings import AppSettings
 from backend.app.repositories.edit_session_repository import EditSessionRepository
 from backend.app.schemas.system import PrepareExitResponse
 from backend.app.services.edit_session_runtime import EditSessionRuntime
-from backend.app.services.inference_residual_service import InferenceResidualService
-from backend.app.services.inference_runtime import InferenceRuntimeController
 from backend.app.services.owner_control_client import OwnerControlClient
 
 
@@ -19,8 +17,6 @@ class AppExitService:
         settings: AppSettings,
         edit_session_repository: EditSessionRepository,
         edit_session_runtime: EditSessionRuntime,
-        inference_runtime: InferenceRuntimeController,
-        residual_service: InferenceResidualService,
         model_cache: Any | None = None,
         editable_inference_gateway_cache: dict[tuple[str, str], Any] | None = None,
         owner_control_client: OwnerControlClient | None = None,
@@ -28,8 +24,6 @@ class AppExitService:
         self._settings = settings
         self._edit_session_repository = edit_session_repository
         self._edit_session_runtime = edit_session_runtime
-        self._inference_runtime = inference_runtime
-        self._residual_service = residual_service
         self._model_cache = model_cache
         self._editable_inference_gateway_cache = editable_inference_gateway_cache
         self._owner_control_client = owner_control_client or OwnerControlClient(
@@ -40,17 +34,12 @@ class AppExitService:
 
     def prepare_exit(self) -> PrepareExitResponse:
         active_render_job_status = self._prepare_edit_session_job_for_exit()
-        cleanup_result = self._residual_service.cleanup(
-            force_pause_message="收到退出准备请求，已触发强制暂停。",
-            reset_message="退出准备已完成，推理残留已清理。",
-        )
-        if cleanup_result.state.status in self._inference_runtime.TERMINAL_STATUSES:
-            self._release_inference_resources()
+        self._release_inference_resources()
         launcher_exit_requested = self._request_owner_shutdown()
         return PrepareExitResponse(
             launcher_exit_requested=launcher_exit_requested,
             active_render_job_status=active_render_job_status,
-            inference_status=cleanup_result.state.status,
+            inference_status="idle",
         )
 
     def _prepare_edit_session_job_for_exit(self) -> str | None:

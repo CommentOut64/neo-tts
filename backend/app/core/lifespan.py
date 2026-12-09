@@ -15,8 +15,6 @@ from backend.app.services.edit_session_maintenance_service import EditSessionMai
 from backend.app.services.edit_session_runtime import EditSessionRuntime
 from backend.app.services.export_service import ExportService
 from backend.app.services.inference_params_cache import InferenceParamsCacheStore
-from backend.app.services.inference_runtime import InferenceRuntimeController
-from backend.app.services.synthesis_result_store import SynthesisResultStore
 from backend.app.services.project_library_service import ProjectLibraryService
 from backend.app.services.project_session_service import ProjectSessionService
 from backend.app.services.model_catalog import ModelCatalogService
@@ -50,7 +48,6 @@ def _ensure_windows_neo_file_association(settings) -> None:
 
 @asynccontextmanager
 async def app_lifespan(app: FastAPI):
-    from backend.app.inference.engine import PyTorchInferenceEngine
     from backend.app.inference.model_cache import PyTorchModelCache, build_model_cache_from_settings
 
     settings = app.state.settings
@@ -58,15 +55,6 @@ async def app_lifespan(app: FastAPI):
     model_cache = build_model_cache_from_settings(
         settings=settings,
         model_cache_cls=PyTorchModelCache,
-    )
-    inference_engine = PyTorchInferenceEngine(
-        model_cache=model_cache,
-        project_root=settings.project_root,
-    )
-    inference_runtime = InferenceRuntimeController()
-    synthesis_result_store = SynthesisResultStore(
-        project_root=settings.project_root,
-        results_dir=settings.synthesis_results_dir,
     )
     inference_params_cache_store = InferenceParamsCacheStore(
         project_root=settings.project_root,
@@ -128,9 +116,6 @@ async def app_lifespan(app: FastAPI):
     await edit_session_maintenance_service.reconcile_on_startup()
     cleanup_task = asyncio.create_task(edit_session_maintenance_service.run_periodic_loop())
     app.state.model_cache = model_cache
-    app.state.inference_engine = inference_engine
-    app.state.inference_runtime = inference_runtime
-    app.state.synthesis_result_store = synthesis_result_store
     app.state.inference_params_cache_store = inference_params_cache_store
     app.state.edit_session_repository = edit_session_repository
     app.state.edit_asset_store = edit_asset_store

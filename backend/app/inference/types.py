@@ -1,43 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Iterator, Mapping
-
-import numpy as np
-from pydantic import BaseModel
-
-
-class InferenceRequest(BaseModel):
-    input_text: str
-    voice_name: str
-    model: str
-    response_format: str
-    text_lang: str
-    text_split_method: str = "cut5"
-    chunk_length: int
-    history_window: int
-    speed: float
-    top_k: int
-    top_p: float
-    temperature: float
-    pause_length: float
-    noise_scale: float
-    ref_audio: str
-    ref_text: str
-    ref_lang: str
-    gpt_path: str
-    sovits_path: str
-    model_id: str | None = None
-    model_revision: str = ""
-    preset_id: str | None = None
-    preset_revision: str = ""
-    style_ref_audio: str | None = None
-    style_ref_text: str | None = None
-    style_ref_lang: str | None = None
-
-
-class PreparedSynthesisRequest(InferenceRequest):
-    request_id: str | None = None
+from typing import Any
 
 
 @dataclass
@@ -76,17 +40,6 @@ class ModelCacheIdentity:
                 self.dtype,
             ]
         )
-
-
-@dataclass(frozen=True)
-class InferenceStreamResult:
-    sample_rate: int
-    stream: Iterator[np.ndarray]
-
-
-ProgressPayload = Mapping[str, Any]
-ProgressCallback = Callable[[ProgressPayload], None]
-CancelChecker = Callable[[], bool]
 
 
 class InferenceCancelledError(RuntimeError):

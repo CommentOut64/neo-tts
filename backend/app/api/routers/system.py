@@ -7,8 +7,6 @@ from pydantic import BaseModel
 
 from backend.app.schemas.system import PrepareExitResponse, SystemVersionResponse
 from backend.app.services.app_exit_service import AppExitService
-from backend.app.services.inference_residual_service import InferenceResidualService
-from backend.app.services.synthesis_result_store import SynthesisResultStore
 from backend.app.core.logging import get_logger
 
 router = APIRouter(prefix="/v1/system", tags=["System"])
@@ -40,27 +38,6 @@ def set_model_loading(body: ModelLoadingPreferences, request: Request):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-def _build_result_store(request: Request) -> SynthesisResultStore:
-    existing = getattr(request.app.state, "synthesis_result_store", None)
-    if existing is not None:
-        return existing
-    settings = request.app.state.settings
-    store = SynthesisResultStore(
-        project_root=settings.project_root,
-        results_dir=settings.synthesis_results_dir,
-    )
-    request.app.state.synthesis_result_store = store
-    return store
-
-
-def _build_inference_residual_service(request: Request) -> InferenceResidualService:
-    return InferenceResidualService(
-        settings=request.app.state.settings,
-        runtime=request.app.state.inference_runtime,
-        result_store=_build_result_store(request),
-    )
-
-
 def _build_app_exit_service(request: Request) -> AppExitService:
     warmup = getattr(request.app.state, "model_warmup", None)
     if warmup is not None:
@@ -69,8 +46,6 @@ def _build_app_exit_service(request: Request) -> AppExitService:
         settings=request.app.state.settings,
         edit_session_repository=request.app.state.edit_session_repository,
         edit_session_runtime=request.app.state.edit_session_runtime,
-        inference_runtime=request.app.state.inference_runtime,
-        residual_service=_build_inference_residual_service(request),
         model_cache=getattr(request.app.state, "model_cache", None),
         editable_inference_gateway_cache=getattr(request.app.state, "editable_inference_gateway_cache", None),
     )
