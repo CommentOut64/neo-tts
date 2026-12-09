@@ -11,6 +11,7 @@ from backend.app.core.path_resolution import resolve_runtime_path
 from backend.app.repositories.edit_session_repository import EditSessionRepository
 from backend.app.repositories.voice_repository import VoiceRepository
 from backend.app.services.edit_asset_store import EditAssetStore
+from backend.app.services.app_preferences_service import AppPreferencesService
 from backend.app.services.edit_session_maintenance_service import EditSessionMaintenanceService
 from backend.app.services.edit_session_runtime import EditSessionRuntime
 from backend.app.services.export_service import ExportService
@@ -76,6 +77,10 @@ async def app_lifespan(app: FastAPI):
         user_data_root=settings.user_data_root,
         default_projects_dir=settings.projects_dir,
     )
+    app_preferences_service = AppPreferencesService(
+        user_data_root=settings.user_data_root,
+        settings=settings,
+    )
     project_session_service = ProjectSessionService(
         user_data_root=settings.user_data_root,
         asset_store=edit_asset_store,
@@ -88,6 +93,7 @@ async def app_lifespan(app: FastAPI):
         asset_store=edit_asset_store,
         asset_pinner=project_session_service.pin_assets,
         lifecycle_lock=edit_session_runtime.lifecycle_lock,
+        app_preferences=app_preferences_service,
     )
     try:
         builtin_voices = VoiceRepository(
@@ -125,6 +131,7 @@ async def app_lifespan(app: FastAPI):
     app.state.edit_session_cleanup_task = cleanup_task
     app.state.project_library_service = project_library_service
     app.state.project_session_service = project_session_service
+    app.state.app_preferences_service = app_preferences_service
     warmup = ModelWarmupService(settings=settings, model_cache=model_cache, catalog=app.state.model_catalog)
     app.state.model_warmup = warmup
     warmup.start()
