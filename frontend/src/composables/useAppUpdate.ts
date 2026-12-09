@@ -6,6 +6,7 @@ import {
   startAppUpdateDownload,
 } from "@/api/system";
 import { ElMessage } from "element-plus";
+import { useErrorPresenter } from "@/composables/useErrorPresenter";
 import { useWorkspaceExitBridge } from "@/composables/useWorkspaceExitBridge";
 import type {
   AppUpdateCheckResponse,
@@ -22,6 +23,7 @@ export function formatVersionLabel(version: string): string {
 }
 
 export function useAppUpdate() {
+  const { presentError } = useErrorPresenter();
   const version = ref("获取中...");
   const isCheckingUpdate = ref(false);
   const updateState = ref<AppUpdateState>({
@@ -84,7 +86,7 @@ export function useAppUpdate() {
         errorMessage,
       };
       if (!silent) {
-        ElMessage.error(`检查更新失败: ${errorMessage}`);
+        presentError(error, { operation: "检查更新", surface: "toast" });
       }
     } finally {
       isCheckingUpdate.value = false;
@@ -122,7 +124,7 @@ export function useAppUpdate() {
         status: "error",
         errorMessage,
       };
-      ElMessage.error(`下载更新失败: ${errorMessage}`);
+      presentError(error, { operation: "下载更新", surface: "toast" });
     }
   }
 
@@ -154,7 +156,7 @@ export function useAppUpdate() {
         status: "error",
         errorMessage,
       };
-      ElMessage.error(`重启更新失败: ${errorMessage}`);
+      presentError(error, { operation: "重启并应用更新", surface: "toast" });
     }
   }
 

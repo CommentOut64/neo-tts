@@ -2,6 +2,7 @@ import { computed, ref } from "vue";
 import { ElMessage } from "element-plus";
 
 import { useEditSession } from "@/composables/useEditSession";
+import { useErrorPresenter } from "@/composables/useErrorPresenter";
 import { usePlayback } from "@/composables/usePlayback";
 import {
   extractCommittedRenderJobPayload,
@@ -164,9 +165,9 @@ function handleFailure(error: unknown) {
   const failure = error instanceof Error ? error : new Error("处理失败");
   phase.value = "failed";
   closeActiveMessage();
-  ElMessage.error({
-    message: failure.message,
-    duration: 2400,
+  useErrorPresenter().presentError(failure, {
+    operation: "工作区处理",
+    surface: "toast",
   });
   activeContext?.reject(failure);
   resetState();

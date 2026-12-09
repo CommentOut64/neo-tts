@@ -441,9 +441,13 @@ export function useRuntimeState() {
         markRenderJobSseActivity();
         emitRenderJobEvent(type, payload, jobId);
         if (type === "job_state_changed") {
-          currentRenderJob.value = mergeTrackedJobSnapshot(
-            payload as RenderJob,
-          );
+          const snapshotJob = payload as RenderJobResponse;
+          const mergedJob = mergeTrackedJobSnapshot(snapshotJob);
+          currentRenderJob.value = mergedJob;
+          // 仅使用被序列号校验接受后的快照错误，避免乱序/陈旧快照覆盖最新错误。
+          if (mergedJob.runtime_error) {
+            lastRuntimeError.value = mergedJob.runtime_error;
+          }
           const committedPayload = extractCommittedRenderJobPayload(
             payload as Partial<RenderJobCommitMetadataShape>,
           );
@@ -656,9 +660,10 @@ export function useRuntimeState() {
       try {
         const job = await getRenderJob(jobId);
         if (trackedJobId !== jobId || trackedJobEpoch !== pollingEpoch) return;
-        currentRenderJob.value = mergeTrackedJobSnapshot(job);
-        if (job.runtime_error) {
-          lastRuntimeError.value = job.runtime_error;
+        const mergedJob = mergeTrackedJobSnapshot(job);
+        currentRenderJob.value = mergedJob;
+        if (mergedJob.runtime_error) {
+          lastRuntimeError.value = mergedJob.runtime_error;
         }
         emitRenderJobEvent("job_state_changed", job, jobId);
         const committedPayload = extractCommittedRenderJobPayload(
@@ -692,9 +697,10 @@ export function useRuntimeState() {
     const reconcileEpoch = trackedJobEpoch;
     const job = await getRenderJob(jobId);
     if (trackedJobId !== jobId || trackedJobEpoch !== reconcileEpoch) return null;
-    currentRenderJob.value = mergeTrackedJobSnapshot(job);
-    if (job.runtime_error) {
-      lastRuntimeError.value = job.runtime_error;
+    const mergedJob = mergeTrackedJobSnapshot(job);
+    currentRenderJob.value = mergedJob;
+    if (mergedJob.runtime_error) {
+      lastRuntimeError.value = mergedJob.runtime_error;
     }
     emitRenderJobEvent("job_state_changed", job, jobId);
 

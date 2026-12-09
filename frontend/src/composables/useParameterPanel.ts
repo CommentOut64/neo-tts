@@ -3,10 +3,11 @@ import { ElMessage } from "element-plus";
 
 import {
   deleteModelPreset,
-  extractCatalogError,
   getModelCatalogTree,
   type CatalogTreeItem,
 } from "@/api/modelCatalog";
+import { useErrorPresenter } from "@/composables/useErrorPresenter";
+import { formatAppError } from "@/utils/appError";
 import {
   pickDefaultPreset,
   resolvePresetsForModel,
@@ -227,6 +228,7 @@ function setVoices(voices: VoiceProfile[]) {
 
 export function useParameterPanel() {
   const editor = useWorkspaceEditor();
+  const { presentError } = useErrorPresenter();
 
   async function loadPresetTree(force = false): Promise<void> {
     if (isLoadingPresetTree.value) return;
@@ -238,7 +240,8 @@ export function useParameterPanel() {
       presetTree.value = nextTree;
       editor.reconcileWorkingPresetsWithCatalog(nextTree);
     } catch (error) {
-      presetTreeError.value = extractCatalogError(error).message;
+      presetTreeError.value = formatAppError(error).title;
+      presentError(error, { operation: "加载预设列表", surface: "toast" });
     } finally {
       isLoadingPresetTree.value = false;
     }
@@ -567,7 +570,7 @@ export function useParameterPanel() {
         );
       }
     } catch (error) {
-      ElMessage.error(error instanceof Error ? error.message : "切换音色失败");
+      presentError(error, { operation: "切换音色", surface: "toast" });
     } finally {
       if (capturedEpoch === editor.getVoiceEpoch()) {
         isResolvingVoice.value = false;
@@ -654,7 +657,7 @@ export function useParameterPanel() {
         );
       }
     } catch (error) {
-      ElMessage.error(extractCatalogError(error).message);
+      presentError(error, { operation: "切换预设", surface: "toast" });
     } finally {
       if (capturedEpoch === editor.getVoiceEpoch()) {
         isResolvingVoice.value = false;
@@ -666,7 +669,7 @@ export function useParameterPanel() {
     try {
       await deleteModelPreset(modelId, presetId);
     } catch (error) {
-      ElMessage.error(extractCatalogError(error).message);
+      presentError(error, { operation: "删除预设", surface: "toast" });
       return false;
     }
     const remaining = resolvePresetsForModel(presetTree.value, modelId).filter(

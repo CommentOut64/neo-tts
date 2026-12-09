@@ -5,12 +5,14 @@ import TextInputArea from "@/components/text-input/TextInputArea.vue";
 import SegmentPreviewList from "@/components/text-input/SegmentPreviewList.vue";
 import SendToWorkspaceBar from "@/components/text-input/SendToWorkspaceBar.vue";
 import GlobalParameterPanel from "@/components/workspace/parameter-panel/GlobalParameterPanel.vue";
-import { deleteModelPreset, extractCatalogError } from "@/api/modelCatalog";
+import { deleteModelPreset } from "@/api/modelCatalog";
 import { useGlobalInitConfig } from "@/composables/useGlobalInitConfig";
+import { useErrorPresenter } from "@/composables/useErrorPresenter";
 import { useInputDraft, type InputTextLanguage } from "@/composables/useInputDraft";
 import { useStandardizationPreview } from "@/composables/useStandardizationPreview";
 import { ElMessage } from "element-plus";
 
+const { presentError } = useErrorPresenter();
 const { text, textLanguage } = useInputDraft();
 const {
   segments,
@@ -62,7 +64,7 @@ async function handleDeletePreset(payload: {
   try {
     await deleteModelPreset(payload.modelId, payload.presetId);
   } catch (error) {
-    ElMessage.error(extractCatalogError(error).message);
+    presentError(error, { operation: "删除预设", surface: "toast" });
     return;
   }
   ElMessage.success("预设已删除。");

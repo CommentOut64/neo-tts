@@ -1,14 +1,42 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import AppNavbar from '@/components/AppNavbar.vue'
-import ProjectErrorDialog from '@/components/project/ProjectErrorDialog.vue'
+import AppErrorDialog from '@/components/common/AppErrorDialog.vue'
 import { useHealthCheck } from '@/composables/useHealthCheck'
+import { useErrorPresenter } from '@/composables/useErrorPresenter'
 import { useProjectController } from '@/composables/useProjectController'
+import { toAppError } from '@/utils/appError'
+import type { AppError } from '@/types/errors'
+import type { ErrorContext } from '@/utils/appError'
 
 const router = useRouter()
 const { status } = useHealthCheck()
 const projectController = useProjectController()
+const presenter = useErrorPresenter()
+const activeDialogError = ref<AppError | null>(null)
+const activeDialogContext = ref<ErrorContext>({})
+
+watch(
+  () => presenter.activeDialogError.value,
+  (error) => {
+    activeDialogError.value = error
+  },
+  { immediate: true },
+)
+watch(
+  () => presenter.activeDialogContext.value,
+  (context) => {
+    activeDialogContext.value = context
+  },
+  { immediate: true },
+)
+
+const projectError = computed(() =>
+  projectController.lastError.value
+    ? toAppError(projectController.lastError.value, { operation: '工程操作' })
+    : null,
+)
 
 let cleanupProjectBindings: (() => void) | null = null
 
@@ -21,6 +49,20 @@ onBeforeUnmount(() => {
   cleanupProjectBindings?.()
   cleanupProjectBindings = null
 })
+
+function onProjectErrorAction(action: string): void {
+  if (action === 'save_as' || action === 'save_as_or_resolve_model') {
+    projectController.clearError()
+    void projectController.handleSaveProjectAs()
+    return
+  }
+  if (action === 'retry') {
+    projectController.clearError()
+    void projectController.handleSaveProject()
+    return
+  }
+  projectController.clearError()
+}
 </script>
 
 <template>
@@ -35,11 +77,17 @@ onBeforeUnmount(() => {
       </RouterView>
     </main>
   </div>
-  <ProjectErrorDialog
-    :error="projectController.lastError.value"
+  <AppErrorDialog
+    :error="projectError"
+    :context="{ operation: '工程操作' }"
     @dismiss="projectController.clearError()"
-    @retry="projectController.handleSaveProject()"
-    @save-as="projectController.handleSaveProjectAs()"
+    @action="onProjectErrorAction"
+  />
+  <AppErrorDialog
+    :error="activeDialogError"
+    :context="activeDialogContext"
+    @dismiss="presenter.dismissActiveError()"
+    @action="presenter.runActiveAction"
   />
 </template>
 

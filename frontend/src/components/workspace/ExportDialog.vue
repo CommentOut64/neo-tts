@@ -9,6 +9,7 @@ import {
 import { openFolderDialog } from "@/api/system";
 import { extractStatusCode } from "@/api/requestSupport";
 import { useEditSession } from "@/composables/useEditSession";
+import { useErrorPresenter } from "@/composables/useErrorPresenter";
 import { useRuntimeState } from "@/composables/useRuntimeState";
 import { useWorkspaceEditor } from "@/composables/useWorkspaceEditor";
 import { useWorkspaceProcessing } from "@/composables/useWorkspaceProcessing";
@@ -27,6 +28,7 @@ const { snapshot } = useEditSession();
 const { currentRenderJob, trackExportJob } = useRuntimeState();
 const workspaceEditor = useWorkspaceEditor();
 const workspaceProcessing = useWorkspaceProcessing();
+const { presentError } = useErrorPresenter();
 
 const exportType = ref<"composition" | "segments">("composition");
 const includeSrt = ref(false);
@@ -107,10 +109,8 @@ async function startExport() {
     const jobResp = await exportAudio(payload);
     trackExportJob(jobResp);
     trackJob(jobResp.export_job_id);
-  } catch (err: any) {
-    ElMessage.error(
-      err?.response?.data?.detail || err.message || "启动导出失败",
-    );
+  } catch (err: unknown) {
+    presentError(err, { operation: "启动导出", surface: "toast" });
     isExporting.value = false;
   }
 }
@@ -134,7 +134,17 @@ function applyJobState(job: ExportJobResponse) {
   if (job.status === "failed") {
     stopTracking();
     isExporting.value = false;
-    ElMessage.error(job.message || "导出失败");
+    presentError(
+      job.runtime_error ?? {
+        code: "EXPORT_FAILED",
+        domain: "export",
+        message: job.message || "导出失败",
+        retryable: true,
+        action: "retry",
+        severity: "error",
+      },
+      { operation: "导出", surface: "toast" },
+    );
     return;
   }
 
@@ -156,11 +166,11 @@ async function pollExportJob(jobId: string) {
   try {
     const job = await getExportJob(jobId);
     applyJobState(job);
-  } catch (err: any) {
+  } catch (err: unknown) {
     stopTracking();
-    statusMessage.value = err?.message || "导出状态查询失败";
+    statusMessage.value = "导出状态查询失败";
     isExporting.value = false;
-    ElMessage.error(statusMessage.value);
+    presentError(err, { operation: "查询导出状态", surface: "toast" });
   }
 }
 
@@ -205,7 +215,7 @@ async function handleSelectFolder() {
       ElMessage.warning("当前后端未提供目录选择接口，请直接手动输入导出目录");
       return;
     }
-    ElMessage.error(err?.message || "选择目录失败");
+    presentError(err, { operation: "选择导出目录", surface: "toast" });
   }
 }
 

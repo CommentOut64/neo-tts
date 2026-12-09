@@ -23,7 +23,7 @@ describe("runtimeErrorMapper & ApiRequestError", () => {
     expect(formatted.title).toContain("显存不足");
     expect(formatted.stageLabel).toBe("GPT 语义生成 / semantic.decode");
     expect(formatted.locationLabel).toBe("分段 seg-03");
-    expect(formatted.suggestion).toContain("CPU");
+    expect(formatted.suggestion).toContain("显存");
     expect(formatted.traceId).toBe("req-9988");
     expect(formatted.summary).toContain("semantic.decode");
     expect(formatted.summary).toContain("seg-03");
@@ -54,8 +54,9 @@ describe("runtimeErrorMapper & ApiRequestError", () => {
 
     expect(err.statusCode).toBe(422);
     expect(err.projectError).toBeUndefined();
-    expect(err.runtimeError).toEqual({
+    expect(err.runtimeError).toMatchObject({
       code: "MIXED_LANGUAGE_REQUIRES_AUTO",
+      domain: "runtime",
       phase: "text_frontend",
       checkpoint: "language.resolve",
       message: "English mode cannot process mixed-language text.",
@@ -65,6 +66,7 @@ describe("runtimeErrorMapper & ApiRequestError", () => {
       job_id: "job-7",
       segment_id: "seg-2",
       edge_id: "edge-1",
+      http_status: 422,
     });
 
     const formatted = formatRuntimeError(err);

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
+import { useErrorPresenter } from "@/composables/useErrorPresenter";
 import { Microphone, Plus, Refresh } from "@element-plus/icons-vue";
 
 import FileUploader from "@/components/FileUploader.vue";
@@ -8,7 +9,6 @@ import ModelLoadingPreferences from "@/components/ModelLoadingPreferences.vue";
 import {
   createModelPreset,
   deleteModel,
-  extractCatalogError,
   getModelCatalogTree,
   importExternalModel,
   importManagedModel,
@@ -42,6 +42,7 @@ import {
 const tree = ref<CatalogTreeItem[]>([]);
 const loading = ref(false);
 const reloading = ref(false);
+const { presentError } = useErrorPresenter();
 
 function handleUploaderError(message: string) {
   ElMessage.error(message);
@@ -57,7 +58,7 @@ async function loadTree(): Promise<CatalogTreeItem[]> {
     tree.value = await getModelCatalogTree();
     return tree.value;
   } catch (err: unknown) {
-    ElMessage.error(`加载模型列表失败: ${extractCatalogError(err).message}`);
+    presentError(err, { operation: "加载模型列表", surface: "toast" });
     return tree.value;
   } finally {
     loading.value = false;
@@ -151,7 +152,7 @@ async function handleImportSubmit() {
             sovits_path: form.sovitsPath,
           });
     } catch (importErr: unknown) {
-      ElMessage.error(`导入失败: ${extractCatalogError(importErr).message}`);
+      presentError(importErr, { operation: "导入模型", surface: "toast" });
       return;
     }
 
@@ -174,10 +175,15 @@ async function handleImportSubmit() {
         });
         ElMessage.success(`导入成功: ${imported.model_id}`);
       } catch (presetErr: unknown) {
-        ElMessage.error(
-          `模型 ${imported.model_id} 已导入，但默认预设创建失败: ${extractCatalogError(presetErr).message} ` +
-            "请到「语音合成 → 模型 → 预设」中补建预设。",
-        );
+        const normalized = presentError(presetErr, {
+          operation: "创建导入模型的默认预设",
+          silent: true,
+        });
+        ElMessage.warning({
+          message: `模型「${imported.model_id}」权重已导入，但默认预设创建失败（${normalized.message}）。请到「语音合成 → 模型 → 预设」中为该模型新建预设。`,
+          showClose: true,
+          duration: 10000,
+        });
       }
     }
 
@@ -260,7 +266,7 @@ async function handleEditSubmit() {
     editVisible.value = false;
     await loadTree();
   } catch (err: unknown) {
-    ElMessage.error(`更新失败: ${extractCatalogError(err).message}`);
+    presentError(err, { operation: "更新模型", surface: "toast" });
   } finally {
     editSaving.value = false;
   }
@@ -305,7 +311,7 @@ async function handleDelete(item: CatalogTreeItem) {
     }
     await loadTree();
   } catch (err: unknown) {
-    ElMessage.error(`删除失败: ${extractCatalogError(err).message}`);
+    presentError(err, { operation: "删除模型", surface: "toast" });
   }
 }
 

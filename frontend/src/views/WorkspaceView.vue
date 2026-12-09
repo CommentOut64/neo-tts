@@ -25,7 +25,7 @@ import {
 } from '@/features/reference-binding'
 import type { ReferenceSelectionByBinding, VoiceProfile } from '@/types/tts'
 import { useRuntimeState } from '@/composables/useRuntimeState'
-import { formatRuntimeError } from '@/utils/runtimeErrorMapper'
+import { useErrorPresenter } from '@/composables/useErrorPresenter'
 import { resolveInitializeReferenceAudioPath } from '@/utils/referenceAudioSelection'
 import { useParameterPanel } from '@/composables/useParameterPanel'
 import { useGlobalInitConfig } from '@/composables/useGlobalInitConfig'
@@ -81,12 +81,17 @@ const {
   lastRuntimeError,
 } = useRuntimeState()
 const isMaterializingCheckpoint = ref(false)
+const { presentError } = useErrorPresenter()
 
-watch(lastRuntimeError, (runtimeErr) => {
-  if (runtimeErr) {
-    ElMessage.error(formatRuntimeError(runtimeErr).summary)
-  }
-})
+watch(
+  lastRuntimeError,
+  (runtimeErr) => {
+    if (runtimeErr) {
+      presentError(runtimeErr, { operation: '推理任务' })
+    }
+  },
+  { immediate: true },
+)
 const parameterPanel = useParameterPanel()
 const globalConfig = useGlobalInitConfig()
 const editor = useWorkspaceEditor()
@@ -770,7 +775,7 @@ const handleInit = async () => {
     try {
       await clearSession()
     } catch (err) {
-      ElMessage.error(`清理工作区失败: ${(err as Error).message}`)
+      presentError(err, { operation: '清理工作区', surface: 'toast' })
       return
     }
   }
@@ -819,7 +824,7 @@ const handleInit = async () => {
       },
     })
   } catch (err) {
-    ElMessage.error(`参考音频上传失败: ${(err as Error).message}`)
+    presentError(err, { operation: '上传参考音频', surface: 'toast' })
     return
   }
 
@@ -900,7 +905,7 @@ async function resumeCheckpoint() {
     }
     await resumeJob()
   } catch (error) {
-    ElMessage.error(`继续生成失败：${formatRuntimeError(error).summary}`)
+    presentError(error, { operation: '继续生成' })
   }
 }
 
@@ -926,7 +931,7 @@ async function abandonPausedCheckpoint() {
     await refreshFormalSessionState()
     clearPausedCheckpointState()
   } catch (error) {
-    ElMessage.error(`放弃续跑失败：${formatRuntimeError(error).summary}`)
+    presentError(error, { operation: '放弃续跑' })
   } finally {
     isMaterializingCheckpoint.value = false
   }

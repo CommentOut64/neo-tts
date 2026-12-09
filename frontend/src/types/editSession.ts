@@ -12,9 +12,12 @@ export interface RenderJobCommitMetadata {
 }
 
 export interface RuntimeErrorPayload {
+  schema_version?: number
   code: string
-  phase: string
-  checkpoint: string
+  domain?: string
+  phase: string | null
+  checkpoint: string | null
+  severity?: string
   message: string
   retryable: boolean
   action: string
@@ -22,6 +25,8 @@ export interface RuntimeErrorPayload {
   job_id?: string | null
   segment_id?: string | null
   edge_id?: string | null
+  http_status?: number | null
+  details?: Record<string, string>
 }
 
 export type RenderJobPhase =
@@ -700,6 +705,7 @@ export interface ExportJobResponse {
   message: string;
   output_manifest: ExportOutputManifest | null;
   staging_dir: string | null;
+  runtime_error?: RuntimeErrorPayload | null;
   updated_at: string;
 }
 

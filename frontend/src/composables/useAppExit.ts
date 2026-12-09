@@ -2,6 +2,7 @@ import { ref } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 
 import { pauseRenderJob, waitForRenderJobTerminal } from "@/api/editSession";
+import { useErrorPresenter } from "@/composables/useErrorPresenter";
 import { useParameterPanel } from "@/composables/useParameterPanel";
 import { useRuntimeState } from "@/composables/useRuntimeState";
 import { useWorkspaceExitBridge } from "@/composables/useWorkspaceExitBridge";
@@ -97,6 +98,7 @@ async function stopActiveTasks(): Promise<void> {
 
 export function useAppExit() {
   const parameterPanel = useParameterPanel();
+  const { presentError } = useErrorPresenter();
   const runtimeHost = getRuntimeHost();
 
   async function requestExit(): Promise<void> {
@@ -148,9 +150,7 @@ export function useAppExit() {
         ElMessage.success("退出请求已提交，应用即将关闭");
       }
     } catch (error) {
-      ElMessage.error(
-        error instanceof Error ? error.message : "退出准备失败，请稍后重试",
-      );
+      presentError(error, { operation: "退出准备", surface: "toast" });
       throw error;
     } finally {
       isExiting.value = false;

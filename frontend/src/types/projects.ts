@@ -7,12 +7,21 @@ export type ProjectCapability = {
 };
 
 export type ProjectError = {
+  schema_version?: number;
   code: string;
+  domain?: string;
   phase: string;
   retryable: boolean;
   action: string;
   request_id: string;
   message: string;
+  severity?: string;
+  checkpoint?: string | null;
+  job_id?: string | null;
+  segment_id?: string | null;
+  edge_id?: string | null;
+  http_status?: number | null;
+  details?: Record<string, string>;
 };
 
 export type ProjectActionResponse = {

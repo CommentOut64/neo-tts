@@ -13,7 +13,6 @@ import {
 } from "@/api/projects";
 import ProjectDirectoryConfigDialog from "@/components/project/ProjectDirectoryConfigDialog.vue";
 import {
-  extractReadableErrorMessage,
   filterProjectListItems,
   formatProjectFileSize,
   formatRelativeProjectTime,
@@ -21,6 +20,7 @@ import {
   type ProjectListFilterTab,
 } from "@/components/project/projectLibraryViewModel";
 import { useProjectController } from "@/composables/useProjectController";
+import { useErrorPresenter } from "@/composables/useErrorPresenter";
 import {
   resolveAbsolutePathForFile,
   supportsNativeFilePathBridge,
@@ -31,6 +31,7 @@ type RowCommand = "open" | "pin" | "copy-path" | "remove-recent";
 
 const router = useRouter();
 const controller = useProjectController();
+const { presentError } = useErrorPresenter();
 
 const recentItems = ref<ProjectListItem[]>([]);
 const discoveredItems = ref<ProjectListItem[]>([]);
@@ -86,7 +87,7 @@ async function loadProjects(showSpinner = true) {
     discoveredItems.value = discoverResult.items;
     discoverTruncated.value = discoverResult.truncated;
   } catch (error) {
-    ElMessage.error(`加载工程列表失败: ${extractReadableErrorMessage(error)}`);
+    presentError(error, { operation: "加载工程列表", surface: "toast" });
   } finally {
     isLoading.value = false;
     isRefreshing.value = false;
@@ -135,7 +136,7 @@ async function handleTogglePin(item: ProjectListItem) {
     await loadProjects(false);
     void controller.refreshRecentProjects();
   } catch (error) {
-    ElMessage.error(extractReadableErrorMessage(error));
+    presentError(error, { operation: "工程列表操作", surface: "toast" });
   }
 }
 
@@ -146,7 +147,7 @@ async function handleRemoveRecent(item: ProjectListItem) {
     await loadProjects(false);
     void controller.refreshRecentProjects();
   } catch (error) {
-    ElMessage.error(extractReadableErrorMessage(error));
+    presentError(error, { operation: "工程列表操作", surface: "toast" });
   }
 }
 
@@ -157,7 +158,7 @@ async function handleClearMissing() {
     await loadProjects(false);
     void controller.refreshRecentProjects();
   } catch (error) {
-    ElMessage.error(extractReadableErrorMessage(error));
+    presentError(error, { operation: "工程列表操作", surface: "toast" });
   }
 }
 
@@ -197,7 +198,7 @@ async function updateWelcomePreference(nextValue: boolean) {
   try {
     await controller.saveLibraryConfig({ show_welcome_on_clean_start: nextValue });
   } catch (error) {
-    ElMessage.error(extractReadableErrorMessage(error));
+    presentError(error, { operation: "工程列表操作", surface: "toast" });
   } finally {
     isUpdatingPref.value = false;
   }
