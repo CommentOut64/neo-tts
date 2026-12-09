@@ -58,6 +58,9 @@ class InitializeEditSessionRequest(BaseModel):
         description="默认段间停顿秒数。",
     )
     noise_scale: float = Field(default=0.35, description="初始化默认 noise scale。")
+    split_soft_max_chars: int | None = Field(default=None, ge=1, le=1000, description="初始化切分软阈值；缺省使用系统默认。")
+    split_hard_max_chars: int | None = Field(default=None, ge=1, le=4000, description="初始化切分硬阈值；缺省使用系统默认。")
+    split_merge_short_within_line: bool | None = Field(default=None, description="初始化切分是否合并同行短句；缺省使用系统默认。")
     segment_boundary_mode: str = Field(
         default="raw_strong_punctuation",
         description="初始化切段策略，例如 `raw_strong_punctuation` 或 `zh_period`。",

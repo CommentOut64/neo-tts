@@ -1,4 +1,6 @@
 import { openFileDialog, openSaveFileDialog } from "@/api/system";
+import { suggestProjectFileName } from "@/api/preferences";
+import type { ProjectNamingRule } from "@/types/preferences";
 
 const INVALID_FILENAME_CHARS = /[\\/:*?"<>|\x00-\x1f]/g;
 const UUID_LIKE_STEM =
@@ -72,6 +74,33 @@ export function buildSuggestedProjectFilename(options: {
   }
 
   return "未命名工程.neo";
+}
+
+export async function buildSuggestedProjectFilenameAsync(options: {
+  targetPath?: string | null;
+  targetDir?: string | null;
+  text?: string | null;
+  isSaveAs?: boolean;
+  rule?: ProjectNamingRule | null;
+}): Promise<string> {
+  const rule = options.rule;
+  if (rule?.mode === "fixed_counter" && rule.fixed_name.trim()) {
+    const existingName = extractProjectDisplayName(options.targetPath);
+    try {
+      const response = await suggestProjectFileName({
+        target_dir: options.targetDir ?? extractDirectoryFromPath(options.targetPath) ?? "",
+        source_text: options.text ?? "",
+        rule,
+        existing_name: existingName,
+        is_save_as: Boolean(options.isSaveAs),
+      });
+      if (response.suggested_name) return response.suggested_name;
+    } catch {
+      // Settings service may be temporarily unavailable; fall back to the
+      // existing deterministic source-text rule rather than blocking save.
+    }
+  }
+  return buildSuggestedProjectFilename(options);
 }
 
 function normalizeSelectedNeoSavePath(rawPath: string): string {

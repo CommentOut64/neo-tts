@@ -620,6 +620,14 @@ class ProjectLibraryService:
             self._write_raw_recent(kept)
             return {"ok": True, "removed_count": 1}
 
+    def clear_recent(self) -> dict[str, Any]:
+        """Clear the recent-project list without deleting any .neo file."""
+        with self._lock:
+            items = self._read_raw_recent()
+            if items:
+                self._write_raw_recent([])
+            return {"ok": True, "removed_count": len(items)}
+
     def rename_recent(self, source: Path, target: Path, *, writer: Callable[[Path, bytes], None]) -> None:
         """Replace the old path, retaining its pin and history in one tracked write."""
         old_norm, new_norm = normalize_project_path(source), normalize_project_path(target)

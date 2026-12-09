@@ -29,6 +29,7 @@ import { useErrorPresenter } from '@/composables/useErrorPresenter'
 import { resolveInitializeReferenceAudioPath } from '@/utils/referenceAudioSelection'
 import { useParameterPanel } from '@/composables/useParameterPanel'
 import { useGlobalInitConfig } from '@/composables/useGlobalInitConfig'
+import { useAppSettings } from '@/composables/useAppSettings'
 import { useWorkspaceDialogState } from '@/composables/useWorkspaceDialogState'
 import ExportDialog from '@/components/workspace/ExportDialog.vue'
 import { resolveWorkspaceEntryAction } from '@/components/workspace/sessionHandoff'
@@ -43,6 +44,7 @@ import type { ProjectPayload } from '@/types/projects'
 
 const route = useRoute()
 const router = useRouter()
+const appSettings = useAppSettings()
 const {
   sessionStatus,
   discoverSession,
@@ -844,7 +846,7 @@ const handleInit = async () => {
     })
   }
 
-  const accepted = await initialize(buildInitializeRequest({
+  const initRequest = buildInitializeRequest({
     text: text.value,
     voiceId: globalConfig.config.value.model_id || initParams.value.voice_id,
     modelId: globalConfig.config.value.model_id || initParams.value.voice_id,
@@ -863,7 +865,22 @@ const handleInit = async () => {
     refLang: effectiveReferenceSelection.ref_lang,
     customRefFile: initParams.value.custom_ref_file,
     customRefPath: customReferenceAudioPath ?? null,
-  }, selectedVoice.value ? { refAudio: selectedVoice.value.ref_audio } : undefined))
+  }, selectedVoice.value ? { refAudio: selectedVoice.value.ref_audio } : undefined)
+  if (!appSettings.preferences.value) {
+    await appSettings.loadAll(Boolean(appSettings.loadError.value))
+  }
+  const textDefaults = appSettings.preferences.value?.text_defaults
+  if (!textDefaults) {
+    presentError(
+      new Error(appSettings.loadError.value || '全局切分设置不可用，请重试或检查设置后继续'),
+      { operation: '读取切分设置', surface: 'toast' },
+    )
+    return
+  }
+  initRequest.split_soft_max_chars = textDefaults.soft_max_chars
+  initRequest.split_hard_max_chars = textDefaults.hard_max_chars
+  initRequest.split_merge_short_within_line = textDefaults.merge_short_within_line
+  const accepted = await initialize(initRequest)
 
   if (accepted) {
     rememberSessionInitialText(text.value)

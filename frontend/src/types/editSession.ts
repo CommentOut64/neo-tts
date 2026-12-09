@@ -318,6 +318,9 @@ export interface InitializeRequest {
   top_p?: number
   pause_duration_seconds?: number
   noise_scale?: number
+  split_soft_max_chars?: number
+  split_hard_max_chars?: number
+  split_merge_short_within_line?: boolean
   segment_boundary_mode?: 'raw_strong_punctuation' | 'zh_period'
 }
 

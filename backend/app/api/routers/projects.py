@@ -12,6 +12,8 @@ from fastapi.responses import JSONResponse
 from backend.app.core.error_catalog import build_error_object, get_error_spec
 from backend.app.core.exceptions import SnapshotStateError
 from backend.app.schemas.edit_session import EditorOperationReceipt
+from backend.app.schemas.preferences import ProjectNameSuggestionRequest, ProjectNameSuggestionResponse
+from backend.app.services.app_preferences_service import suggest_project_name
 from backend.app.services.edit_session_service import compute_operation_fingerprint
 from backend.app.services.project_library_service import ProjectLibraryService
 from backend.app.services.project_session_service import CaptureToken, ProjectSessionService
@@ -551,6 +553,15 @@ def list_recent_projects(
         return _raise_project_error(exc, request)
 
 
+@router.delete("/recent/all")
+def clear_recent_projects(request: Request):
+    library = _library(request)
+    try:
+        return library.clear_recent()
+    except Exception as exc:
+        return _raise_project_error(exc, request)
+
+
 @router.delete("/recent")
 def remove_recent_project(
     request: Request,
@@ -626,6 +637,24 @@ def update_project_library_config(
             if key in body:
                 kwargs[key] = body[key]
         return {"ok": True, **library.update_config(**kwargs)}
+    except Exception as exc:
+        return _raise_project_error(exc, request)
+
+
+@router.post("/suggest-name", response_model=ProjectNameSuggestionResponse)
+def suggest_project_file_name(body: ProjectNameSuggestionRequest, request: Request):
+    try:
+        target_dir = body.target_dir.strip()
+        if not target_dir:
+            target_dir = str(_library(request).get_config()["default_projects_dir"])
+        suggested = suggest_project_name(
+            target_dir=target_dir,
+            source_text=body.source_text,
+            rule=body.rule,
+            existing_name=body.existing_name,
+            is_save_as=body.is_save_as,
+        )
+        return ProjectNameSuggestionResponse(suggested_name=suggested)
     except Exception as exc:
         return _raise_project_error(exc, request)
 

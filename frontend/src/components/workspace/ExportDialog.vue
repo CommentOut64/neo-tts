@@ -13,6 +13,7 @@ import { useErrorPresenter } from "@/composables/useErrorPresenter";
 import { useRuntimeState } from "@/composables/useRuntimeState";
 import { useWorkspaceEditor } from "@/composables/useWorkspaceEditor";
 import { useWorkspaceProcessing } from "@/composables/useWorkspaceProcessing";
+import { useAppSettings } from "@/composables/useAppSettings";
 import { isExportBlockedByRenderJob } from "./sessionHandoff";
 import type { ExportJobResponse } from "@/types/editSession";
 
@@ -28,6 +29,7 @@ const { snapshot } = useEditSession();
 const { currentRenderJob, trackExportJob } = useRuntimeState();
 const workspaceEditor = useWorkspaceEditor();
 const workspaceProcessing = useWorkspaceProcessing();
+const appSettings = useAppSettings();
 const { presentError } = useErrorPresenter();
 
 const exportType = ref<"composition" | "segments">("composition");
@@ -61,6 +63,15 @@ const canStartExport = computed(
 const footerButtonLabel = computed(() =>
   resultFiles.value.length > 0 ? "重新导出" : "开始导出",
 );
+const exportNamingHint = computed(() => {
+  const prefs = appSettings.preferences.value?.export_naming;
+  if (!prefs) return "";
+  const describe = (rule: typeof prefs.wav) =>
+    rule.mode === "fixed_counter" && rule.fixed_name.trim()
+      ? `${rule.fixed_name.trim()}-${"0".repeat(Math.max(1, rule.counter_padding - 1))}1`
+      : "当前时间戳";
+  return `默认命名：WAV ${describe(prefs.wav)}；SRT ${describe(prefs.srt)}（设置中心可修改）`;
+});
 
 async function startExport() {
   if (!targetDir.value.trim()) {
@@ -278,6 +289,9 @@ onBeforeUnmount(() => {
             >选择目录</el-button
           >
         </div>
+        <p v-if="exportNamingHint" class="mt-1.5 text-xs text-muted-fg">
+          {{ exportNamingHint }}
+        </p>
       </div>
 
       <div class="rounded-lg border border-border/70 bg-muted/20 p-3">

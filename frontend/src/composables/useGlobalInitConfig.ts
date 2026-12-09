@@ -5,6 +5,7 @@ import {
   type PresetDefaults,
 } from "@/api/modelCatalog";
 import { useInferenceParamsCache } from "@/composables/useInferenceParamsCache";
+import { useAppSettings } from "@/composables/useAppSettings";
 import { useInputDraft, type InputTextLanguage } from "@/composables/useInputDraft";
 import {
   isModelRenderable,
@@ -100,6 +101,7 @@ function applyModelAndPreset(
 export function useGlobalInitConfig() {
   const { textLanguage, setTextLanguage } = useInputDraft();
   const { restoreCache, persistCacheWhenIdle } = useInferenceParamsCache();
+  const appSettings = useAppSettings();
 
   if (!cacheWatcherRegistered) {
     cacheWatcherRegistered = true;
@@ -242,8 +244,12 @@ export function useGlobalInitConfig() {
       catalogTree.value = tree;
 
       if (!hydratedOnce) {
+        if (!appSettings.preferences.value) {
+          await appSettings.loadAll(Boolean(appSettings.loadError.value));
+        }
         const cached = await restoreCache();
         const p = cached?.payload ?? null;
+        const projectDefaults = appSettings.preferences.value?.new_project_defaults;
         const cachedModelId =
           p && typeof p.model_id === "string" && p.model_id
             ? p.model_id
@@ -252,17 +258,21 @@ export function useGlobalInitConfig() {
               : "";
         const cachedPresetId =
           p && typeof p.preset_id === "string" ? p.preset_id : "";
+        const defaultModelId = projectDefaults?.model_id ?? "";
+        const defaultPresetId = projectDefaults?.preset_id ?? "";
 
         const matchedModel =
           tree.find((item) => item.model.model_id === cachedModelId) ??
+          tree.find((item) => item.model.model_id === defaultModelId) ??
           pickDefaultSelectableModel(tree);
 
+        let next: GlobalInitConfigState = { ...DEFAULT_CONFIG };
         if (matchedModel) {
-          let next = applyModelAndPreset(
-            { ...DEFAULT_CONFIG },
+          next = applyModelAndPreset(
+            next,
             tree,
             matchedModel.model.model_id,
-            cachedPresetId || null,
+            cachedPresetId || defaultPresetId || null,
             { applyPresetDefaults: false },
           );
           const preset = resolvePresetsForModel(
@@ -272,18 +282,33 @@ export function useGlobalInitConfig() {
           if (preset?.defaults) {
             next = applyPresetDefaultsToConfig(next, preset.defaults);
           }
-          if (p) {
-            if (typeof p.speed === "number") next.speed = p.speed;
-            if (typeof p.temperature === "number") next.temperature = p.temperature;
-            if (typeof p.top_p === "number") next.top_p = p.top_p;
-            if (typeof p.top_k === "number") next.top_k = p.top_k;
-            if (typeof p.noise_scale === "number") next.noise_scale = p.noise_scale;
-            if (typeof p.pause_length === "number") next.pause_length = p.pause_length;
-            hasManualParamOverride.value = Boolean(p.hasManualParamOverride);
-          }
-          config.value = next;
         }
-        hydratedOnce = true;
+        if (p) {
+          if (typeof p.speed === "number") next.speed = p.speed;
+          if (typeof p.temperature === "number") next.temperature = p.temperature;
+          if (typeof p.top_p === "number") next.top_p = p.top_p;
+          if (typeof p.top_k === "number") next.top_k = p.top_k;
+          if (typeof p.noise_scale === "number") next.noise_scale = p.noise_scale;
+          if (typeof p.pause_length === "number") next.pause_length = p.pause_length;
+          hasManualParamOverride.value = Boolean(p.hasManualParamOverride);
+        } else if (projectDefaults) {
+          // No previous cache: apply the settings-center defaults for a new project.
+          next.speed = projectDefaults.speed;
+          next.temperature = projectDefaults.temperature;
+          next.top_p = projectDefaults.top_p;
+          next.top_k = projectDefaults.top_k;
+          next.noise_scale = projectDefaults.noise_scale;
+          next.pause_length = projectDefaults.pause_length;
+          hasManualParamOverride.value = false;
+        }
+        config.value = next;
+        const preferredLanguage = appSettings.preferences.value?.text_defaults.text_language;
+        if (preferredLanguage && preferredLanguage !== "auto" && textLanguage.value === "auto") {
+          setTextLanguage(preferredLanguage);
+        }
+        if (appSettings.preferences.value) {
+          hydratedOnce = true;
+        }
       } else {
         refreshCatalogTree(tree);
       }
@@ -298,6 +323,51 @@ export function useGlobalInitConfig() {
 
   function requestAutoStartGenerate() {
     pendingAutoStartGenerate.value = true;
+  }
+
+  async function applyNewProjectDefaults(): Promise<void> {
+    if (!appSettings.preferences.value) {
+      await appSettings.loadAll(Boolean(appSettings.loadError.value));
+    }
+    const defaults = appSettings.preferences.value?.new_project_defaults;
+    if (!defaults) return;
+    let next: GlobalInitConfigState = { ...config.value };
+    if (defaults.model_id && catalogTree.value.some((item) => item.model.model_id === defaults.model_id)) {
+      next = applyModelAndPreset(
+        next,
+        catalogTree.value,
+        defaults.model_id,
+        defaults.preset_id,
+        { applyPresetDefaults: false },
+      );
+    } else if (defaults.preset_id) {
+      const owningModel = catalogTree.value.find((item) =>
+        resolvePresetsForModel(catalogTree.value, item.model.model_id).some(
+          (preset) => preset.preset_id === defaults.preset_id,
+        ),
+      );
+      if (owningModel) {
+        next = applyModelAndPreset(
+          next,
+          catalogTree.value,
+          owningModel.model.model_id,
+          defaults.preset_id,
+          { applyPresetDefaults: false },
+        );
+      }
+    }
+    next.speed = defaults.speed;
+    next.temperature = defaults.temperature;
+    next.top_p = defaults.top_p;
+    next.top_k = defaults.top_k;
+    next.noise_scale = defaults.noise_scale;
+    next.pause_length = defaults.pause_length;
+    config.value = next;
+    hasManualParamOverride.value = false;
+    const defaultLanguage = appSettings.preferences.value?.text_defaults.text_language;
+    if (defaultLanguage && defaultLanguage !== "auto") {
+      setTextLanguage(defaultLanguage);
+    }
   }
 
   function consumeAutoStartGenerate(): boolean {
@@ -325,6 +395,7 @@ export function useGlobalInitConfig() {
     applyPresetDefaults,
     updateParam,
     updateTextLanguage,
+    applyNewProjectDefaults,
     requestAutoStartGenerate,
     consumeAutoStartGenerate,
   };

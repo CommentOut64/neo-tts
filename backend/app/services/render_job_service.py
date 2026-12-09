@@ -2156,6 +2156,9 @@ class RenderJobService:
         segments = self._split_raw_segments(
             plan.request.raw_text,
             segment_boundary_mode=plan.request.segment_boundary_mode,
+            soft_max_chars=plan.request.split_soft_max_chars,
+            hard_max_chars=plan.request.split_hard_max_chars,
+            merge_short_within_line=plan.request.split_merge_short_within_line,
         )
         render_job_logger.info(
             "initialize segment split completed job_id={} segment_count={} elapsed_ms={:.2f}",
@@ -2416,9 +2419,23 @@ class RenderJobService:
         return True
 
     @staticmethod
-    def _split_raw_segments(raw_text: str, *, segment_boundary_mode: str) -> list[str]:
+    def _split_raw_segments(
+        raw_text: str,
+        *,
+        segment_boundary_mode: str,
+        soft_max_chars: int | None = None,
+        hard_max_chars: int | None = None,
+        merge_short_within_line: bool | None = None,
+    ) -> list[str]:
         if segment_boundary_mode in {"raw_strong_punctuation", "zh_period", "default"}:
-            return split_text(raw_text)
+            kwargs: dict[str, object] = {}
+            if soft_max_chars is not None:
+                kwargs["soft_max_chars"] = soft_max_chars
+            if hard_max_chars is not None:
+                kwargs["hard_max_chars"] = hard_max_chars
+            if merge_short_within_line is not None:
+                kwargs["merge_short_within_line"] = merge_short_within_line
+            return split_text(raw_text, **kwargs)
         raise ValueError(f"Unsupported segment_boundary_mode '{segment_boundary_mode}'.")
 
     def _build_segment_stage_callback(self, job_id: str, stage: str) -> Callable[[dict], None]:
