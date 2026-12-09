@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections import OrderedDict
+from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import datetime, timezone
 import threading
+from threading import RLock
 import time
 import wave
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 from uuid import uuid4
 
 import numpy as np
@@ -30,6 +32,7 @@ from backend.app.inference.editable_types import (
     ResolvedRenderContext,
     ResolvedVoiceBinding,
     SegmentRenderAssetPayload,
+    TextFrontendArtifact,
     build_boundary_asset_id,
 )
 from backend.app.inference.types import InferenceCancelledError
@@ -91,12 +94,12 @@ from backend.app.services.edit_asset_store import EditAssetStore
 from backend.app.services.audio_delivery_service import AudioDeliveryService
 from backend.app.services.edit_session_runtime import EditSessionRuntime
 from backend.app.services.edit_session_service import EditSessionService
-from backend.app.services.inference_runtime import InferenceRuntimeController
 from backend.app.services.playback_map_service import PlaybackMapService
 from backend.app.services.render_planner import RenderPlanner, TargetedRenderPlan
 from backend.app.services.render_job_progress_policy import (
     PREPARE_END_PROGRESS,
     PREPARE_START_PROGRESS,
+    build_inference_progress,
     build_prepare_progress,
     build_prepare_progress_from_local,
     build_render_segment_progress,
@@ -164,8 +167,6 @@ class RenderPlan:
     history_label: str = "编辑更新"
     emitted_block_ids: set[str] = field(default_factory=set)
     changed_block_asset_ids: set[str] = field(default_factory=set)
-    inference_task_id: str | None = None
-    inference_total_segments: int = 0
 
 
 @dataclass(frozen=True)
@@ -192,7 +193,6 @@ class RenderJobService:
         repository: EditSessionRepository,
         asset_store: EditAssetStore,
         runtime: EditSessionRuntime,
-        inference_runtime: InferenceRuntimeController | None = None,
         session_service: EditSessionService,
         gateway: EditableInferenceGateway,
         block_planner: BlockPlanner | None = None,
@@ -214,11 +214,11 @@ class RenderJobService:
         capability_provider: Callable[[], dict[str, bool]] | None = None,
         run_jobs_in_background: bool = True,
         preview_ttl_seconds: int = 600,
+        text_frontend_cache_max_bytes: int = 128 * 1024 * 1024,
     ) -> None:
         self._repository = repository
         self._asset_store = asset_store
         self._runtime = runtime
-        self._inference_runtime = inference_runtime
         self._session_service = session_service
         self._gateway = gateway
         self._block_planner = block_planner or BlockPlanner()
@@ -255,6 +255,13 @@ class RenderJobService:
         self._preview_ttl_seconds = preview_ttl_seconds
         self._queued_requests: dict[str, InitializeEditSessionRequest] = {}
         self._queued_edit_jobs: dict[str, QueuedEditJob] = {}
+        # Process-local CPU text-frontend cache. Key includes model/processing revision
+        # so a model switch can never reuse stale G2P/BERT output.
+        self._text_frontend_cache: OrderedDict[tuple[Any, ...], TextFrontendArtifact] = OrderedDict()
+        self._text_frontend_cache_sizes: dict[tuple[Any, ...], int] = {}
+        self._text_frontend_cache_bytes: int = 0
+        self._text_frontend_cache_max_bytes: int = max(0, int(text_frontend_cache_max_bytes))
+        self._text_frontend_cache_lock = RLock()
 
     def _assert_can_commit_configuration(self) -> None:
         if self._capability_provider is not None and not self._capability_provider().get("edit", True):
@@ -312,7 +319,17 @@ class RenderJobService:
         if self._run_jobs_in_background:
             worker = threading.Thread(target=self.run_initialize_job, args=(job.job_id,), daemon=True)
             worker.start()
-        return RenderJobAcceptedResponse(job=self.get_job(job.job_id) or job)
+        # 返回受理瞬间的 preparing/model 快照，而不是后台线程已经跑到的参考阶段；
+        # 让前端先稳定显示“模型加载中...”，再由后续 SSE 推进阶段。
+        accepted_job = job.model_copy(
+            deep=True,
+            update={
+                "status": "preparing" if job.status == "queued" else job.status,
+                "phase": "queued",
+                "current_stage": "model",
+            },
+        )
+        return RenderJobAcceptedResponse(job=accepted_job)
 
     def create_insert_segment_job(self, body: CreateSegmentRequest) -> RenderJobAcceptedResponse:
         before_snapshot = self._session_service.get_head_snapshot()
@@ -1511,7 +1528,7 @@ class RenderJobService:
             self._run_transaction(plan)
             completed_job = self._runtime.get_job(job_id)
             if completed_job is not None and completed_job.status != "completed":
-                completed_count = len(plan.target_segment_ids) or len(plan.segments)
+                completed_count = self._edit_inference_target_count(plan)
                 self._publish_terminal_job_state(
                     job_id,
                     status="completed",
@@ -1525,6 +1542,7 @@ class RenderJobService:
                     current_segment_id=None,
                     current_segment_index=completed_count,
                     total_segment_count=completed_count,
+                    document_segment_count=len(plan.segments),
                     current_block_index=len(plan.blocks),
                     total_block_count=len(plan.blocks),
                 )
@@ -1933,14 +1951,195 @@ class RenderJobService:
         self._compose(plan)
         self._commit_edit(plan)
 
-    def _prepare(self, plan: RenderPlan) -> None:
+    def _update_stage(self, job_id: str, stage: str, **changes: Any) -> None:
+        self._runtime.update_stage(job_id, stage, **changes)
+
+    def _enter_stage(
+        self,
+        job_id: str,
+        *,
+        phase: str,
+        current_stage: str,
+        stage: str,
+        total: int,
+        message: str,
+        progress_mode: str = "indeterminate",
+    ) -> None:
+        self._update_stage(
+            job_id,
+            stage,
+            state="running",
+            completed=0,
+            total=max(0, total),
+            progress=0.0,
+            current_checkpoint=None,
+            current_id=None,
+            message=message,
+        )
         self._runtime.update_job(
+            job_id,
+            phase=phase,
+            current_stage=current_stage,
+            progress_mode=progress_mode,
+            message=message,
+        )
+
+    def _complete_stage(self, job_id: str, stage: str, *, total: int, message: str = "") -> None:
+        self._update_stage(
+            job_id,
+            stage,
+            state="completed",
+            completed=total,
+            total=total,
+            progress=1.0,
+            current_id=None,
+            current_checkpoint=None,
+            message=message,
+        )
+
+    def _skip_stage(self, job_id: str, stage: str, *, message: str = "本作业无需执行该阶段。") -> None:
+        self._update_stage(
+            job_id,
+            stage,
+            state="skipped",
+            completed=0,
+            total=0,
+            progress=0.0,
+            current_id=None,
+            current_checkpoint=None,
+            message=message,
+        )
+
+    @staticmethod
+    def _text_frontend_cache_key(segment, context: ReferenceContext) -> tuple[Any, ...]:
+        return (
+            context.runtime_model_revision or context.model_revision,
+            context.runtime_processing_revision,
+            context.backend_cache_key,
+            context.reference_language,
+            segment.text,
+            getattr(segment, "text_language", "auto"),
+            getattr(segment, "detected_language", "unknown"),
+        )
+
+    @classmethod
+    def _estimate_artifact_bytes(cls, value: Any, *, _seen: set[int] | None = None) -> int:
+        if value is None:
+            return 0
+        if _seen is None:
+            _seen = set()
+        object_id = id(value)
+        if object_id in _seen:
+            return 0
+        if isinstance(value, (int, float, bool)):
+            return 8
+        if isinstance(value, str):
+            return len(value.encode("utf-8", errors="ignore"))
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return len(value)
+        _seen.add(object_id)
+        numel = getattr(value, "numel", None)
+        element_size = getattr(value, "element_size", None)
+        if callable(numel) and callable(element_size):
+            return int(numel()) * int(element_size())
+        if isinstance(value, np.ndarray):
+            return int(value.nbytes)
+        if isinstance(value, Mapping):
+            return sum(
+                cls._estimate_artifact_bytes(k, _seen=_seen) + cls._estimate_artifact_bytes(v, _seen=_seen)
+                for k, v in value.items()
+            )
+        if isinstance(value, (tuple, list, set, frozenset)):
+            return sum(cls._estimate_artifact_bytes(item, _seen=_seen) for item in value)
+        if is_dataclass(value):
+            return sum(
+                cls._estimate_artifact_bytes(getattr(value, item.name), _seen=_seen)
+                for item in fields(value)
+            )
+        if hasattr(value, "__dict__"):
+            return sum(cls._estimate_artifact_bytes(item, _seen=_seen) for item in vars(value).values())
+        return 0
+
+    def _get_cached_text_artifact(self, key: tuple[Any, ...]) -> TextFrontendArtifact | None:
+        with self._text_frontend_cache_lock:
+            artifact = self._text_frontend_cache.get(key)
+            if artifact is not None:
+                self._text_frontend_cache.move_to_end(key)
+            return artifact
+
+    def _put_cached_text_artifact(self, key: tuple[Any, ...], artifact: TextFrontendArtifact) -> None:
+        size = max(1, self._estimate_artifact_bytes(artifact))
+        with self._text_frontend_cache_lock:
+            self._text_frontend_cache_bytes -= self._text_frontend_cache_sizes.pop(key, 0)
+            self._text_frontend_cache.pop(key, None)
+            # 单条超过总预算时不保留，确保缓存字节占用始终不越界。
+            if self._text_frontend_cache_max_bytes <= 0 or size > self._text_frontend_cache_max_bytes:
+                return
+            self._text_frontend_cache[key] = artifact
+            self._text_frontend_cache.move_to_end(key)
+            self._text_frontend_cache_sizes[key] = size
+            self._text_frontend_cache_bytes += size
+            while self._text_frontend_cache and self._text_frontend_cache_bytes > self._text_frontend_cache_max_bytes:
+                evicted_key, _ = self._text_frontend_cache.popitem(last=False)
+                self._text_frontend_cache_bytes -= self._text_frontend_cache_sizes.pop(evicted_key, 0)
+
+    def _get_all_cached_text_artifacts(
+        self,
+        entries: Iterable[tuple[Any, ReferenceContext]],
+    ) -> dict[str, TextFrontendArtifact] | None:
+        resolved: dict[str, TextFrontendArtifact] = {}
+        with self._text_frontend_cache_lock:
+            for segment, context in entries:
+                key = self._text_frontend_cache_key(segment, context)
+                artifact = self._text_frontend_cache.get(key)
+                if artifact is None:
+                    return None
+                self._text_frontend_cache.move_to_end(key)
+                resolved[segment.segment_id] = artifact
+        return resolved if resolved else None
+
+    def _prepare_text_artifact(
+        self,
+        *,
+        plan: RenderPlan,
+        segment,
+        context: ReferenceContext,
+    ) -> TextFrontendArtifact | None:
+        key = self._text_frontend_cache_key(segment, context)
+        cached = self._get_cached_text_artifact(key)
+        if cached is not None:
+            return cached
+        artifact = self._gateway.prepare_segment_text(
+            segment,
+            context,
+            progress_callback=self._build_segment_stage_callback(plan.job_id, "text_frontend"),
+            should_cancel=self._build_cancel_checker(plan),
+        )
+        if artifact is not None:
+            self._put_cached_text_artifact(key, artifact)
+        return artifact
+
+    def _ensure_model_ready_stage(self, job_id: str, resolved_context: ResolvedRenderContext) -> None:
+        readiness = self._gateway.ensure_model_ready(resolved_context)
+        if isinstance(readiness, dict) and readiness.get("ready"):
+            self._complete_stage(job_id, "model", total=1, message="模型已就绪。")
+        else:
+            self._skip_stage(job_id, "model", message="当前后端未启用独立模型加载阶段。")
+
+    @staticmethod
+    def _edit_inference_target_count(plan: RenderPlan) -> int:
+        if plan.skip_render or plan.compose_only:
+            return 0
+        return sum(1 for segment in plan.segments if segment.segment_id in plan.target_segment_ids)
+
+    def _prepare(self, plan: RenderPlan) -> None:
+        self._enter_stage(
             plan.job_id,
-            status="preparing",
-            phase="preparing_reference",
-            progress_mode="indeterminate",
-            progress=PREPARE_START_PROGRESS,
-            message="正在准备参考上下文。",
+            phase="loading_model",
+            current_stage="model",
+            stage="model",
+            total=1,
+            message="模型加载中...",
         )
         default_render_profile, default_voice_binding = self._build_default_configuration(plan.request)
         plan.render_profiles = [default_render_profile]
@@ -2012,15 +2211,22 @@ class RenderJobService:
             resolved_context.temperature,
             resolved_context.noise_scale,
         )
+        self._ensure_model_ready_stage(plan.job_id, resolved_context)
+        self._enter_stage(
+            plan.job_id,
+            phase="preparing_reference",
+            current_stage="reference",
+            stage="reference",
+            total=1,
+            message="准备参考中...",
+        )
         context_started = time.perf_counter()
         plan.context = self._gateway.build_reference_context(
             resolved_context,
-            progress_callback=self._build_prepare_progress_callback(
-                job_id=plan.job_id,
-                default_message="正在准备参考上下文。",
-            ),
+            progress_callback=self._build_reference_progress_callback(plan.job_id),
             should_cancel=self._build_cancel_checker(plan),
         )
+        self._complete_stage(plan.job_id, "reference", total=1, message="参考准备完成。")
         render_job_logger.info(
             "initialize reference context built voice_id={} reference_context_id={} elapsed_ms={:.2f}",
             resolved_context.voice_id,
@@ -2052,6 +2258,7 @@ class RenderJobService:
             plan.job_id,
             total_segments=len(plan.segments),
             total_segment_count=len(plan.segments),
+            document_segment_count=len(plan.segments),
             message=f"文本切分完成，共 {len(plan.segments)} 段。",
         )
         self._runtime.emit_event(
@@ -2087,18 +2294,37 @@ class RenderJobService:
     def _prepare_edit(self, plan: RenderPlan) -> None:
         self._ensure_not_cancelled(plan.job_id)
         needs_reference = self._should_prepare_edit_reference_context(plan)
-        target_total = len(plan.target_segment_ids) or len(plan.segments)
+        target_total = self._edit_inference_target_count(plan)
         self._runtime.update_job(
             plan.job_id,
             status="preparing",
-            phase="preparing_reference" if needs_reference else "composing_audio",
-            progress_mode="indeterminate" if needs_reference else "determinate",
+            phase="queued",
+            progress_mode="indeterminate",
             total_segments=target_total,
             total_segment_count=target_total,
-            progress=PREPARE_START_PROGRESS,
+            document_segment_count=len(plan.segments),
+            progress=0.0,
             message="正在准备编辑作业。",
         )
-        if needs_reference:
+        if plan.skip_render or plan.compose_only:
+            for stage in ("model", "reference", "text_frontend", "inference"):
+                self._skip_stage(plan.job_id, stage)
+            self._runtime.update_job(
+                plan.job_id,
+                phase="composing_audio",
+                current_stage="compose",
+                progress_mode="determinate",
+                message="正在准备合成。",
+            )
+        else:
+            self._enter_stage(
+                plan.job_id,
+                phase="loading_model",
+                current_stage="model",
+                stage="model",
+                total=1,
+                message="模型加载中...",
+            )
             snapshot = plan.snapshot
             if snapshot is None or not plan.segments:
                 raise SnapshotStateError("Edit job snapshot is missing its segment configuration.")
@@ -2111,26 +2337,47 @@ class RenderJobService:
                 snapshot=snapshot,
                 segment=target_segment,
             )
-            plan.context = self._gateway.build_reference_context(
-                resolved_context,
-                progress_callback=self._build_prepare_progress_callback(
-                    job_id=plan.job_id,
-                    default_message="正在准备编辑作业。",
-                ),
-                should_cancel=self._build_cancel_checker(plan),
-            )
-        else:
-            self._runtime.update_job(
-                plan.job_id,
-                progress=build_prepare_progress(completed_stages=1, total_stages=1),
-            )
+            self._ensure_model_ready_stage(plan.job_id, resolved_context)
+            if needs_reference:
+                self._enter_stage(
+                    plan.job_id,
+                    phase="preparing_reference",
+                    current_stage="reference",
+                    stage="reference",
+                    total=1,
+                    message="准备参考中...",
+                )
+                plan.context = self._gateway.build_reference_context(
+                    resolved_context,
+                    progress_callback=self._build_reference_progress_callback(plan.job_id),
+                    should_cancel=self._build_cancel_checker(plan),
+                )
+                self._complete_stage(plan.job_id, "reference", total=1, message="参考准备完成。")
+            else:
+                self._skip_stage(plan.job_id, "reference", message="本作业复用已有参考。")
         self._runtime.update_job(
             plan.job_id,
-            total_segments=len(plan.target_segment_ids) or len(plan.segments),
-            total_segment_count=len(plan.target_segment_ids) or len(plan.segments),
+            total_segments=target_total,
+            total_segment_count=target_total,
+            document_segment_count=len(plan.segments),
             message=f"编辑快照准备完成，版本将更新为 {plan.document_version}。",
         )
         self._persist_runtime_job(plan.job_id)
+
+    def _build_reference_progress_callback(self, job_id: str) -> Callable[[dict], None]:
+        def _progress_callback(event: dict) -> None:
+            checkpoint = event.get("checkpoint")
+            message = event.get("message") or "准备参考中..."
+            self._runtime.update_job(
+                job_id,
+                phase="preparing_reference",
+                current_stage="reference",
+                progress_mode="indeterminate",
+                current_checkpoint=str(checkpoint) if checkpoint else None,
+                message=message,
+            )
+
+        return _progress_callback
 
     def _build_prepare_progress_callback(
         self,
@@ -2174,112 +2421,134 @@ class RenderJobService:
             return split_text(raw_text)
         raise ValueError(f"Unsupported segment_boundary_mode '{segment_boundary_mode}'.")
 
-    def _start_inference_tracking(self, plan: RenderPlan, *, total_segments: int, message: str) -> None:
-        if self._inference_runtime is None or total_segments <= 0 or plan.inference_task_id is not None:
-            return
-        try:
-            task_id = self._inference_runtime.start_task(message=message)
-        except RuntimeError as exc:
-            render_job_logger.warning("failed to start inference tracking for render job {}: {}", plan.job_id, exc)
-            return
-        plan.inference_task_id = task_id
-        plan.inference_total_segments = total_segments
-        self._inference_runtime.update_progress(
-            task_id=task_id,
-            status="preparing",
-            progress=0.0,
-            message=message,
-            current_segment=0,
-            total_segments=total_segments,
-        )
-
-    def _build_segment_progress_callback(
-        self,
-        plan: RenderPlan,
-        *,
-        current_segment_index: int,
-        total_segments: int,
-    ) -> Callable[[dict], None]:
+    def _build_segment_stage_callback(self, job_id: str, stage: str) -> Callable[[dict], None]:
         def _progress_callback(event: dict) -> None:
-            if self._inference_runtime is None or plan.inference_task_id is None or total_segments <= 0:
-                return
-
-            raw_progress = event.get("progress")
-            if isinstance(raw_progress, (int, float)):
-                local_progress = max(0.0, min(1.0, float(raw_progress)))
-                global_progress = ((current_segment_index - 1) + local_progress) / total_segments
+            raw_phase = str(event.get("phase") or "")
+            if stage == "text_frontend":
+                current_stage = "text_frontend"
+                coarse_phase = "rendering"
+                mode = "indeterminate"
             else:
-                global_progress = None
-
-            raw_status = event.get("status")
-            mapped_status = raw_status if raw_status in {"preparing", "inferencing", "cancelling"} else None
-            mapped_current_segment = max(0, current_segment_index - 1)
-            if raw_status == "completed":
-                mapped_status = "inferencing"
-                mapped_current_segment = current_segment_index
-
-            raw_message = event.get("message")
-            self._inference_runtime.update_progress(
-                task_id=plan.inference_task_id,
-                status=mapped_status,
-                progress=global_progress,
-                message=raw_message if isinstance(raw_message, str) else None,
-                current_segment=mapped_current_segment,
-                total_segments=total_segments,
-            )
+                current_stage = "inference" if raw_phase in {"semantic", "acoustic"} else "inference"
+                coarse_phase = "rendering"
+                mode = "determinate"
+            checkpoint = event.get("checkpoint")
+            message = event.get("message")
+            update_payload: dict[str, Any] = {
+                "phase": coarse_phase,
+                "current_stage": current_stage,
+                "progress_mode": mode,
+                "current_checkpoint": str(checkpoint) if checkpoint else None,
+            }
+            # 推理阶段保留段落级稳定文案，不被 semantic/acoustic 子检查点反复覆盖。
+            if stage == "text_frontend" and isinstance(message, str) and message:
+                update_payload["message"] = message
+            self._runtime.update_job(job_id, **update_payload)
 
         return _progress_callback
-
-    def _complete_inference_tracking(self, plan: RenderPlan, *, message: str) -> None:
-        if self._inference_runtime is None or plan.inference_task_id is None:
-            return
-        self._inference_runtime.mark_completed(task_id=plan.inference_task_id, message=message)
-        plan.inference_task_id = None
-
-    def _fail_inference_tracking(self, plan: RenderPlan, message: str) -> None:
-        if self._inference_runtime is None or plan.inference_task_id is None:
-            return
-        self._inference_runtime.mark_failed(task_id=plan.inference_task_id, message=message)
-        plan.inference_task_id = None
-
-    def _cancel_inference_tracking(self, plan: RenderPlan, message: str) -> None:
-        if self._inference_runtime is None or plan.inference_task_id is None:
-            return
-        self._inference_runtime.mark_cancelled(task_id=plan.inference_task_id, message=message)
-        plan.inference_task_id = None
 
     def _render(self, plan: RenderPlan) -> None:
         assert plan.context is not None
         total_segments = len(plan.segments)
-        self._runtime.update_job(
-            plan.job_id,
-            status="rendering",
-            phase="rendering_segments",
-            progress_mode="determinate",
-            completed_segments=0,
-            total_segments=total_segments,
-            current_segment_id=None,
-            progress=PREPARE_END_PROGRESS,
-            message="正在渲染段级资产。",
+        text_artifacts: dict[str, TextFrontendArtifact | None] = {}
+        cached_artifacts = (
+            self._get_all_cached_text_artifacts((segment, plan.context) for segment in plan.segments)
+            if plan.segments
+            else None
         )
-        self._start_inference_tracking(plan, total_segments=total_segments, message="正在准备本次推理")
+        all_text_cached = cached_artifacts is not None
+        if all_text_cached and cached_artifacts is not None:
+            text_artifacts.update(cached_artifacts)
+            self._skip_stage(plan.job_id, "text_frontend", message="语言前端缓存命中，跳过语言处理。")
+            self._runtime.update_job(
+                plan.job_id,
+                status="rendering",
+                phase="rendering",
+                current_stage="inference",
+                progress_mode="determinate",
+                completed_segments=0,
+                total_segments=total_segments,
+                current_segment_id=None,
+                progress=0.0,
+                message="正在推理...",
+            )
+        else:
+            self._enter_stage(
+                plan.job_id,
+                phase="rendering",
+                current_stage="text_frontend",
+                stage="text_frontend",
+                total=total_segments,
+                message="语言处理中...",
+                progress_mode="indeterminate",
+            )
+            self._runtime.update_job(
+                plan.job_id,
+                status="rendering",
+                completed_segments=0,
+                total_segments=total_segments,
+                current_segment_id=None,
+                progress=0.0,
+                message="语言处理中...",
+            )
         try:
+            if not all_text_cached:
+                for index, segment in enumerate(plan.segments, start=1):
+                    self._runtime.update_job(
+                        plan.job_id,
+                        current_segment_id=segment.segment_id,
+                        current_segment_order_key=segment.order_key,
+                    )
+                    text_started = time.perf_counter()
+                    text_artifacts[segment.segment_id] = self._prepare_text_artifact(
+                        plan=plan,
+                        segment=segment,
+                        context=plan.context,
+                    )
+                    self._update_stage(
+                        plan.job_id,
+                        "text_frontend",
+                        state="running",
+                        completed=index,
+                        total=total_segments,
+                        progress=index / total_segments if total_segments else 1.0,
+                        current_id=segment.segment_id,
+                        current_checkpoint=None,
+                        message=f"语言处理中（{index}/{total_segments}）",
+                    )
+                    render_job_logger.info(
+                        "initialize text frontend completed segment_id={} index={}/{} elapsed_ms={:.2f}",
+                        segment.segment_id,
+                        index,
+                        total_segments,
+                        (time.perf_counter() - text_started) * 1000,
+                    )
+                self._complete_stage(plan.job_id, "text_frontend", total=total_segments, message="语言处理完成。")
+
+            self._enter_stage(
+                plan.job_id,
+                phase="rendering",
+                current_stage="inference",
+                stage="inference",
+                total=total_segments,
+                message="正在推理...",
+                progress_mode="determinate",
+            )
             for index, segment in enumerate(plan.segments, start=1):
                 self._runtime.update_job(
                     plan.job_id,
                     current_segment_id=segment.segment_id,
+                    current_segment_order_key=segment.order_key,
                 )
                 segment_started = time.perf_counter()
-                asset = self._gateway.render_segment_base(
-                    segment,
-                    plan.context,
-                    progress_callback=self._build_segment_progress_callback(
-                        plan,
-                        current_segment_index=index,
-                        total_segments=total_segments,
-                    ),
-                    should_cancel=self._build_cancel_checker(plan),
-                )
+                kwargs = {
+                    "progress_callback": self._build_segment_stage_callback(plan.job_id, "inference"),
+                    "should_cancel": self._build_cancel_checker(plan),
+                }
+                text_frontend = text_artifacts.get(segment.segment_id)
+                if text_frontend is not None:
+                    kwargs["text_frontend"] = text_frontend
+                asset = self._gateway.render_segment_base(segment, plan.context, **kwargs)
                 render_elapsed_ms = (time.perf_counter() - segment_started) * 1000
                 plan.segment_assets[segment.segment_id] = asset
                 segment.render_asset_id = asset.render_asset_id
@@ -2298,6 +2567,21 @@ class RenderJobService:
                     write_elapsed_ms,
                     (time.perf_counter() - segment_started) * 1000,
                 )
+                progress = build_inference_progress(
+                    completed_segments=index,
+                    total_segments=total_segments,
+                )
+                self._update_stage(
+                    plan.job_id,
+                    "inference",
+                    state="running",
+                    completed=index,
+                    total=total_segments,
+                    progress=progress,
+                    current_id=segment.segment_id,
+                    current_checkpoint=None,
+                    message=f"正在推理 {index}/{total_segments} 段...",
+                )
                 self._runtime.update_job(
                     plan.job_id,
                     completed_segments=index,
@@ -2305,14 +2589,10 @@ class RenderJobService:
                     current_segment_id=segment.segment_id,
                     current_segment_index=index,
                     total_segment_count=total_segments,
-                    progress=build_render_segment_progress(
-                        completed_segments=index,
-                        total_segments=total_segments,
-                        start_progress=PREPARE_END_PROGRESS,
-                        end_progress=0.6,
-                    ),
-                    message=f"已完成第 {index}/{total_segments} 段渲染。",
+                    progress=progress,
+                    message=f"正在推理 {index}/{total_segments} 段...",
                 )
+                job = self._runtime.get_job(plan.job_id)
                 self._runtime.emit_event(
                     plan.job_id,
                     "segment_completed",
@@ -2322,22 +2602,26 @@ class RenderJobService:
                         "render_asset_id": asset.render_asset_id,
                         "render_status": segment.render_status,
                         "effective_duration_samples": segment.effective_duration_samples,
+                        "progress_seq": job.progress_seq if job is not None else None,
                     },
                 )
                 control_action = self._get_control_action(plan.job_id)
                 if control_action is not None:
                     self._commit_partial_after_segment(plan, status=control_action)
+            self._complete_stage(plan.job_id, "inference", total=total_segments, message="推理完成。")
         except _PartialRenderCommitted:
             raise
         except InferenceCancelledError as exc:
-            self._cancel_inference_tracking(plan, str(exc))
             raise _CancelledJobError(str(exc)) from exc
-        except Exception as exc:
-            self._fail_inference_tracking(plan, str(exc))
-            raise
-        else:
-            self._complete_inference_tracking(plan, message="本次推理已完成")
 
+        self._runtime.update_job(
+            plan.job_id,
+            status="composing",
+            phase="composing_audio",
+            current_stage="compose",
+            progress_mode="indeterminate",
+            message="正在合成音频...",
+        )
         config_snapshot = self._build_temporary_snapshot(plan)
         for edge in plan.edges:
             self._ensure_not_cancelled(plan.job_id)
@@ -2362,64 +2646,144 @@ class RenderJobService:
         if plan.skip_render:
             return
 
-        total_targets = len(plan.target_segment_ids)
-        if not plan.compose_only:
-            self._runtime.update_job(
-                plan.job_id,
-                status="rendering",
-                phase="rendering_segments",
-                progress_mode="determinate",
-                completed_segments=0,
-                total_segments=total_targets,
-                current_segment_id=None,
-                progress=PREPARE_END_PROGRESS,
-                message="正在重渲染受影响资产。",
-            )
-
+        target_segments = [
+            segment for segment in plan.segments
+            if segment.segment_id in plan.target_segment_ids
+        ]
+        total_targets = len(target_segments)
         config_snapshot = self._build_temporary_snapshot(plan)
-        target_total = max(1, total_targets)
-        completed_targets = 0
-        self._start_inference_tracking(plan, total_segments=total_targets, message="正在准备本次推理")
+        text_artifacts: dict[str, TextFrontendArtifact | None] = {}
+        target_contexts = {
+            segment.segment_id: self._get_segment_context(plan=plan, snapshot=config_snapshot, segment=segment)
+            for segment in target_segments
+        } if target_segments else {}
+        cached_artifacts = (
+            self._get_all_cached_text_artifacts(
+                (segment, target_contexts[segment.segment_id]) for segment in target_segments
+            )
+            if target_segments
+            else None
+        )
+        all_text_cached = cached_artifacts is not None
+        if not plan.compose_only and total_targets > 0:
+            if all_text_cached and cached_artifacts is not None:
+                text_artifacts.update(cached_artifacts)
+                self._skip_stage(plan.job_id, "text_frontend", message="语言前端缓存命中，跳过语言处理。")
+                self._runtime.update_job(
+                    plan.job_id,
+                    status="rendering",
+                    phase="rendering",
+                    current_stage="inference",
+                    progress_mode="determinate",
+                    completed_segments=0,
+                    total_segments=total_targets,
+                    current_segment_id=None,
+                    progress=0.0,
+                    message="正在推理...",
+                )
+            else:
+                self._enter_stage(
+                    plan.job_id,
+                    phase="rendering",
+                    current_stage="text_frontend",
+                    stage="text_frontend",
+                    total=total_targets,
+                    message="语言处理中...",
+                    progress_mode="indeterminate",
+                )
+                self._runtime.update_job(
+                    plan.job_id,
+                    status="rendering",
+                    completed_segments=0,
+                    total_segments=total_targets,
+                    current_segment_id=None,
+                    progress=0.0,
+                    message="语言处理中...",
+                )
         try:
-            for segment in plan.segments:
-                if segment.segment_id in plan.target_segment_ids:
-                    completed_targets += 1
+            if not plan.compose_only:
+                if not all_text_cached:
+                    for index, segment in enumerate(target_segments, start=1):
+                        context = target_contexts[segment.segment_id]
+                        self._runtime.update_job(
+                            plan.job_id,
+                            current_segment_id=segment.segment_id,
+                            current_segment_order_key=segment.order_key,
+                        )
+                        text_artifacts[segment.segment_id] = self._prepare_text_artifact(
+                            plan=plan,
+                            segment=segment,
+                            context=context,
+                        )
+                        self._update_stage(
+                            plan.job_id,
+                            "text_frontend",
+                            state="running",
+                            completed=index,
+                            total=total_targets,
+                            progress=index / total_targets if total_targets else 1.0,
+                            current_id=segment.segment_id,
+                            current_checkpoint=None,
+                            message=f"语言处理中（{index}/{total_targets}）",
+                        )
+                    self._complete_stage(plan.job_id, "text_frontend", total=total_targets, message="语言处理完成。")
+
+                self._enter_stage(
+                    plan.job_id,
+                    phase="rendering",
+                    current_stage="inference",
+                    stage="inference",
+                    total=total_targets,
+                    message="正在推理...",
+                    progress_mode="determinate",
+                )
+                for index, segment in enumerate(target_segments, start=1):
+                    context = target_contexts[segment.segment_id]
                     self._runtime.update_job(
                         plan.job_id,
                         current_segment_id=segment.segment_id,
+                        current_segment_order_key=segment.order_key,
                     )
-                    context = self._get_segment_context(plan=plan, snapshot=config_snapshot, segment=segment)
-                    asset = self._gateway.render_segment_base(
-                        segment,
-                        context,
-                        progress_callback=self._build_segment_progress_callback(
-                            plan,
-                            current_segment_index=completed_targets,
-                            total_segments=target_total,
-                        ),
-                        should_cancel=self._build_cancel_checker(plan),
-                    )
+                    kwargs = {
+                        "progress_callback": self._build_segment_stage_callback(plan.job_id, "inference"),
+                        "should_cancel": self._build_cancel_checker(plan),
+                    }
+                    text_frontend = text_artifacts.get(segment.segment_id)
+                    if text_frontend is not None:
+                        kwargs["text_frontend"] = text_frontend
+                    asset = self._gateway.render_segment_base(segment, context, **kwargs)
                     segment.render_asset_id = asset.render_asset_id
                     segment.assembled_audio_span = (0, asset.audio_sample_count)
                     segment.render_status = "ready"
                     segment.effective_duration_samples = asset.audio_sample_count
                     self._write_segment_asset(plan.job_id, asset)
                     plan.segment_assets[segment.segment_id] = asset
+                    progress = build_inference_progress(
+                        completed_segments=index,
+                        total_segments=total_targets,
+                    )
+                    self._update_stage(
+                        plan.job_id,
+                        "inference",
+                        state="running",
+                        completed=index,
+                        total=total_targets,
+                        progress=progress,
+                        current_id=segment.segment_id,
+                        current_checkpoint=None,
+                        message=f"已完成 {index}/{total_targets} 段推理。",
+                    )
                     self._runtime.update_job(
                         plan.job_id,
-                        completed_segments=completed_targets,
+                        completed_segments=index,
                         total_segments=total_targets,
                         current_segment_id=segment.segment_id,
-                        current_segment_index=completed_targets,
-                        total_segment_count=len(plan.target_segment_ids),
-                        progress=build_render_segment_progress(
-                            completed_segments=completed_targets,
-                            total_segments=target_total,
-                            start_progress=PREPARE_END_PROGRESS,
-                            end_progress=0.45,
-                        ),
-                        message=f"已重渲染 {completed_targets}/{len(plan.target_segment_ids)} 个目标段。",
+                        current_segment_index=index,
+                        total_segment_count=total_targets,
+                        progress=progress,
+                        message=f"正在推理 {index}/{total_targets} 个目标段...",
                     )
+                    job = self._runtime.get_job(plan.job_id)
                     self._runtime.emit_event(
                         plan.job_id,
                         "segment_completed",
@@ -2429,28 +2793,36 @@ class RenderJobService:
                             "render_asset_id": asset.render_asset_id,
                             "render_status": segment.render_status,
                             "effective_duration_samples": segment.effective_duration_samples,
+                            "progress_seq": job.progress_seq if job is not None else None,
                         },
                     )
                     control_action = self._get_control_action(plan.job_id)
                     if control_action is not None:
                         self._commit_partial_after_segment(plan, status=control_action)
-                else:
-                    if segment.render_asset_id is None:
-                        raise EditSessionNotFoundError(f"Segment '{segment.segment_id}' asset is missing.")
-                    asset = self._asset_store.load_segment_asset(segment.render_asset_id)
-                    plan.segment_assets[segment.segment_id] = asset
+                self._complete_stage(plan.job_id, "inference", total=total_targets, message="推理完成。")
+
+            for segment in plan.segments:
+                if segment.segment_id in plan.target_segment_ids:
+                    continue
+                if segment.render_asset_id is None:
+                    raise EditSessionNotFoundError(f"Segment '{segment.segment_id}' asset is missing.")
+                asset = self._asset_store.load_segment_asset(segment.render_asset_id)
+                plan.segment_assets[segment.segment_id] = asset
                 segment.assembled_audio_span = (0, asset.audio_sample_count)
                 segment.effective_duration_samples = asset.audio_sample_count
         except _PartialRenderCommitted:
             raise
         except InferenceCancelledError as exc:
-            self._cancel_inference_tracking(plan, str(exc))
             raise _CancelledJobError(str(exc)) from exc
-        except Exception as exc:
-            self._fail_inference_tracking(plan, str(exc))
-            raise
-        else:
-            self._complete_inference_tracking(plan, message="本次推理已完成")
+
+        self._runtime.update_job(
+            plan.job_id,
+            status="composing",
+            phase="composing_audio",
+            current_stage="compose",
+            progress_mode="indeterminate",
+            message="正在合成音频...",
+        )
 
         for edge in plan.edges:
             self._ensure_not_cancelled(plan.job_id)
@@ -2618,6 +2990,7 @@ class RenderJobService:
 
     def _compose(self, plan: RenderPlan) -> None:
         if plan.skip_compose:
+            self._skip_stage(plan.job_id, "compose", message="本作业复用已有音频，无需重新合成。")
             return
         self._ensure_not_cancelled(plan.job_id)
         plan.changed_block_asset_ids.clear()
@@ -2630,16 +3003,23 @@ class RenderJobService:
                 )
             else:
                 compose_message = f"正在装配 block 与文档音频，按 {plan.change_reason or 'edit'} 重排时间线。"
+        self._enter_stage(
+            plan.job_id,
+            phase="composing_audio",
+            current_stage="compose",
+            stage="compose",
+            total=1,
+            message=compose_message,
+            progress_mode="indeterminate",
+        )
         self._runtime.update_job(
             plan.job_id,
             status="composing",
-            phase="composing_audio",
-            progress_mode="determinate",
             current_segment_id=None,
-            progress=0.7,
             message=compose_message,
         )
         plan.blocks = self._block_planner.build_blocks(plan.segments, edges=plan.edges)
+        self._update_stage(plan.job_id, "compose", total=max(1, len(plan.blocks)))
         self._runtime.update_job(plan.job_id, total_block_count=len(plan.blocks))
         previous_timeline = self._load_previous_timeline(plan)
         edge_by_pair = {
@@ -2705,12 +3085,22 @@ class RenderJobService:
             else:
                 block_asset = self._asset_store.load_block_asset(reusable_block_asset_id)
             plan.block_assets.append(block_asset)
+            block_progress = index / max(1, len(plan.blocks))
+            self._update_stage(
+                plan.job_id,
+                "compose",
+                state="running",
+                completed=index,
+                total=max(1, len(plan.blocks)),
+                progress=block_progress,
+                current_id=block.block_id,
+                message=f"正在合成 {index}/{len(plan.blocks)} 个 block...",
+            )
             self._runtime.update_job(
                 plan.job_id,
                 current_block_index=index,
                 total_block_count=len(plan.blocks),
-                progress=0.7 + 0.15 * (index / max(1, len(plan.blocks))),
-                message=f"已完成第 {index}/{len(plan.blocks)} 个 block 装配。",
+                message=f"正在合成 {index}/{len(plan.blocks)} 个 block...",
             )
             self._runtime.emit_event(
                 plan.job_id,
@@ -2722,6 +3112,7 @@ class RenderJobService:
                 },
             )
 
+        self._complete_stage(plan.job_id, "compose", total=max(1, len(plan.blocks)), message="音频合成完成。")
         temporary_snapshot = self._build_temporary_snapshot(plan)
         plan.timeline_manifest, playback_map = self._timeline_manifest_service.build(
             snapshot=temporary_snapshot,
@@ -2738,13 +3129,19 @@ class RenderJobService:
     def _commit(self, plan: RenderPlan) -> None:
         assert plan.timeline_manifest is not None
         self._ensure_not_cancelled(plan.job_id)
+        self._enter_stage(
+            plan.job_id,
+            phase="committing",
+            current_stage="commit",
+            stage="commit",
+            total=1,
+            message="正在提交快照与资产。",
+            progress_mode="indeterminate",
+        )
         self._runtime.update_job(
             plan.job_id,
             status="committing",
-            phase="committing",
-            progress_mode="determinate",
             current_segment_id=None,
-            progress=0.9,
             message="正在提交快照与资产。",
         )
         staging_root = self._asset_store._staging_root / plan.job_id  # noqa: SLF001
@@ -2818,6 +3215,7 @@ class RenderJobService:
                 "changed_block_asset_ids": committed_block_asset_ids,
             },
         )
+        self._complete_stage(plan.job_id, "commit", total=1, message="提交完成。")
         self._publish_terminal_job_state(
             plan.job_id,
             status="completed",
@@ -2838,13 +3236,19 @@ class RenderJobService:
     def _commit_edit(self, plan: RenderPlan) -> None:
         active_session = self._session_service.require_active_session()
         self._ensure_not_cancelled(plan.job_id)
+        self._enter_stage(
+            plan.job_id,
+            phase="committing",
+            current_stage="commit",
+            stage="commit",
+            total=1,
+            message="正在提交编辑版本。",
+            progress_mode="indeterminate",
+        )
         self._runtime.update_job(
             plan.job_id,
             status="committing",
-            phase="committing",
-            progress_mode="determinate",
             current_segment_id=None,
-            progress=0.9,
             message="正在提交编辑版本。",
         )
         staging_root = self._asset_store._staging_root / plan.job_id  # noqa: SLF001
@@ -2921,6 +3325,7 @@ class RenderJobService:
                     "changed_block_asset_ids": committed_block_asset_ids,
                 },
             )
+        self._complete_stage(plan.job_id, "commit", total=1, message="提交完成。")
         self._persist_runtime_job(plan.job_id)
 
     def _build_temporary_snapshot(self, plan: RenderPlan) -> DocumentSnapshot:
@@ -3295,13 +3700,7 @@ class RenderJobService:
     def _build_cancel_checker(self, plan: RenderPlan) -> Callable[[], bool]:
         def _should_cancel() -> bool:
             job = self._runtime.get_job(plan.job_id)
-            if job is not None and job.cancel_requested:
-                return True
-            return bool(
-                self._inference_runtime is not None
-                and plan.inference_task_id is not None
-                and self._inference_runtime.should_cancel(plan.inference_task_id)
-            )
+            return job is not None and job.cancel_requested
 
         return _should_cancel
 
@@ -3399,9 +3798,8 @@ class RenderJobService:
                 "changed_block_asset_ids": committed_block_asset_ids,
             },
         )
-        terminal_event = "job_paused" if status == "paused" else "job_cancelled_partial"
         terminal_message = "当前段已完成，作业已暂停并提交 partial head。" if status == "paused" else "当前段已完成，作业已取消并保留 partial head。"
-        self._cancel_inference_tracking(plan, terminal_message)
+        terminal_event = "job_paused" if status == "paused" else "job_cancelled_partial"
         self._publish_terminal_job_state(
             plan.job_id,
             status=status,
@@ -3512,12 +3910,23 @@ class RenderJobService:
         self._runtime.update_job(job_id, **updates)
 
     def _mark_terminal(self, job_id: str, *, status: str, message: str) -> None:
-        self._publish_terminal_job_state(
-            job_id,
-            status=status,
-            progress=1.0 if status == "completed" else 0.0,
-            message=message,
-        )
+        job = self._runtime.get_job(job_id)
+        if job is not None and status != "completed":
+            self._update_stage(
+                job_id,
+                job.current_stage,
+                state="failed",
+                current_checkpoint=job.current_checkpoint,
+                message=message,
+            )
+        updates: dict[str, Any] = {
+            "status": status,
+            "phase": "failed" if status == "failed" else ("completed" if status == "completed" else job.phase if job else "queued"),
+            "message": message,
+        }
+        if status == "completed":
+            updates["progress"] = 1.0
+        self._publish_terminal_job_state(job_id, **updates)
 
     def _handle_runtime_failure(self, plan: RenderPlan, exc: RuntimeFailure) -> None:
         report_failure(None, exc)
@@ -3536,8 +3945,6 @@ class RenderJobService:
             plan.job_id, error["code"], error["phase"], error["checkpoint"],
         )
         self._rollback_uncommitted_assets(plan.job_id)
-        if self._inference_runtime is not None and plan.inference_task_id is not None:
-            self._inference_runtime.mark_failed(task_id=plan.inference_task_id, message=error["message"], runtime_error=error)
         self._runtime.update_job(plan.job_id, error_code=error["code"], runtime_error=error)
         self._mark_terminal(plan.job_id, status="failed", message=error["message"])
         self._runtime.emit_event(plan.job_id, "runtime_error", error)
@@ -3723,7 +4130,15 @@ class RenderJobService:
         if self._run_jobs_in_background:
             worker = threading.Thread(target=self.run_edit_job, args=(job.job_id,), daemon=True)
             worker.start()
-        return RenderJobAcceptedResponse(job=self.get_job(job.job_id) or job)
+        accepted_job = job.model_copy(
+            deep=True,
+            update={
+                "status": "preparing" if job.status == "queued" else job.status,
+                "phase": "queued",
+                "current_stage": "model",
+            },
+        )
+        return RenderJobAcceptedResponse(job=accepted_job)
 
     def _enqueue_configuration_job(
         self,

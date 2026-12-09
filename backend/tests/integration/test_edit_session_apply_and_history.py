@@ -363,13 +363,15 @@ def test_job_progress_sse_emits_phased_indeterminate_and_determinate_events(test
         sse_init = client.get(f"/v1/edit-session/render-jobs/{init_job_id}/events")
         assert sse_init.status_code == 200
         init_events = _parse_sse_events(sse_init.text)
-        init_progress_payloads = [payload for etype, payload in init_events if etype == "job_progress"]
+        init_progress_payloads = [payload for etype, payload in init_events if etype == "job_state_changed"]
         assert init_progress_payloads
         assert init_progress_payloads[-1]["status"] == "completed"
         assert init_progress_payloads[-1]["total_segments"] == 3
         assert init_progress_payloads[-1]["completed_segments"] == 3
+        assert init_progress_payloads[-1]["stages"]["inference"]["completed"] == 3
+        assert not any(etype == "job_progress" for etype, _ in init_events)
 
-        # 重推理（apply-changes 入队后台作业）也发射 job_progress 且包含 phase/determinate 字段
+        # 重推理（apply-changes 入队后台作业）同样通过 job_state_changed 推送完整阶段状态
         snap = client.get("/v1/edit-session/snapshot").json()
         seg1_id = snap["segments"][0]["segment_id"]
         edit_resp = client.post(
@@ -389,10 +391,13 @@ def test_job_progress_sse_emits_phased_indeterminate_and_determinate_events(test
         sse_edit = client.get(f"/v1/edit-session/render-jobs/{edit_job_id}/events")
         assert sse_edit.status_code == 200
         edit_events = _parse_sse_events(sse_edit.text)
-        edit_progress_payloads = [payload for etype, payload in edit_events if etype == "job_progress"]
+        edit_progress_payloads = [payload for etype, payload in edit_events if etype == "job_state_changed"]
         assert edit_progress_payloads
         phases = {item["phase"] for item in edit_progress_payloads}
         modes = {item["progress_mode"] for item in edit_progress_payloads}
-        assert "rendering_segments" in phases or "completed" in phases
+        assert "rendering" in phases or "completed" in phases
         assert "determinate" in modes
-        assert any(item["completed_segments"] >= 1 for item in edit_progress_payloads)
+        assert any(
+            item.get("stages", {}).get("inference", {}).get("completed", 0) >= 1
+            for item in edit_progress_payloads
+        )

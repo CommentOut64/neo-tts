@@ -483,7 +483,6 @@ export function subscribeRenderJobEvents(jobId: string, handlers: RenderJobEvent
 
   const eventTypes: RenderJobEventType[] = [
     'job_state_changed',
-    'job_progress',
     'segments_initialized',
     'segment_completed',
     'block_completed',

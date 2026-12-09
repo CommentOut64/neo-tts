@@ -484,7 +484,6 @@ def _build_render_job_service(
         repository=request.app.state.edit_session_repository,
         asset_store=request.app.state.edit_asset_store,
         runtime=request.app.state.edit_session_runtime,
-        inference_runtime=request.app.state.inference_runtime,
         session_service=_build_edit_session_service(request),
         gateway=_build_editable_gateway(request, voice_id=voice_id, model_id=model_id),
         audio_delivery_service=AudioDeliveryService(),
@@ -506,7 +505,6 @@ def _build_readonly_render_job_service(request: Request) -> RenderJobService:
         repository=request.app.state.edit_session_repository,
         asset_store=request.app.state.edit_asset_store,
         runtime=request.app.state.edit_session_runtime,
-        inference_runtime=request.app.state.inference_runtime,
         session_service=_build_edit_session_service(request),
         gateway=gateway,
         audio_delivery_service=AudioDeliveryService(),
@@ -1686,37 +1684,33 @@ def get_render_job(request: Request, job_id: str) -> RenderJobResponse:
 def stream_render_job_events(request: Request, job_id: str) -> StreamingResponse:
     runtime = request.app.state.edit_session_runtime
     repository = request.app.state.edit_session_repository
-    current_job = runtime.get_job(job_id)
-    stored_job = repository.get_render_job(job_id)
+    # 在同一把锁内获取快照并注册订阅者，避免活跃作业在检查与订阅之间完成而丢事件。
+    current_job, subscriber = runtime.subscribe_with_snapshot(job_id)
+    stored_job = repository.get_render_job(job_id) if current_job is None else None
     if current_job is None and stored_job is None:
+        runtime.unsubscribe(job_id, subscriber)
         raise EditSessionNotFoundError(f"Render job '{job_id}' not found.")
 
-    subscriber = runtime.subscribe(job_id)
+    current_payload = current_job.model_dump(mode="json") if current_job is not None else None
+    is_live_job = current_payload is not None and not _is_terminal_job_payload(current_payload)
 
     def event_stream():
         try:
-            if current_job is None and stored_job is not None:
+            if is_live_job and current_payload is not None:
+                yield _encode_sse_event("job_state_changed", current_payload)
+            elif current_job is None and stored_job is not None:
                 payload = stored_job.model_dump(mode="json")
-                yield _encode_sse_event("job_progress", payload)
                 yield _encode_sse_event("job_state_changed", payload)
-                if _is_terminal_job_payload(stored_job.model_dump(mode="json")):
+                if _is_terminal_job_payload(payload):
                     return
             while True:
                 try:
                     envelope = subscriber.get(timeout=15)
                     event_type = envelope.get("event", "job_state_changed")
                     payload = envelope.get("data", {})
-                    if event_type == "job_state_changed":
-                        if _should_close_live_event_stream(event_type, payload):
-                            yield _encode_sse_event("job_progress", payload)
-                            yield _encode_sse_event(event_type, payload)
-                            return
-                        yield _encode_sse_event(event_type, payload)
-                        yield _encode_sse_event("job_progress", payload)
-                    else:
-                        yield _encode_sse_event(event_type, payload)
-                        if _should_close_live_event_stream(event_type, payload):
-                            return
+                    yield _encode_sse_event(event_type, payload)
+                    if _should_close_live_event_stream(event_type, payload):
+                        return
                 except queue.Empty:
                     yield ": keep-alive\n\n"
         finally:

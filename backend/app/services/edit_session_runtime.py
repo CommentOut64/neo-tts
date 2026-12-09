@@ -7,13 +7,18 @@ import threading
 import time
 from typing import Any
 
-from backend.app.schemas.edit_session import RenderJobPhase, RenderJobProgressMode, RenderJobResponse
+from backend.app.schemas.edit_session import (
+    RenderJobPhase,
+    RenderJobProgressMode,
+    RenderJobResponse,
+    RenderJobStages,
+)
 
 
 _STATUS_TO_PHASE: dict[str, RenderJobPhase] = {
     "queued": "queued",
     "preparing": "preparing_reference",
-    "rendering": "rendering_segments",
+    "rendering": "rendering",
     "composing": "composing_audio",
     "committing": "committing",
     "completed": "completed",
@@ -21,7 +26,7 @@ _STATUS_TO_PHASE: dict[str, RenderJobPhase] = {
     "cancelled_partial": "cancelled",
     "failed": "failed",
 }
-_INDETERMINATE_PHASES = {"queued", "loading_model", "preparing_reference"}
+_INDETERMINATE_PHASES = {"queued", "loading_model", "preparing_reference", "rendering"}
 
 
 def _infer_phase_and_mode(
@@ -51,7 +56,7 @@ class EditSessionRuntime:
 
     def __init__(self) -> None:
         self.lifecycle_lock = threading.RLock()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._jobs: dict[str, RenderJobResponse] = {}
         self._active_job_id: str | None = None
         self._subscribers: dict[str, set[queue.Queue[dict[str, Any]]]] = {}
@@ -69,6 +74,7 @@ class EditSessionRuntime:
             )
             started_job.phase = phase
             started_job.progress_mode = mode
+            started_job.progress_seq = max(1, started_job.progress_seq)
             started_job.updated_at = datetime.now(timezone.utc)
             self._jobs[started_job.job_id] = started_job
             self._active_job_id = started_job.job_id
@@ -88,6 +94,11 @@ class EditSessionRuntime:
                     continue
                 if field_name == "progress" and value is not None:
                     value = max(0.0, min(1.0, float(value)))
+                    # 同一作业内进度只能前进，防止迟到回调把进度拉回去。
+                    if job.status not in self.TERMINAL_STATUSES:
+                        value = max(job.progress, value)
+                elif field_name == "stages" and isinstance(value, dict):
+                    value = RenderJobStages.model_validate(value)
                 setattr(job, field_name, value)
             if explicit_phase is not None or explicit_mode is not None or status_changed:
                 phase, mode = _infer_phase_and_mode(
@@ -98,10 +109,35 @@ class EditSessionRuntime:
                 )
                 job.phase = phase
                 job.progress_mode = mode
+            job.progress_seq += 1
             job.updated_at = datetime.now(timezone.utc)
             if job.status not in self.ACTIVE_STATUSES and self._active_job_id == job_id:
                 self._active_job_id = None
             self._append_job_state_event_locked(job_id)
+
+    def update_stage(self, job_id: str, stage: str, **changes: Any) -> None:
+        """Merge one stage without dropping sibling stage fields."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            stage_data = job.stages.model_dump()
+            if stage not in stage_data:
+                return
+            stage_data[stage].update(changes)
+            self.update_job(job_id, stages=RenderJobStages.model_validate(stage_data))
+
+    def reset_stage(self, job_id: str, stage: str, **changes: Any) -> None:
+        self.update_stage(job_id, stage, **{
+            "state": "pending",
+            "completed": 0,
+            "total": 0,
+            "progress": 0.0,
+            "current_id": None,
+            "current_checkpoint": None,
+            "message": "",
+            **changes,
+        })
 
     def request_pause(self, job_id: str) -> bool:
         with self._lock:
@@ -110,6 +146,7 @@ class EditSessionRuntime:
                 return False
             job.pause_requested = True
             job.status = "pause_requested"
+            job.progress_seq += 1
             job.updated_at = datetime.now(timezone.utc)
             self._append_job_state_event_locked(job_id)
             return True
@@ -121,6 +158,7 @@ class EditSessionRuntime:
                 return False
             job.cancel_requested = True
             job.status = "cancel_requested"
+            job.progress_seq += 1
             job.updated_at = datetime.now(timezone.utc)
             self._append_job_state_event_locked(job_id)
             return True
@@ -146,14 +184,38 @@ class EditSessionRuntime:
             active_job = self._jobs.get(self._active_job_id)
             return active_job is not None and active_job.status in self.ACTIVE_STATUSES
 
-    def subscribe(self, job_id: str) -> queue.Queue[dict[str, Any]]:
+    def subscribe(self, job_id: str, *, replay_history: bool = True) -> queue.Queue[dict[str, Any]]:
         subscriber: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=64)
         with self._lock:
-            subscribers = self._subscribers.setdefault(job_id, set())
-            subscribers.add(subscriber)
-            for event in self._events.get(job_id, []):
-                self._put_nowait(subscriber, event)
+            self._register_subscriber_locked(job_id, subscriber, replay_history=replay_history)
         return subscriber
+
+    def subscribe_with_snapshot(
+        self,
+        job_id: str,
+    ) -> tuple[RenderJobResponse | None, queue.Queue[dict[str, Any]]]:
+        """在同一把锁内原子捕获作业快照并注册订阅者，避免状态检查与订阅之间漏掉终态事件。"""
+        subscriber: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=64)
+        with self._lock:
+            job = self._jobs.get(job_id)
+            snapshot = job.model_copy(deep=True) if job is not None else None
+            is_live_job = snapshot is not None and snapshot.status not in self.TERMINAL_STATUSES
+            self._register_subscriber_locked(job_id, subscriber, replay_history=not is_live_job)
+        return snapshot, subscriber
+
+    def _register_subscriber_locked(
+        self,
+        job_id: str,
+        subscriber: queue.Queue[dict[str, Any]],
+        *,
+        replay_history: bool,
+    ) -> None:
+        subscribers = self._subscribers.setdefault(job_id, set())
+        subscribers.add(subscriber)
+        for event in self._events.get(job_id, []):
+            # 活动作业重连/晚连接时需补发 segments_initialized，同时继续抑制历史阶段与段完成事件。
+            if replay_history or event.get("event") == "segments_initialized":
+                self._put_nowait(subscriber, event)
 
     def unsubscribe(self, job_id: str, subscriber: queue.Queue[dict[str, Any]]) -> None:
         with self._lock:

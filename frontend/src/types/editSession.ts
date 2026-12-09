@@ -28,6 +28,7 @@ export type RenderJobPhase =
   | 'queued'
   | 'loading_model'
   | 'preparing_reference'
+  | 'rendering'
   | 'rendering_segments'
   | 'composing_audio'
   | 'committing'
@@ -35,6 +36,41 @@ export type RenderJobPhase =
   | 'paused'
   | 'cancelled'
   | 'failed'
+
+export type RenderJobCurrentStage =
+  | 'model'
+  | 'reference'
+  | 'text_frontend'
+  | 'inference'
+  | 'compose'
+  | 'commit'
+
+export type RenderJobStageStatus =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'skipped'
+  | 'failed'
+
+export interface RenderJobStageState {
+  state: RenderJobStageStatus
+  completed: number
+  total: number
+  progress: number
+  current_id?: string | null
+  current_checkpoint?: string | null
+  message?: string
+  cache_state?: string | null
+}
+
+export interface RenderJobStages {
+  model: RenderJobStageState
+  reference: RenderJobStageState
+  text_frontend: RenderJobStageState
+  inference: RenderJobStageState
+  compose: RenderJobStageState
+  commit: RenderJobStageState
+}
 
 export type RenderJobProgressMode = 'indeterminate' | 'determinate'
 
@@ -51,12 +87,18 @@ export interface RenderJobSummary extends RenderJobCommitMetadata {
   job_id: string
   status: RenderJobStatus
   phase?: RenderJobPhase
+  current_stage?: RenderJobCurrentStage
+  stages?: RenderJobStages
+  progress_seq?: number
   progress_mode?: RenderJobProgressMode
   progress: number
   message: string
   completed_segments?: number
   total_segments?: number
+  document_segment_count?: number
   current_segment_id?: string | null
+  current_segment_order_key?: number | null
+  current_checkpoint?: string | null
   error_code?: string | null
   runtime_error?: RuntimeErrorPayload | null
 }
@@ -376,12 +418,18 @@ export interface RenderJobResponse {
   document_id: string
   status: RenderJobStatus
   phase?: RenderJobPhase
+  current_stage?: RenderJobCurrentStage
+  stages?: RenderJobStages
+  progress_seq?: number
   progress_mode?: RenderJobProgressMode
   progress: number
   message: string
   completed_segments?: number
   total_segments?: number
+  document_segment_count?: number
   current_segment_id?: string | null
+  current_segment_order_key?: number | null
+  current_checkpoint?: string | null
   error_code?: string | null
   runtime_error?: RuntimeErrorPayload | null
   cancel_requested?: boolean
@@ -547,7 +595,6 @@ export interface PlaybackCursor {
 
 export type RenderJobEventType =
   | 'job_state_changed'
-  | 'job_progress'
   | 'segments_initialized'
   | 'segment_completed'
   | 'block_completed'

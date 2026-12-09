@@ -219,17 +219,13 @@ class NativeInferenceBackend:
             self.prepare_reference_text(request, control, observer),
         )
 
-    def render_segment(self, request, features, config, control=None, observer=None):
-        import torch
-
-        total_start = time.perf_counter()
+    def prepare_text_frontend(self, request, config, control=None, observer=None):
+        """Run only the language/text frontend stage for one segment."""
         check_cancelled(control, "text.start", observer)
         with runtime_checkpoint(observer, RuntimePhase.RESOURCE, "resources.frontends", "RESOURCE_MISSING", control):
             self._ensure_frontends()
-
-        # 1. Text frontend stage
         enable_whole_bert = bool(getattr(config, "extra", {}).get("enable_whole_sentence_bert", False))
-        text_out = run_text_frontend(
+        return run_text_frontend(
             request.text,
             request.language,
             version=self.hps.model.version,
@@ -244,6 +240,17 @@ class NativeInferenceBackend:
             control=control,
             observer=observer,
         )
+
+    def render_segment(self, request, features, config, control=None, observer=None):
+        import torch
+
+        total_start = time.perf_counter()
+        if request.precomputed_text is not None:
+            text_out = request.precomputed_text
+        else:
+            text_out = self.prepare_text_frontend(request, config, control, observer)
+        with runtime_checkpoint(observer, RuntimePhase.RESOURCE, "resources.frontends", "RESOURCE_MISSING", control):
+            self._ensure_frontends()
 
         # 2. GPT semantic stage
         ref_phones = list(features["phones"])

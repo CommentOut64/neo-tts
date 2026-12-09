@@ -1106,12 +1106,15 @@ watch(
             <el-button type="primary" :loading="isResumingCheckpoint" :disabled="projectFileReadOnly || isResumingCheckpoint || isMaterializingCheckpoint" @click="resumeCheckpoint">继续生成</el-button>
           </div>
         </div>
+        <div v-if="currentRenderJob?.status === 'failed'" class="shrink-0">
+          <RenderJobProgressBar />
+        </div>
         <div class="shrink-0 mb-4 flex items-center gap-3">
           <MainActionButton :session-status="sessionStatus" />
 
           <!-- 右侧进度/播放控制区域（去除了原本的外层包装 div） -->
           <div class="flex-1 min-w-0 flex">
-            <RenderJobProgressBar v-if="currentRenderJob && !['completed', 'failed', 'cancelled_partial'].includes(currentRenderJob.status)" />
+            <RenderJobProgressBar v-if="currentRenderJob && !['completed', 'cancelled_partial', 'failed'].includes(currentRenderJob.status)" />
             <TransportControlBar v-else />
           </div>
         </div>

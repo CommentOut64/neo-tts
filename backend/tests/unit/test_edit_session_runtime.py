@@ -60,3 +60,26 @@ def test_edit_session_runtime_broadcasts_typed_events():
     assert updated_payload["data"]["status"] == "rendering"
     assert updated_payload["data"]["progress"] == 0.5
     assert domain_payload == {"event": "segment_completed", "data": {"segment_id": "seg-1"}}
+
+
+def test_edit_session_runtime_subscribe_with_snapshot_replays_segments_initialized_when_live():
+    runtime = EditSessionRuntime()
+    runtime.start_job(_build_job(job_id="job-live"))
+    runtime.update_job("job-live", status="rendering", progress=0.25, message="stage-1")
+    runtime.emit_event("job-live", "segments_initialized", {"segments": [{"segment_id": "seg-1"}]})
+    runtime.emit_event("job-live", "segment_completed", {"segment_id": "seg-1"})
+
+    snapshot, subscriber = runtime.subscribe_with_snapshot("job-live")
+    assert snapshot is not None
+    assert snapshot.status == "rendering"
+
+    replayed = []
+    while not subscriber.empty():
+        replayed.append(subscriber.get_nowait())
+    assert [item["event"] for item in replayed] == ["segments_initialized"]
+
+    runtime.update_job("job-live", status="completed", progress=1.0, message="done")
+    terminal = subscriber.get(timeout=1)
+    assert terminal["event"] == "job_state_changed"
+    assert terminal["data"]["status"] == "completed"
+    runtime.unsubscribe("job-live", subscriber)

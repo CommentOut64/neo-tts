@@ -1,33 +1,25 @@
 <script setup lang="ts">
-import { computed, onMounted } from "vue";
-import { useInferenceRuntime } from "@/composables/useInferenceRuntime";
+import { computed } from "vue";
+import { Loading } from "@element-plus/icons-vue";
 import { useRuntimeState } from "@/composables/useRuntimeState";
 import { useWorkspaceEditor } from "@/composables/useWorkspaceEditor";
-import { ElProgress, ElButton, ElMessage } from "element-plus";
+import { ElProgress, ElButton, ElMessage, ElIcon } from "element-plus";
+import { resolveJobProgressView } from "@/utils/jobLifecycle";
 import {
   getPrimaryRenderActionKind,
   getPrimaryRenderActionLabel,
-  resolveWorkspaceProgressState,
 } from "./renderJobControls";
 
-const { currentRenderJob, isResumingCheckpoint, pauseJob, cancelJob, resumeJob } = useRuntimeState();
+const { currentRenderJob, isResumingCheckpoint, pauseJob, cancelJob, resumeJob, dismissFailedJob } = useRuntimeState();
 const editor = useWorkspaceEditor();
-const { progress, connectProgressStream, refreshProgress } = useInferenceRuntime("RenderJobProgressBar");
 
-const resolvedProgress = computed(() =>
-  resolveWorkspaceProgressState({
-    inferenceProgress: progress.value,
-    renderJob: currentRenderJob.value,
-  }),
+const view = computed(() => resolveJobProgressView(currentRenderJob.value));
+const progressPercent = computed(() => view.value.percent);
+const statusMessage = computed(() => view.value.message);
+const showProgressBar = computed(() => view.value.showProgressBar);
+const showSpinner = computed(() =>
+  ["model", "reference", "language", "compose", "commit"].includes(view.value.mode),
 );
-
-const progressPercent = computed(() => resolvedProgress.value.percent);
-const statusMessage = computed(() => resolvedProgress.value.message);
-
-onMounted(() => {
-  connectProgressStream("RenderJobProgressBar:onMounted");
-  void refreshProgress("RenderJobProgressBar:onMounted");
-});
 
 function onPause() {
   if (currentRenderJob.value?.status !== "paused") {
@@ -63,12 +55,15 @@ function onPrimaryAction() {
     onResume();
     return;
   }
-
   onPause();
 }
 
 function onCancel() {
   void cancelJob();
+}
+
+function onDismissFailed() {
+  dismissFailedJob();
 }
 </script>
 
@@ -80,10 +75,16 @@ function onCancel() {
       <div
         class="flex justify-between items-center text-sm font-semibold text-accent-fg"
       >
-        <span>{{ statusMessage }}</span>
-        <span>{{ progressPercent }}%</span>
+        <span class="flex items-center gap-2">
+          <ElIcon v-if="showSpinner" class="is-loading">
+            <Loading />
+          </ElIcon>
+          <span>{{ statusMessage }}</span>
+        </span>
+        <span v-if="showProgressBar">{{ progressPercent }}%</span>
       </div>
       <el-progress
+        v-if="showProgressBar"
         class="render-job-progress"
         :percentage="progressPercent"
         :show-text="false"
@@ -94,7 +95,7 @@ function onCancel() {
     </div>
 
     <!-- Job Controls -->
-    <div class="flex items-center gap-2 shrink-0 border-l border-border pl-4">
+    <div v-if="view.mode !== 'failed'" class="flex items-center gap-2 shrink-0 border-l border-border pl-4">
       <el-button
         :type="primaryActionKind === 'resume' ? 'success' : 'warning'"
         plain
@@ -108,6 +109,9 @@ function onCancel() {
       <el-button type="danger" plain size="small" :disabled="isResumingCheckpoint" @click="onCancel"
         >取消</el-button
       >
+    </div>
+    <div v-else-if="view.mode === 'failed'" class="flex items-center gap-2 shrink-0 border-l border-border pl-4">
+      <el-button size="small" plain @click="onDismissFailed">关闭</el-button>
     </div>
   </div>
 </template>

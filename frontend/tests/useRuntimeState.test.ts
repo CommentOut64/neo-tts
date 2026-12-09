@@ -786,5 +786,9 @@ describe("useRuntimeState", () => {
 
     await expect(terminalPromise).resolves.toBe("failed");
     expect(runtimeState.lastRuntimeError.value).toEqual(runtimeErr);
+    expect(runtimeState.currentRenderJob.value?.status).toBe("failed");
+
+    runtimeState.dismissFailedJob();
+    expect(runtimeState.currentRenderJob.value).toBeNull();
   });
 });

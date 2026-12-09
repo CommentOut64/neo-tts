@@ -203,9 +203,16 @@ function buildTrackedJobSnapshot(
 
 function mergeTrackedJobSnapshot(job: TrackedRenderJob): TrackedRenderJob {
   const previousJob = currentRenderJob.value;
+  const previousSeq = Number(previousJob?.progress_seq ?? -1);
+  const incomingSeq = Number(job.progress_seq ?? previousSeq + 1);
+  // SSE 可能重连/乱序；只接受更新的权威快照。
+  if (previousJob && incomingSeq < previousSeq) {
+    return previousJob;
+  }
   return {
     ...(previousJob ?? {}),
     ...job,
+    stages: job.stages ?? previousJob?.stages,
     progress: Math.max(previousJob?.progress ?? 0, job.progress ?? 0),
     message: job.message || previousJob?.message || "",
   };
@@ -758,7 +765,8 @@ export function useRuntimeState() {
         }
 
         const keepPausedContext = settledStatus === "paused";
-        if (isTerminalRenderStatus(settledStatus)) {
+        const keepFailureSnapshot = settledStatus === "failed";
+        if (isTerminalRenderStatus(settledStatus) && !keepFailureSnapshot) {
           currentRenderJob.value = null;
         }
         if (!keepPausedContext) {
@@ -934,6 +942,11 @@ export function useRuntimeState() {
     installRecoverableCheckpoint,
     clearPausedCheckpointState,
     resetSessionRuntime,
+    dismissFailedJob: () => {
+      if (currentRenderJob.value?.status === "failed") {
+        currentRenderJob.value = null;
+      }
+    },
     lastRuntimeError,
     clearRuntimeError: () => {
       lastRuntimeError.value = null;

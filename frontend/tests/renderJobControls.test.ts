@@ -3,8 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   getPrimaryRenderActionKind,
   getPrimaryRenderActionLabel,
-  resolveWorkspaceProgressState,
 } from "../src/components/workspace/renderJobControls";
+import { resolveJobProgressView } from "../src/utils/jobLifecycle";
 
 describe("render job controls", () => {
   it("paused 状态主按钮应切换为恢复", () => {
@@ -17,165 +17,84 @@ describe("render job controls", () => {
     expect(getPrimaryRenderActionLabel("rendering")).toBe("暂停");
   });
 
-  it("有活动 TTS 推理时优先显示 TTS 进度", () => {
-    const resolved = resolveWorkspaceProgressState({
-      inferenceProgress: {
-        task_id: "tts-1",
-        status: "inferencing",
-        progress: 0.64,
-        message: "第 3/5 段处理完成。",
-        cancel_requested: false,
-        current_segment: 3,
-        total_segments: 5,
-        result_id: null,
-        updated_at: "2026-04-06T00:00:00.000Z",
-      },
-      renderJob: {
-        job_id: "job-1",
-        document_id: "doc-1",
-        status: "rendering",
-        progress: 0.25,
-        message: "已完成第 1/8 段渲染。",
-      },
-    });
+  it("无活动作业时显示空闲态", () => {
+    const view = resolveJobProgressView(null);
 
-    expect(resolved.percent).toBe(64);
-    expect(resolved.message).toBe("正在生成语音 (3/5 段)");
-    expect(resolved.source).toBe("tts");
+    expect(view.mode).toBe("idle");
+    expect(view.showProgressBar).toBe(false);
+    expect(view.message).toBe("等待生成任务...");
   });
 
-  it("即使 RenderJob 仍处于 preparing，已进入 inferencing 的 TTS 也应优先显示", () => {
-    const resolved = resolveWorkspaceProgressState({
-      inferenceProgress: {
-        task_id: "tts-1",
-        status: "inferencing",
-        progress: 0.4,
-        message: "第 2/5 段处理中。",
-        cancel_requested: false,
-        current_segment: 2,
-        total_segments: 5,
-        result_id: null,
-        updated_at: "2026-04-30T00:00:00.000Z",
-      },
-      renderJob: {
-        job_id: "job-prepare",
-        document_id: "doc-1",
-        status: "preparing",
-        progress: 0.18,
-        message: "参考上下文准备中。",
-      },
+  it("模型加载阶段不显示进度条", () => {
+    const view = resolveJobProgressView({
+      job_id: "job-1",
+      status: "preparing",
+      phase: "loading_model",
+      current_stage: "model",
+      progress: 0,
+      message: "模型加载中...",
     });
 
-    expect(resolved.percent).toBe(40);
-    expect(resolved.message).toBe("正在生成语音 (2/5 段)");
-    expect(resolved.source).toBe("tts");
+    expect(view.mode).toBe("model");
+    expect(view.showProgressBar).toBe(false);
+    expect(view.percent).toBe(0);
   });
 
-  it("TTS 已结束且 RenderJob 在提交阶段时显示 100% 同步中", () => {
-    const resolved = resolveWorkspaceProgressState({
-      inferenceProgress: {
-        task_id: "tts-1",
-        status: "completed",
-        progress: 1,
-        message: "推理完成。",
-        cancel_requested: false,
-        current_segment: 5,
-        total_segments: 5,
-        result_id: "result-1",
-        updated_at: "2026-04-06T00:00:00.000Z",
-      },
-      renderJob: {
-        job_id: "job-1",
-        document_id: "doc-1",
-        status: "committing",
-        progress: 0.9,
-        message: "正在提交编辑版本。",
-      },
+  it("语言处理阶段不显示进度条", () => {
+    const view = resolveJobProgressView({
+      job_id: "job-1",
+      status: "rendering",
+      phase: "rendering",
+      current_stage: "text_frontend",
+      progress: 0,
+      message: "语言处理中...",
     });
 
-    expect(resolved.percent).toBe(100);
-    expect(resolved.message).toBe("生成完成，正在同步...");
-    expect(resolved.source).toBe("tts");
+    expect(view.mode).toBe("language");
+    expect(view.showProgressBar).toBe(false);
   });
 
-  it("prepare 阶段在 inference runtime 尚未就绪时回退到通用加载进度", () => {
-    const resolved = resolveWorkspaceProgressState({
-      inferenceProgress: {
-        task_id: null,
-        status: "idle",
-        progress: 0,
-        message: "",
-        cancel_requested: false,
-        current_segment: null,
-        total_segments: null,
-        result_id: null,
-        updated_at: "2026-04-06T00:00:00.000Z",
-      },
-      renderJob: {
-        job_id: "job-prepare",
-        document_id: "doc-1",
-        status: "preparing",
-        progress: 0.12,
-        message: "参考上下文准备中。",
+  it("推理阶段使用 inference 计数显示进度条", () => {
+    const view = resolveJobProgressView({
+      job_id: "job-1",
+      status: "rendering",
+      phase: "rendering",
+      current_stage: "inference",
+      progress: 0.4,
+      completed_segments: 2,
+      total_segments: 5,
+      message: "正在推理第 3/5 段。",
+      stages: {
+        model: { state: "completed", completed: 1, total: 1, progress: 1 },
+        reference: { state: "completed", completed: 1, total: 1, progress: 1 },
+        text_frontend: { state: "completed", completed: 5, total: 5, progress: 1 },
+        inference: { state: "running", completed: 2, total: 5, progress: 0.4 },
+        compose: { state: "pending", completed: 0, total: 1, progress: 0 },
+        commit: { state: "pending", completed: 0, total: 1, progress: 0 },
       },
     });
 
-    expect(resolved.percent).toBe(0);
-    expect(resolved.message).toBe("加载中...（首次推理耗时可能较长，请耐心等待）");
-    expect(resolved.source).toBe("idle");
+    expect(view.mode).toBe("inference");
+    expect(view.showProgressBar).toBe(true);
+    expect(view.percent).toBe(40);
+    expect(view.completed).toBe(2);
+    expect(view.total).toBe(5);
   });
 
-  it("inference runtime 在 0% preparing 时保持加载态", () => {
-    const resolved = resolveWorkspaceProgressState({
-      inferenceProgress: {
-        task_id: "tts-prepare",
-        status: "preparing",
-        progress: 0,
-        message: "参考上下文准备中。",
-        cancel_requested: false,
-        current_segment: 0,
-        total_segments: 5,
-        result_id: null,
-        updated_at: "2026-04-19T00:00:00.000Z",
-      },
-      renderJob: {
-        job_id: "job-prepare",
-        document_id: "doc-1",
-        status: "preparing",
-        progress: 0.18,
-        message: "参考上下文准备中。",
-      },
+  it("失败时保留最后进度并显示错误信息", () => {
+    const view = resolveJobProgressView({
+      job_id: "job-1",
+      status: "failed",
+      phase: "failed",
+      current_stage: "inference",
+      progress: 0.4,
+      completed_segments: 2,
+      total_segments: 5,
+      message: "推理失败",
     });
 
-    expect(resolved.percent).toBe(0);
-    expect(resolved.message).toBe("加载中...（首次推理耗时可能较长，请耐心等待）");
-    expect(resolved.source).toBe("idle");
-  });
-
-  it("一旦 preparing 已出现非零进度，就不再回退到加载态", () => {
-    const resolved = resolveWorkspaceProgressState({
-      inferenceProgress: {
-        task_id: "tts-prepare",
-        status: "preparing",
-        progress: 0.64,
-        message: "参考上下文准备中。",
-        cancel_requested: false,
-        current_segment: 1,
-        total_segments: 5,
-        result_id: null,
-        updated_at: "2026-04-19T00:00:00.000Z",
-      },
-      renderJob: {
-        job_id: "job-prepare",
-        document_id: "doc-1",
-        status: "preparing",
-        progress: 0.18,
-        message: "参考上下文准备中。",
-      },
-    });
-
-    expect(resolved.percent).toBe(64);
-    expect(resolved.message).toBe("正在生成语音 (1/5 段)");
-    expect(resolved.source).toBe("tts");
+    expect(view.mode).toBe("failed");
+    expect(view.showProgressBar).toBe(false);
+    expect(view.percent).toBe(40);
   });
 });

@@ -57,4 +57,16 @@ describe("workspace playback consumer wiring", () => {
     expect(source).toContain("playbackCursorError");
     expect(source).toContain("if (playbackCursorError.value) return null");
   });
+
+  it("WorkspaceView 在渲染失败时保持 TransportControlBar 可用且允许关闭失败条", () => {
+    const workspaceSource = readWorkspaceComponentSource("../src/views/WorkspaceView.vue");
+    const progressBarSource = readWorkspaceComponentSource(
+      "../src/components/workspace/RenderJobProgressBar.vue",
+    );
+
+    expect(workspaceSource).toContain("currentRenderJob?.status === 'failed'");
+    expect(workspaceSource).toContain("!['completed', 'cancelled_partial', 'failed'].includes(currentRenderJob.status)");
+    expect(progressBarSource).toContain("dismissFailedJob");
+    expect(progressBarSource).toContain("v-else-if=\"view.mode === 'failed'\"");
+  });
 });

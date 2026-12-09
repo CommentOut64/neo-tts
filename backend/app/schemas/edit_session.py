@@ -531,6 +531,7 @@ RenderJobPhase = Literal[
     "queued",
     "loading_model",
     "preparing_reference",
+    "rendering",
     "rendering_segments",
     "composing_audio",
     "committing",
@@ -539,7 +540,40 @@ RenderJobPhase = Literal[
     "cancelled",
     "failed",
 ]
+RenderJobCurrentStage = Literal[
+    "model",
+    "reference",
+    "text_frontend",
+    "inference",
+    "compose",
+    "commit",
+]
+RenderJobStageStatus = Literal["pending", "running", "completed", "skipped", "failed"]
 RenderJobProgressMode = Literal["indeterminate", "determinate"]
+
+
+class RenderJobStageState(BaseModel):
+    state: RenderJobStageStatus = Field(default="pending", description="阶段状态。")
+    completed: int = Field(default=0, ge=0, description="阶段已完成数量。")
+    total: int = Field(default=0, ge=0, description="阶段总数量。")
+    progress: float = Field(default=0.0, ge=0.0, le=1.0, description="阶段内进度，0~1。")
+    current_id: str | None = Field(default=None, description="当前处理的段/模型/块 ID。")
+    current_checkpoint: str | None = Field(default=None, description="当前 Runtime 检查点。")
+    message: str = Field(default="", description="阶段说明。")
+    cache_state: str | None = Field(default=None, description="模型缓存状态：cold/cached。")
+
+
+def _default_stage() -> RenderJobStageState:
+    return RenderJobStageState()
+
+
+class RenderJobStages(BaseModel):
+    model: RenderJobStageState = Field(default_factory=_default_stage)
+    reference: RenderJobStageState = Field(default_factory=_default_stage)
+    text_frontend: RenderJobStageState = Field(default_factory=_default_stage)
+    inference: RenderJobStageState = Field(default_factory=_default_stage)
+    compose: RenderJobStageState = Field(default_factory=_default_stage)
+    commit: RenderJobStageState = Field(default_factory=_default_stage)
 
 
 class RenderJobResponse(BaseModel):
@@ -558,15 +592,29 @@ class RenderJobResponse(BaseModel):
         "completed",
         "failed",
     ] = Field(description="render job 当前状态。")
-    phase: RenderJobPhase = Field(default="queued", description="面向前端展示的细粒度作业阶段。")
+    phase: RenderJobPhase = Field(default="queued", description="面向前端展示的粗粒度作业阶段。")
+    current_stage: RenderJobCurrentStage = Field(
+        default="model",
+        description="当前正在执行的细粒度阶段：model/reference/text_frontend/inference/compose/commit。",
+    )
+    stages: RenderJobStages = Field(default_factory=RenderJobStages, description="各阶段独立状态与计数。")
+    progress_seq: int = Field(default=0, ge=0, description="状态快照单调序号，用于丢弃乱序 SSE。")
     progress_mode: RenderJobProgressMode = Field(
         default="indeterminate",
         description="进度条显示模式：indeterminate 或 determinate。",
     )
-    progress: float = Field(default=0.0, ge=0.0, le=1.0, description="当前作业进度，范围 0~1。")
+    progress: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="兼容字段：推理阶段进度；非推理阶段前端不显示。",
+    )
     completed_segments: int = Field(default=0, ge=0, description="当前阶段已完成的段数量。")
     total_segments: int = Field(default=0, ge=0, description="当前阶段需要处理的段总数。")
+    document_segment_count: int = Field(default=0, ge=0, description="文档总段数，仅用于文案。")
     current_segment_id: str | None = Field(default=None, description="当前正在处理的段 ID。")
+    current_segment_order_key: int | None = Field(default=None, description="当前段顺序号。")
+    current_checkpoint: str | None = Field(default=None, description="当前 Runtime 检查点。")
     message: str = Field(default="", description="面向调用方的当前进度说明。")
     error_code: str | None = Field(default=None, description="Runtime 失败的稳定错误码。")
     runtime_error: dict[str, Any] | None = Field(default=None, description="Runtime 失败的安全结构化字段。")
