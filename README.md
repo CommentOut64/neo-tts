@@ -1,11 +1,11 @@
 # Neo TTS
 
-> **基于 GPT-SoVITS 的段级可编辑语音合成工具。**
+> **基于 GPT-SoVITS 的段级可编辑语音合成工作站**
 
-GPT-SoVITS 原生 WebUI 以"整条文本一次性生成"为主要模式，修改任何一句话都需要整篇重跑。Neo TTS 围绕这个痛点重新设计：将长文本拆分为独立管理的语音段，每段独立推理、独立编辑、独立重做，并通过 Latent Overlap 边界增强保持段间自然衔接，最终组装为完整音频导出。
+传统的长文本语音合成工具往往以“整篇一次性生成”为主要运行模式，一旦需要修改其中的某句拼音或参数，往往需要对整篇内容重新推理，耗时且难以微调。Neo TTS 围绕这一痛点重新设计了底层架构：将长文本拆分为独立管理的语音段，每段可进行独立推理、编辑和局部重绘，并通过底层的边界融合算法保持段间声学特征的自然衔接，最终高效组装为完整的音频导出。
 
 <a href="https://www.bilibili.com/video/BV13Pd6BMEWh"><img src="https://img.shields.io/static/v1?label=%20&message=%E6%BC%94%E7%A4%BA%E8%A7%86%E9%A2%91&color=F37697&style=flat&logo=bilibili&logoColor=white&logoWidth=20" height="36"></a>
-![License](https://img.shields.io/badge/license-MIT-blue.svg)
+![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 ![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
 ![Vue](https://img.shields.io/badge/Vue-3.5+-4FC08D?logo=vue.js&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)
@@ -153,40 +153,11 @@ Neo TTS 当前围绕一条主链路组织：**输入稿 -> 编辑会话 -> 段�
 | 推理 | GPT-SoVITS（PyTorch）、CNHubert、BERT / transformers |
 | 多语言 | pypinyin、opencc、pyopenjtalk、g2p_en、g2pk2、ToJyutping |
 
-## 项目结构
-
-```text
-neo-tts/
-├─ backend/
-│  ├─ app/
-│  │  ├─ api/               # FastAPI 路由
-│  │  ├─ core/              # settings、lifespan、日志、异常
-│  │  ├─ inference/         # GPT-SoVITS 推理运行时与边界增强
-│  │  ├─ repositories/      # voice / edit-session 存储访问
-│  │  ├─ schemas/           # Pydantic schema
-│  │  └─ services/          # segment、edge、render、timeline、export 等核心服务
-│  └─ tests/                # 单元、集成、E2E 测试
-├─ frontend/
-│  ├─ src/
-│  │  ├─ api/               # 前端 API client
-│  │  ├─ components/        # 输入页、工作区、模型管理组件
-│  │  ├─ composables/       # 状态与工作流逻辑
-│  │  ├─ router/            # 路由
-│  │  ├─ utils/             # 文本与编辑辅助
-│  │  └─ views/             # TextInput / Workspace / Studio / VoiceAdmin
-│  └─ tests/                # 前端行为测试
-├─ desktop/                 # Electron main / preload / 打包骨架（产品态入口）
-├─ GPT_SoVITS/              # 上游模型与文本处理代码
-├─ launcher/                # Go launcher、构建脚本与 Windows 平台层
-├─ config/                  # 音色配置（静态）
-├─ storage/                 # 托管音色、会话资产与导出结果
-└─ start_dev.bat            # Windows 开发兼容启动脚本
-```
-
 ## 开源协议
 
-本项目使用 [MIT License](LICENSE)。
+本项目使用 [Apache-2.0 license](LICENSE)。
+版权署名见根目录 [NOTICE](NOTICE)：`Copyright 2026 CommentOut64`。
 
 ## 致谢
 
-- GPT-SoVITS 官方
+- [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS)：本项目的核心语音推理能力基于该开源项目构建，感谢其团队与社区的持续贡献。
