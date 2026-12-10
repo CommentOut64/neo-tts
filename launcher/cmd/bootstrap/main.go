@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -172,7 +173,8 @@ func main() {
 		})
 	}
 
-	latestURL := resolveLatestURL(options.Channel)
+	latestURL, updateConfigErr := bootstrap.ResolveLatestURL(options.RootDir, options.Channel)
+	metadataClient := &http.Client{Timeout: 5 * time.Second}
 	var snapshotMu sync.Mutex
 	var cached releaseMetadataCache
 
@@ -182,32 +184,36 @@ func main() {
 		SessionID:          sessionID,
 		InitialUpdateState: initialUpdateState,
 		CheckForUpdate: func(ctx context.Context, _ bootstrap.CheckUpdateRequest) (bootstrap.CheckUpdateResponse, error) {
+			if updateConfigErr != nil {
+				return bootstrap.CheckUpdateResponse{Status: bootstrap.UpdateStatusUnavailable, ErrorCode: "update-config-invalid", ErrorMessage: "更新服务配置无效：" + updateConfigErr.Error()}, nil
+			}
 			if strings.TrimSpace(latestURL) == "" {
 				state := app.UpdateState()
 				if state.Status != "" && state.Status != bootstrap.UpdateStatusIdle {
 					return state, nil
 				}
-				return bootstrap.CheckUpdateResponse{Status: bootstrap.UpdateStatusUpToDate}, nil
+				return bootstrap.CheckUpdateResponse{Status: bootstrap.UpdateStatusUnavailable, ErrorCode: "update-service-disabled", ErrorMessage: "在线更新服务尚未启用，请使用离线更新包。"}, nil
 			}
 			current, err := store.LoadCurrent()
 			if err != nil {
 				return bootstrap.CheckUpdateResponse{}, err
 			}
-			latest, manifest, err := bootstrap.FetchLatestRelease(ctx, nil, latestURL)
+			latest, manifest, err := bootstrap.FetchLatestRelease(ctx, metadataClient, latestURL)
 			if err != nil {
 				return bootstrap.CheckUpdateResponse{}, err
+			}
+			response := bootstrap.CheckForRelease(latest, manifest, bootstrap.UpdateCheckOptions{
+				CurrentState:     current,
+				BootstrapVersion: bootstrap.ResolveBootstrapVersion(current),
+			})
+			if response.Status == bootstrap.UpdateStatusUpdateAvailable {
+				if err := bootstrap.ValidateOnlineRelease(current, latest, manifest); err != nil {
+					return bootstrap.CheckUpdateResponse{Status: bootstrap.UpdateStatusError, ReleaseID: latest.ReleaseID, ErrorMessage: err.Error()}, nil
+				}
 			}
 			snapshotMu.Lock()
 			cached = releaseMetadataCache{latest: latest, manifest: manifest}
 			snapshotMu.Unlock()
-			response, err := bootstrap.CheckForUpdate(ctx, bootstrap.UpdateCheckOptions{
-				LatestURL:        latestURL,
-				CurrentState:     current,
-				BootstrapVersion: bootstrap.ResolveBootstrapVersion(current),
-			})
-			if err != nil {
-				return bootstrap.CheckUpdateResponse{}, err
-			}
 			failedRelease, failedErr := store.LoadFailedRelease()
 			if failedErr == nil && failedRelease.ReleaseID != "" && failedRelease.ReleaseID == response.ReleaseID {
 				return rollbackPromptState(failedRelease), nil
@@ -244,6 +250,15 @@ func main() {
 					nil,
 				)
 			}
+			if current.Status != bootstrap.UpdateStatusUpdateAvailable || current.ReleaseID != releaseID {
+				return bootstrap.DownloadUpdateResponse{}, bootstrap.NewBootstrapError(bootstrap.ErrCodeStageFailed, "请先检查并确认当前可用的更新版本", nil, nil)
+			}
+			snapshotMu.Lock()
+			snapshot := cached
+			snapshotMu.Unlock()
+			if snapshot.latest.ReleaseID != releaseID || snapshot.manifest.ReleaseID != releaseID {
+				return bootstrap.DownloadUpdateResponse{}, bootstrap.NewBootstrapError(bootstrap.ErrCodeStageFailed, "更新信息已变化，请重新检查更新", nil, nil)
+			}
 
 			app.SetUpdateState(bootstrap.CheckUpdateResponse{
 				Status:                 bootstrap.UpdateStatusDownloading,
@@ -260,7 +275,11 @@ func main() {
 				downloadCtx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 				defer cancel()
 
-				latest, manifest, err := cachedReleaseMetadata(downloadCtx, latestURL, &snapshotMu, &cached)
+				latest, manifest := snapshot.latest, snapshot.manifest
+				installedState, err := store.LoadCurrent()
+				if err == nil {
+					err = bootstrap.ValidateOnlineRelease(installedState, latest, manifest)
+				}
 				if err != nil {
 					state := bootstrap.CheckUpdateResponse{
 						Status:       bootstrap.UpdateStatusError,
@@ -284,6 +303,8 @@ func main() {
 				stageSession, stageErr := updateManager.StageRelease(downloadCtx, bootstrap.StageReleaseRequest{
 					SessionID:              sessionID,
 					ReleaseID:              releaseID,
+					UpdateKind:             bootstrap.UpdateKindApplication,
+					Requirements:           manifest.Requirements,
 					ManifestSHA256:         latest.ManifestSHA256,
 					NotesURL:               manifest.NotesURL,
 					EstimatedDownloadBytes: current.EstimatedDownloadBytes,
@@ -634,7 +655,7 @@ func runShellSession(options runShellSessionOptions) (shellSessionResult, error)
 	}()
 
 	if options.AwaitingCandidateValidation {
-		deadline := time.NewTimer(30 * time.Second)
+		deadline := time.NewTimer(90 * time.Second)
 		ticker := time.NewTicker(200 * time.Millisecond)
 		defer deadline.Stop()
 		defer ticker.Stop()
@@ -679,6 +700,8 @@ func runShellSession(options runShellSessionOptions) (shellSessionResult, error)
 					if err := options.Switcher.CommitPendingSwitch(options.CandidateState); err != nil {
 						return shellSessionResult{}, err
 					}
+					// Close the update notice now, rather than after the app exits.
+					_ = bootstrap.FinishOfflineUpdateNotice(options.LaunchSpec.WorkingDirectory)
 					appendBootstrapLog(options.LogFilePath, "INFO", "candidate shell reported ready and switch was committed", map[string]any{
 						"sessionId": options.SessionID,
 						"releaseId": options.CandidateState.ReleaseID,

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -35,15 +36,25 @@ func (source OfflineReleaseSourceAdapter) ResolvePackageArchive(_ context.Contex
 	if !pathWithinRoot(archivePath, source.Source.ExtractedDir) {
 		return NewBootstrapError(ErrCodeDownloadFailed, "offline package archive resolved outside source root", map[string]any{"packageId": packageID, "version": remotePackage.Version}, nil)
 	}
-	return copyFile(archivePath, targetPath)
+	// Both paths live inside the portable root. Move the extracted component
+	// instead of retaining a second multi-gigabyte ZIP while it is unpacked.
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+		return err
+	}
+	if err := deletePathIfExists(targetPath); err != nil {
+		return err
+	}
+	return os.Rename(archivePath, targetPath)
 }
+
+var safeUpdatePathSegment = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 func isSafeOfflinePathSegment(value string) bool {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" || trimmed != value {
 		return false
 	}
-	return !strings.ContainsAny(trimmed, `/\`) && trimmed != "." && trimmed != ".."
+	return safeUpdatePathSegment.MatchString(trimmed) && !strings.HasSuffix(trimmed, ".")
 }
 
 func pathWithinRoot(path string, root string) bool {

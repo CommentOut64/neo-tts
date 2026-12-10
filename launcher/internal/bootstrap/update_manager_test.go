@@ -606,7 +606,7 @@ func TestUpdateManagerStageReleaseResumesExistingPartialArchive(t *testing.T) {
 	shellZip := mustZipArchive(t, map[string]string{
 		"NeoTTSApp.exe": "shell-binary",
 	})
-	partialDir := filepath.Join(rootDir, "cache", "downloads", "session-1")
+	partialDir := filepath.Join(rootDir, "cache", "downloads", "v0.0.2", sha256Hex([]byte("manifest-sha")))
 	if err := os.MkdirAll(partialDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll(partialDir) returned error: %v", err)
 	}
@@ -635,7 +635,7 @@ func TestUpdateManagerStageReleaseResumesExistingPartialArchive(t *testing.T) {
 	})
 
 	session, err := manager.StageRelease(context.Background(), StageReleaseRequest{
-		SessionID:      "session-1",
+		SessionID:      "process-after-restart",
 		ReleaseID:      "v0.0.2",
 		ManifestSHA256: "manifest-sha",
 		TargetPackages: []string{"shell"},

@@ -5,9 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +20,7 @@ type ChannelLatest struct {
 	SchemaVersion       int       `json:"schemaVersion"`
 	Channel             string    `json:"channel"`
 	EnableDevRelease    bool      `json:"enableDevRelease"`
+	UpdateKind          string    `json:"updateKind,omitempty"`
 	ReleaseID           string    `json:"releaseId"`
 	ReleaseKind         string    `json:"releaseKind"`
 	ManifestURL         string    `json:"manifestUrl"`
@@ -33,18 +37,29 @@ type RemotePackage struct {
 }
 
 type ReleaseManifest struct {
-	SchemaVersion int                      `json:"schemaVersion"`
-	ReleaseID     string                   `json:"releaseId"`
-	Channel       string                   `json:"channel"`
-	ReleaseKind   string                   `json:"releaseKind"`
-	NotesURL      string                   `json:"notesUrl,omitempty"`
-	Packages      map[string]RemotePackage `json:"packages"`
+	SchemaVersion  int                      `json:"schemaVersion"`
+	UpdateKind     string                   `json:"updateKind,omitempty"`
+	ReleaseID      string                   `json:"releaseId"`
+	Channel        string                   `json:"channel"`
+	ReleaseKind    string                   `json:"releaseKind"`
+	NotesURL       string                   `json:"notesUrl,omitempty"`
+	RuntimeVariant string                   `json:"runtimeVariant,omitempty"`
+	MinAppVersion  string                   `json:"minAppVersion,omitempty"`
+	MaxAppVersion  string                   `json:"maxAppVersion,omitempty"`
+	Requirements   map[string][]string      `json:"requirements,omitempty"`
+	Packages       map[string]RemotePackage `json:"packages"`
 }
+
+const (
+	UpdateKindApplication = "application"
+	UpdateKindRuntime     = "runtime"
+)
 
 type UpdateStatus string
 
 const (
 	UpdateStatusIdle                     UpdateStatus = "idle"
+	UpdateStatusUnavailable              UpdateStatus = "unavailable"
 	UpdateStatusUpToDate                 UpdateStatus = "up-to-date"
 	UpdateStatusBootstrapUpgradeRequired UpdateStatus = "bootstrap-upgrade-required"
 	UpdateStatusUpdateAvailable          UpdateStatus = "update-available"
@@ -88,11 +103,9 @@ func CheckForUpdate(ctx context.Context, options UpdateCheckOptions) (CheckUpdat
 	if err != nil {
 		return CheckUpdateResponse{}, err
 	}
-
-	if latest.ReleaseID == options.CurrentState.ReleaseID {
-		return CheckUpdateResponse{Status: UpdateStatusUpToDate, ReleaseID: latest.ReleaseID}, nil
+	if compareSemver(latest.ReleaseID, options.CurrentState.ReleaseID) <= 0 {
+		return CheckUpdateResponse{Status: UpdateStatusUpToDate, ReleaseID: options.CurrentState.ReleaseID}, nil
 	}
-
 	if compareSemver(options.BootstrapVersion, latest.MinBootstrapVersion) < 0 {
 		return CheckUpdateResponse{
 			Status:              UpdateStatusBootstrapUpgradeRequired,
@@ -101,9 +114,50 @@ func CheckForUpdate(ctx context.Context, options UpdateCheckOptions) (CheckUpdat
 		}, nil
 	}
 
-	manifest, err := fetchAndValidateManifest(ctx, client, latest.ManifestURL, latest.ManifestSHA256)
+	manifestURL, err := resolveUpdateURLReference(options.LatestURL, latest.Channel, latest.ManifestURL)
 	if err != nil {
 		return CheckUpdateResponse{}, err
+	}
+	manifest, err := fetchAndValidateManifest(ctx, client, manifestURL, latest.ManifestSHA256)
+	if err != nil {
+		return CheckUpdateResponse{}, err
+	}
+	if err := resolvePackageURLs(options.LatestURL, latest.Channel, &manifest); err != nil {
+		return CheckUpdateResponse{}, err
+	}
+	return CheckForRelease(latest, manifest, options), nil
+}
+
+func CheckForRelease(latest ChannelLatest, manifest ReleaseManifest, options UpdateCheckOptions) CheckUpdateResponse {
+	if manifest.UpdateKind == "" {
+		manifest.UpdateKind = UpdateKindApplication
+	}
+	if manifest.UpdateKind != UpdateKindApplication {
+		return CheckUpdateResponse{Status: UpdateStatusUnavailable, ReleaseID: latest.ReleaseID, ErrorCode: "runtime-online-disabled", ErrorMessage: "runtime 更新暂时只支持下载匹配的离线包。"}
+	}
+	if latest.ReleaseID != manifest.ReleaseID || latest.Channel != manifest.Channel {
+		return CheckUpdateResponse{Status: UpdateStatusError, ErrorCode: ErrCodeManifestFetchFailed, ErrorMessage: "在线发布清单与 latest 元数据不匹配"}
+	}
+	if compareSemver(latest.ReleaseID, options.CurrentState.ReleaseID) <= 0 {
+		return CheckUpdateResponse{Status: UpdateStatusUpToDate, ReleaseID: options.CurrentState.ReleaseID}
+	}
+	if compareSemver(options.BootstrapVersion, latest.MinBootstrapVersion) < 0 {
+		return CheckUpdateResponse{
+			Status:              UpdateStatusBootstrapUpgradeRequired,
+			ReleaseID:           latest.ReleaseID,
+			MinBootstrapVersion: latest.MinBootstrapVersion,
+		}
+	}
+	if err := ValidateOnlineRelease(options.CurrentState, latest, manifest); err != nil {
+		errorCode := ErrCodeManifestFetchFailed
+		var bootstrapErr *BootstrapError
+		if errors.As(err, &bootstrapErr) && strings.TrimSpace(bootstrapErr.Code) != "" {
+			errorCode = bootstrapErr.Code
+		}
+		if errorCode == "runtime-offline-required" {
+			errorCode = "runtime-online-disabled"
+		}
+		return CheckUpdateResponse{Status: UpdateStatusError, ReleaseID: latest.ReleaseID, ErrorCode: errorCode, ErrorMessage: err.Error()}
 	}
 
 	order := options.AllowedPackageOrder
@@ -127,7 +181,7 @@ func CheckForUpdate(ctx context.Context, options UpdateCheckOptions) (CheckUpdat
 	}
 
 	if len(changedPackages) == 0 {
-		return CheckUpdateResponse{Status: UpdateStatusUpToDate, ReleaseID: latest.ReleaseID}, nil
+		return CheckUpdateResponse{Status: UpdateStatusUpToDate, ReleaseID: latest.ReleaseID}
 	}
 
 	return CheckUpdateResponse{
@@ -136,7 +190,7 @@ func CheckForUpdate(ctx context.Context, options UpdateCheckOptions) (CheckUpdat
 		NotesURL:               manifest.NotesURL,
 		ChangedPackages:        changedPackages,
 		EstimatedDownloadBytes: estimatedBytes,
-	}, nil
+	}
 }
 
 func FetchLatestRelease(
@@ -152,11 +206,106 @@ func FetchLatestRelease(
 		return ChannelLatest{}, ReleaseManifest{}, err
 	}
 
-	manifest, err := fetchAndValidateManifest(ctx, client, latest.ManifestURL, latest.ManifestSHA256)
+	manifestURL, err := resolveUpdateURLReference(latestURL, latest.Channel, latest.ManifestURL)
 	if err != nil {
 		return ChannelLatest{}, ReleaseManifest{}, err
 	}
+	manifest, err := fetchAndValidateManifest(ctx, client, manifestURL, latest.ManifestSHA256)
+	if err != nil {
+		return ChannelLatest{}, ReleaseManifest{}, err
+	}
+	if latest.ReleaseID != manifest.ReleaseID || latest.Channel != manifest.Channel {
+		return ChannelLatest{}, ReleaseManifest{}, NewBootstrapError(ErrCodeManifestFetchFailed, "在线发布清单与 latest 元数据不匹配", nil, nil)
+	}
+	if err := resolvePackageURLs(latestURL, latest.Channel, &manifest); err != nil {
+		return ChannelLatest{}, ReleaseManifest{}, err
+	}
 	return latest, manifest, nil
+}
+
+func resolvePackageURLs(latestURL string, channel string, manifest *ReleaseManifest) error {
+	for packageID, remotePackage := range manifest.Packages {
+		if remotePackage.URL == "" {
+			continue
+		}
+		resolved, err := resolveUpdateURLReference(latestURL, channel, remotePackage.URL)
+		if err != nil {
+			return fmt.Errorf("invalid update URL for package %s: %w", packageID, err)
+		}
+		remotePackage.URL = resolved
+		manifest.Packages[packageID] = remotePackage
+	}
+	return nil
+}
+
+func resolveUpdateURLReference(latestURL string, channel string, reference string) (string, error) {
+	latest, err := url.Parse(strings.TrimSpace(latestURL))
+	if err != nil {
+		return "", err
+	}
+	root := *latest
+	suffix := "/channels/" + strings.Trim(channel, "/") + "/latest.json"
+	if strings.HasSuffix(root.Path, suffix) {
+		root.Path = strings.TrimSuffix(root.Path, suffix)
+	} else {
+		root.Path = path.Dir(root.Path)
+		if root.Path == "." {
+			root.Path = ""
+		}
+	}
+	root.RawPath = ""
+	if !strings.HasSuffix(root.Path, "/") {
+		root.Path += "/"
+	}
+	ref, err := url.Parse(strings.TrimSpace(reference))
+	if err != nil {
+		return "", err
+	}
+	resolved := root.ResolveReference(ref)
+	if resolved.Scheme != "http" && resolved.Scheme != "https" || resolved.Host == "" || resolved.User != nil || strings.TrimSpace(reference) == "" {
+		return "", fmt.Errorf("update URL must be an absolute HTTP(S) URL without credentials")
+	}
+	if latest.Scheme == "https" && resolved.Scheme != "https" {
+		return "", fmt.Errorf("HTTPS update metadata cannot reference an insecure URL")
+	}
+	return resolved.String(), nil
+}
+
+// Clone the client to preserve caller transports and timeouts without mutating
+// shared clients. Once a request uses HTTPS, redirects must remain encrypted.
+func updateHTTPClient(client *http.Client) *http.Client {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	copy := *client
+	originalRedirect := client.CheckRedirect
+	copy.CheckRedirect = func(request *http.Request, via []*http.Request) error {
+		for _, previous := range via {
+			if previous.URL.Scheme == "https" && request.URL.Scheme != "https" {
+				return fmt.Errorf("refusing HTTPS update redirect to %s", request.URL.Scheme)
+			}
+		}
+		if originalRedirect != nil {
+			return originalRedirect(request, via)
+		}
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		return nil
+	}
+	return &copy
+}
+
+func resolveURLReference(baseURL string, reference string) (string, error) {
+	base, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return "", err
+	}
+	ref, err := url.Parse(strings.TrimSpace(reference))
+	if err != nil {
+		return "", err
+	}
+	return base.ResolveReference(ref).String(), nil
 }
 
 func fetchLatestMetadata(ctx context.Context, client *http.Client, latestURL string) (ChannelLatest, error) {
@@ -168,6 +317,9 @@ func fetchLatestMetadata(ctx context.Context, client *http.Client, latestURL str
 			map[string]any{"url": latestURL},
 			err,
 		)
+	}
+	if latest.SchemaVersion != 1 || !applicationVersionPattern.MatchString(latest.ReleaseID) || !isSafeOfflinePathSegment(latest.Channel) {
+		return ChannelLatest{}, NewBootstrapError(ErrCodeLatestFetchFailed, "invalid latest release metadata", map[string]any{"url": latestURL}, nil)
 	}
 	return latest, nil
 }
@@ -187,7 +339,7 @@ func fetchAndValidateManifest(
 			err,
 		)
 	}
-	response, err := client.Do(request)
+	response, err := updateHTTPClient(client).Do(request)
 	if err != nil {
 		return ReleaseManifest{}, NewBootstrapError(
 			ErrCodeManifestFetchFailed,
@@ -244,7 +396,7 @@ func fetchJSON(ctx context.Context, client *http.Client, requestURL string, targ
 	if err != nil {
 		return err
 	}
-	response, err := client.Do(request)
+	response, err := updateHTTPClient(client).Do(request)
 	if err != nil {
 		return err
 	}

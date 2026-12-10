@@ -21,7 +21,9 @@ function Build-GoBinaryWithIcon {
 
     New-Item -ItemType Directory -Force -Path $ResourceDir | Out-Null
     & $rsrcCommand.Source -arch $targetGOARCH -ico $iconPath -o $resourcePath
+    if ($LASTEXITCODE -ne 0) { throw "Icon resource generation failed: $PackagePath" }
     go build -ldflags "-H windowsgui" -o $OutputPath $PackagePath
+    if ($LASTEXITCODE -ne 0) { throw "Launcher build failed: $PackagePath" }
     Write-Host "Built: $OutputPath"
 }
 

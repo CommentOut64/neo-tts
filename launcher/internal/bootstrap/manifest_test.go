@@ -113,13 +113,13 @@ func TestCheckForUpdateComparesLayerVersionsAndReturnsChangedPackages(t *testing
 		ReleaseKind:   "stable",
 		NotesURL:      "https://cdn.example.com/notes/v0.0.2.md",
 		Packages: map[string]RemotePackage{
-			"shell":              {Version: "v0.0.2", URL: "https://cdn.example.com/shell.zip", SHA256: "shell", SizeBytes: 100},
-			"app-core":           {Version: "v0.0.2", URL: "https://cdn.example.com/app-core.zip", SHA256: "app-core", SizeBytes: 200},
-			"runtime":            {Version: "py311-cu128-v1", URL: "https://cdn.example.com/runtime.zip", SHA256: "runtime", SizeBytes: 300},
-			"models":             {Version: "builtin-v1", URL: "https://cdn.example.com/models.zip", SHA256: "models", SizeBytes: 400},
-			"pretrained-models":  {Version: "support-v2", URL: "https://cdn.example.com/pretrained.zip", SHA256: "pretrained", SizeBytes: 500},
-			"bootstrap":          {Version: "1.1.0", URL: "https://cdn.example.com/bootstrap.zip", SHA256: "bootstrap", SizeBytes: 10},
-			"update-agent":       {Version: "1.1.0", URL: "https://cdn.example.com/update-agent.zip", SHA256: "agent", SizeBytes: 20},
+			"shell":             {Version: "v0.0.2", URL: "https://cdn.example.com/shell.zip", SHA256: "shell", SizeBytes: 100},
+			"app-core":          {Version: "v0.0.2", URL: "https://cdn.example.com/app-core.zip", SHA256: "app-core", SizeBytes: 200},
+			"runtime":           {Version: "py311-cu128-v1", URL: "https://cdn.example.com/runtime.zip", SHA256: "runtime", SizeBytes: 300},
+			"models":            {Version: "builtin-v1", URL: "https://cdn.example.com/models.zip", SHA256: "models", SizeBytes: 400},
+			"pretrained-models": {Version: "support-v2", URL: "https://cdn.example.com/pretrained.zip", SHA256: "pretrained", SizeBytes: 500},
+			"bootstrap":         {Version: "1.1.0", URL: "https://cdn.example.com/bootstrap.zip", SHA256: "bootstrap", SizeBytes: 10},
+			"update-agent":      {Version: "1.1.0", URL: "https://cdn.example.com/update-agent.zip", SHA256: "agent", SizeBytes: 20},
 		},
 	}
 	manifestBytes := mustJSON(t, manifest)
@@ -148,7 +148,7 @@ func TestCheckForUpdateComparesLayerVersionsAndReturnsChangedPackages(t *testing
 	result, err := CheckForUpdate(
 		context.Background(),
 		UpdateCheckOptions{
-			Client:   server.Client(),
+			Client:    server.Client(),
 			LatestURL: server.URL + "/channels/stable/latest.json",
 			CurrentState: CurrentState{
 				ReleaseID: "v0.0.1",
@@ -228,6 +228,49 @@ func TestCheckForUpdateReturnsManifestIntegrityFailedWhenShaMismatch(t *testing.
 	}
 	if bootstrapErr.Code != ErrCodeManifestIntegrityFailed {
 		t.Fatalf("Code = %q, want %q", bootstrapErr.Code, ErrCodeManifestIntegrityFailed)
+	}
+}
+
+func TestFetchLatestReleaseResolvesRelativeURLsFromUpdateRoot(t *testing.T) {
+	manifest := ReleaseManifest{
+		SchemaVersion: 1,
+		ReleaseID:     "v0.2.4",
+		Channel:       "stable",
+		ReleaseKind:   "stable",
+		Packages: map[string]RemotePackage{
+			"app-core": {Version: "v0.2.4", URL: "releases/v0.2.4/packages/app-core/v0.2.4.zip", SHA256: "abc"},
+		},
+	}
+	manifestBytes := mustJSON(t, manifest)
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/updates/channels/stable/latest.json":
+			_ = json.NewEncoder(w).Encode(ChannelLatest{
+				SchemaVersion:       1,
+				Channel:             "stable",
+				ReleaseID:           manifest.ReleaseID,
+				ReleaseKind:         "stable",
+				ManifestURL:         "releases/v0.2.4/manifest.json",
+				ManifestSHA256:      sha256Hex(manifestBytes),
+				MinBootstrapVersion: "1.1.0",
+			})
+		case "/updates/releases/v0.2.4/manifest.json":
+			_, _ = w.Write(manifestBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	latestURL := server.URL + "/updates/channels/stable/latest.json"
+	_, gotManifest, err := FetchLatestRelease(context.Background(), server.Client(), latestURL)
+	if err != nil {
+		t.Fatalf("FetchLatestRelease returned error: %v", err)
+	}
+	wantPackageURL := server.URL + "/updates/releases/v0.2.4/packages/app-core/v0.2.4.zip"
+	if got := gotManifest.Packages["app-core"].URL; got != wantPackageURL {
+		t.Fatalf("package URL = %q, want %q", got, wantPackageURL)
 	}
 }
 
