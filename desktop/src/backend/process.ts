@@ -535,6 +535,7 @@ export function buildDefaultBackendOptions(
 			bert_path: bertPath,
 			SV_MODEL_PATH: svModelPath,
 			NLTK_DATA: nltkDataPath,
+			OPEN_JTALK_DICT_DIR: path.join(runtimePythonDir, "Lib", "site-packages", "pyopenjtalk", "open_jtalk_dic_utf_8-1.11"),
 			PATH: packagedPathEntries.join(path.delimiter),
 			PYTHONNOUSERSITE: "1",
 			PYTHONPATH: pythonPathEntries.join(path.delimiter),

@@ -166,6 +166,9 @@ describe("backend process options", () => {
       path.join(paths.pretrainedModelsDir, "sv", "pretrained_eres2netv2w24s4ep4.ckpt"),
     );
     expect(options.environment?.NLTK_DATA).toBe(nltkDataDir);
+    expect(options.environment?.OPEN_JTALK_DICT_DIR).toBe(
+      path.join(runtimePythonDir, "Lib", "site-packages", "pyopenjtalk", "open_jtalk_dic_utf_8-1.11"),
+    );
     expect(options.environment?.PATH?.startsWith(runtimePythonDir)).toBe(true);
     expect(options.environment?.PYTHONPATH).toContain(paths.resourcesDir);
     expect(options.environment?.PYTHONPATH).toContain(paths.gptSovitsDir);
@@ -206,6 +209,9 @@ describe("backend process options", () => {
       path.join(paths.pretrainedModelsDir, "sv", "pretrained_eres2netv2w24s4ep4.ckpt"),
     );
     expect(options.environment?.NLTK_DATA).toBe(nltkDataDir);
+    expect(options.environment?.OPEN_JTALK_DICT_DIR).toBe(
+      path.join(runtimePythonDir, "Lib", "site-packages", "pyopenjtalk", "open_jtalk_dic_utf_8-1.11"),
+    );
     expect(options.environment?.PATH?.startsWith(runtimePythonDir)).toBe(true);
     expect(options.environment?.PYTHONPATH).toContain(paths.resourcesDir);
     expect(options.environment?.PYTHONPATH).toContain(paths.gptSovitsDir);

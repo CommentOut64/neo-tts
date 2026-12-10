@@ -283,6 +283,33 @@ function Copy-DirectoryContents {
     }
 }
 
+function Copy-RuntimeSourcePackage {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$SourcePath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DestinationPath
+    )
+
+    if (-not (Test-Path -LiteralPath $SourcePath)) {
+        throw "Runtime source package prerequisite missing: $SourcePath"
+    }
+    if (Test-Path -LiteralPath $DestinationPath) {
+        Remove-Item -LiteralPath $DestinationPath -Recurse -Force
+    }
+    Ensure-Directory -Path $DestinationPath
+    $sourceFull = (Get-Item -LiteralPath $SourcePath).FullName
+    Get-ChildItem -LiteralPath $SourcePath -Recurse -File -Force | Where-Object {
+        $_.Extension -notin @(".pyc", ".pyo") -and $_.FullName -notmatch "\\__pycache__(\\|$)"
+    } | ForEach-Object {
+        $relative = $_.FullName.Substring($sourceFull.Length).TrimStart('\')
+        $target = Join-Path $DestinationPath $relative
+        Ensure-Directory -Path (Split-Path -Parent $target)
+        Copy-Item -LiteralPath $_.FullName -Destination $target -Force
+    }
+}
+
 function Copy-LayeredWorkspaceItem {
     param(
         [Parameter(Mandatory = $true)]
@@ -414,12 +441,13 @@ $stageRuntimeScript = Join-Path $scriptDir "stage-runtime.ps1"
 $writeUpdateManifestScript = Join-Path $scriptDir "write-update-manifest.ps1"
 $buildBootstrapScript = Join-Path $launcherRoot "build-bootstrap.ps1"
 $policyPath = Join-Path $desktopRoot "packaging\update-package-policy.json"
+$updateServicePath = Join-Path $desktopRoot "packaging\update-service.json"
 $profilePath = Join-Path $desktopRoot ("packaging\profiles\{0}.v1.json" -f $Profile)
 $packageJsonPath = Join-Path $desktopRoot "package.json"
 $frontendDistPath = Join-Path $frontendRoot "dist"
 $desktopDistPath = Join-Path $desktopRoot "dist"
 
-foreach ($requiredPath in @($stageRuntimeScript, $writeUpdateManifestScript, $buildBootstrapScript, $policyPath, $profilePath, $packageJsonPath)) {
+foreach ($requiredPath in @($stageRuntimeScript, $writeUpdateManifestScript, $buildBootstrapScript, $policyPath, $updateServicePath, $profilePath, $packageJsonPath)) {
     if (-not (Test-Path -LiteralPath $requiredPath)) {
         throw "Layered release prerequisite missing: $requiredPath"
     }
@@ -462,19 +490,20 @@ Assert-PathWithinRoot -Path $winUnpackedRootPath -Root $releaseRootPath
 Assert-PathWithinRoot -Path $bootstrapDistRootPath -Root $launcherRoot
 
 if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
-    $BaseUrl = [string]$policyConfig.baseUrl
+    $BaseUrl = [string](Load-JsonFile -Path $updateServicePath).baseUrl
 }
 if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
-    $BaseUrl = "https://cdn.example.com/neotts"
+    throw "An update BaseUrl is required in update-service.json or -BaseUrl."
 }
 $baseUrlResolved = $BaseUrl.TrimEnd("/")
+$parsedBaseUrl = [System.Uri]$baseUrlResolved
+if (-not $parsedBaseUrl.IsAbsoluteUri -or $parsedBaseUrl.Scheme -ne 'https') {
+    throw "Online package BaseUrl must be an absolute HTTPS URL."
+}
 
 if ([string]::IsNullOrWhiteSpace($NotesUrl)) {
     $notesUrlTemplate = [string]$policyConfig.notesUrlTemplate
-    if ([string]::IsNullOrWhiteSpace($notesUrlTemplate)) {
-        $NotesUrl = "$baseUrlResolved/release-notes/$releaseIdResolved.md"
-    }
-    else {
+    if (-not [string]::IsNullOrWhiteSpace($notesUrlTemplate)) {
         $NotesUrl = $notesUrlTemplate.Replace("{releaseId}", $releaseIdResolved)
     }
 }
@@ -553,6 +582,12 @@ $manifestPath = Join-Path (Join-Path (Join-Path $releaseRootPath "releases") $re
 $packagesRoot = Join-Path $releaseRootPath "packages"
 $temporaryRoot = Join-Path $releaseRootPath ".layered-temp"
 
+# Also validate reused staging inputs before generating any component archive.
+& (Join-Path $runtimeRoot "python/python.exe") (Join-Path $PSScriptRoot "stage-language-resources.py") --python-root (Join-Path $runtimeRoot "python") --app-root $appRuntimeRoot --verify-only
+if ($LASTEXITCODE -ne 0) {
+    throw "Layered release language resources are incomplete."
+}
+
 foreach ($requiredPath in @(
         $launcherBootstrapExe,
         $launcherUpdateAgentExe,
@@ -625,6 +660,7 @@ try {
                     $sourcePath = Join-Path $appCoreRoot $directoryName
                     Copy-DirectoryContents -SourcePath $sourcePath -DestinationPath (Join-Path $workspaceRoot $directoryName)
                 }
+                Copy-RuntimeSourcePackage -SourcePath (Join-Path $projectRoot "runtime") -DestinationPath (Join-Path $workspaceRoot "runtime")
             })) | Out-Null
 
     if ($includeRuntimePackage) {
@@ -660,6 +696,7 @@ try {
             "-ReleaseId", $releaseIdResolved,
             "-Channel", $Channel,
             "-ReleaseKind", $releaseKind,
+            "-UpdateKind", "application",
             "-NotesUrl", $NotesUrl,
             "-PackagesPath", $packagesPayloadPath
         )
@@ -673,3 +710,4 @@ foreach ($packageEntry in $packageEntries) {
     Write-Host ("  - {0}: {1}" -f [string]$packageEntry.packageId, [string]$packageEntry.filePath)
 }
 Write-Host "  - manifest: $manifestPath"
+Write-Host "  - next: npm run package:update:online -- -LayeredReleaseRoot $releaseRootPath -ReleaseId $releaseIdResolved"

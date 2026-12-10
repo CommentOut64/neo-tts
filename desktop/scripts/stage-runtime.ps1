@@ -186,6 +186,12 @@ function Get-FileSha256 {
     }
 }
 
+function Get-StagingMetadataRoot {
+    param([string]$CacheRoot, [string]$CudaRuntime, [string]$StageRoot)
+    $destinationIdentity = Get-TextSha256 -Text ((Get-FullPath -Path $StageRoot).TrimEnd('\', '/').ToLowerInvariant())
+    return Join-Path (Join-Path $CacheRoot (Join-Path "staging-metadata" $CudaRuntime)) $destinationIdentity
+}
+
 function Get-RelativePathNormalized {
     param(
         [Parameter(Mandatory = $true)]
@@ -324,14 +330,14 @@ function Get-CudaRuntimeMetadata {
     if ($Value -eq "cu118") {
         return [ordered]@{
             cudaRuntime  = "cu118"
-            runtimeVersion = "py311-cu118-v1"
+            runtimeVersion = "py311-cu118-v2"
             pytorchIndex = "https://download.pytorch.org/whl/cu118"
         }
     }
 
     return [ordered]@{
         cudaRuntime  = "cu128"
-        runtimeVersion = "py311-cu128-v1"
+        runtimeVersion = "py311-cu128-v2"
         pytorchIndex = "https://download.pytorch.org/whl/cu128"
     }
 }
@@ -718,7 +724,9 @@ $cacheRoot = Join-Path $desktopRoot ".cache"
 $wheelhouseDir = Join-Path $cacheRoot (Join-Path "wheelhouse" $CudaRuntime)
 $runtimePythonCacheRoot = Join-Path $cacheRoot (Join-Path "runtime-python" $CudaRuntime)
 $requirementsCacheRoot = Join-Path $cacheRoot (Join-Path "requirements" $CudaRuntime)
-$stagingMetadataRoot = Join-Path $cacheRoot (Join-Path "staging-metadata" $CudaRuntime)
+# Output metadata is scoped to its destination; another independent staging
+# root must never attempt to remove paths recorded by an earlier build.
+$stagingMetadataRoot = Get-StagingMetadataRoot -CacheRoot $cacheRoot -CudaRuntime $CudaRuntime -StageRoot $stageRootPath
 $manifestLockPath = Join-Path $stageRootPath "manifest-lock.json"
 $wheelhouseMetadataPath = Join-Path $wheelhouseDir "wheelhouse-lock.json"
 $portableMarkerPath = Join-Path $stageRootPath "portable.flag"
@@ -997,7 +1005,10 @@ $stagePythonPartitionName = "runtime-python-stage"
 $stagedPythonExe = Join-Path $runtimePythonDir "python.exe"
 $stagePythonPartitionFingerprint = Get-FingerprintFromStrings -Values @(
     $pythonPartitionFingerprint,
-    $nltkPayloadFingerprint
+    $nltkPayloadFingerprint,
+    (Get-FileSha256 -Path (Join-Path $PSScriptRoot "stage-language-resources.py")),
+    (Get-FileSha256 -Path (Join-Path $desktopRoot "packaging/resources/open-jtalk-dictionary.json")),
+    (Get-FileSha256 -Path (Join-Path $desktopRoot "packaging/resources/open_jtalk_dic_utf_8-1.11.tar.gz"))
 )
 $reuseStagePythonPartition = Test-PartitionReusable `
     -MetadataRoot $stagingMetadataRoot `
@@ -1054,6 +1065,12 @@ if (-not $reuseStagePythonPartition) {
         -PartitionName $stagePythonPartitionName `
         -InputFingerprint $stagePythonPartitionFingerprint `
         -OutputPaths @($runtimePythonDir)
+}
+
+Write-Host "[stage-runtime] Verifying G2PW and staging pinned Open JTalk dictionary ..."
+& $managedPythonExe (Join-Path $PSScriptRoot "stage-language-resources.py") --python-root $runtimePythonDir --app-root $appRuntimeRoot
+if ($LASTEXITCODE -ne 0) {
+    throw "Language resource staging failed with exit code $LASTEXITCODE."
 }
 
 $runtimeFiles = Get-ChildItem -LiteralPath $runtimePythonDir -Recurse -File | Where-Object {
