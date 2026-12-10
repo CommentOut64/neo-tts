@@ -107,6 +107,50 @@ describe("useAppUpdate", () => {
     expect(appUpdate.updateState.value.status).toBe("up-to-date");
   });
 
+  it("shows the offline update guidance when a manual check finds no online service", async () => {
+    systemApiMock.checkForAppUpdate.mockResolvedValue({
+      status: "unavailable",
+      errorCode: "update-service-disabled",
+      errorMessage: "在线更新服务尚未启用，请使用离线更新包。",
+    });
+    const { useAppUpdate } = await import("../src/composables/useAppUpdate");
+    const appUpdate = useAppUpdate();
+
+    await appUpdate.handleCheckUpdate(false);
+
+    expect(appUpdate.updateState.value.status).toBe("unavailable");
+    expect(appUpdate.isUpdateDialogVisible.value).toBe(true);
+    expect(elementPlusMock.success).not.toHaveBeenCalled();
+  });
+
+  it("keeps automatic checks silent when the online service is disabled", async () => {
+    systemApiMock.checkForAppUpdate.mockResolvedValue({
+      status: "unavailable",
+      errorCode: "update-service-disabled",
+    });
+    const { useAppUpdate } = await import("../src/composables/useAppUpdate");
+    const appUpdate = useAppUpdate();
+
+    await appUpdate.handleCheckUpdate(true);
+
+    expect(appUpdate.updateState.value.status).toBe("idle");
+    expect(appUpdate.isUpdateDialogVisible.value).toBe(false);
+    expect(elementPlusMock.success).not.toHaveBeenCalled();
+    expect(elementPlusMock.error).not.toHaveBeenCalled();
+  });
+
+  it("keeps automatic checks silent when the configured server is unreachable", async () => {
+    systemApiMock.checkForAppUpdate.mockRejectedValue(new Error("connection timed out"));
+    const { useAppUpdate } = await import("../src/composables/useAppUpdate");
+    const appUpdate = useAppUpdate();
+
+    await appUpdate.handleCheckUpdate(true);
+
+    expect(appUpdate.updateState.value.status).toBe("idle");
+    expect(appUpdate.isUpdateDialogVisible.value).toBe(false);
+    expect(elementPlusMock.error).not.toHaveBeenCalled();
+  });
+
   it("persists ignored release id and suppresses the same release during silent checks", async () => {
     systemApiMock.checkForAppUpdate.mockResolvedValue({
       status: "update-available",

@@ -69,6 +69,14 @@ export function useAppUpdate() {
 
       updateState.value = stateFromCheckResponse(response);
       if (
+        silent &&
+        (updateState.value.status === "unavailable" ||
+          updateState.value.status === "error")
+      ) {
+        updateState.value = { status: "idle" };
+        return;
+      }
+      if (
         updateState.value.status === "downloading" &&
         typeof updateState.value.releaseId === "string" &&
         updateState.value.releaseId.length > 0
@@ -80,14 +88,16 @@ export function useAppUpdate() {
         ElMessage.success("当前已是最新版本");
       }
     } catch (error) {
+      if (silent) {
+        updateState.value = { status: "idle" };
+        return;
+      }
       const errorMessage = extractErrorMessage(error);
       updateState.value = {
         status: "error",
         errorMessage,
       };
-      if (!silent) {
-        presentError(error, { operation: "检查更新", surface: "toast" });
-      }
+      presentError(error, { operation: "检查更新", surface: "toast" });
     } finally {
       isCheckingUpdate.value = false;
     }
@@ -276,6 +286,7 @@ function normalizeStatus(status: string, fallback: AppUpdateStatus): AppUpdateSt
   switch (status) {
     case "idle":
     case "checking":
+    case "unavailable":
     case "up-to-date":
     case "update-available":
     case "bootstrap-upgrade-required":
