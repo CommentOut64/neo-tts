@@ -1,4 +1,4 @@
-"""离线转换脚本：将 GPT_SoVITS/text/G2PWModel/g2pW.onnx 转换为纯 PyTorch safetensors 权重。"""
+"""离线转换脚本：将 pretrained_models/g2pw/G2PWModel/g2pW.onnx 转换为纯 PyTorch safetensors 权重。"""
 from __future__ import annotations
 
 import argparse
@@ -98,13 +98,13 @@ def main() -> int:
     parser.add_argument(
         "--onnx-path",
         type=Path,
-        default=REPO_ROOT / "GPT_SoVITS" / "text" / "G2PWModel" / "g2pW.onnx",
+        default=REPO_ROOT / "pretrained_models" / "g2pw" / "G2PWModel" / "g2pW.onnx",
         help="源 g2pW.onnx 路径",
     )
     parser.add_argument(
         "--output-path",
         type=Path,
-        default=REPO_ROOT / "GPT_SoVITS" / "text" / "G2PWModel" / "g2pW.safetensors",
+        default=REPO_ROOT / "pretrained_models" / "g2pw" / "G2PWModel" / "g2pW.safetensors",
         help="目标权重输出路径（.safetensors 或 .pt）",
     )
     args = parser.parse_args()

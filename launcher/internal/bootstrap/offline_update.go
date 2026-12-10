@@ -3,21 +3,26 @@ package bootstrap
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
 type OfflineUpdateCandidate struct {
-	Path      string
-	FileName  string
-	ReleaseID string
-	Version   string
-	ModTime   time.Time
+	Path           string
+	FileName       string
+	UpdateKind     string
+	ReleaseID      string
+	Version        string
+	RuntimeVersion string
+	ModTime        time.Time
 }
 
 type OfflineUpdateSource struct {
@@ -27,6 +32,7 @@ type OfflineUpdateSource struct {
 	ExtractedDir string
 	Latest       ChannelLatest
 	Manifest     ReleaseManifest
+	UpdateKind   string
 }
 
 type OfflineStartupOptions struct {
@@ -50,6 +56,7 @@ type OfflineSwitchOptions struct {
 }
 
 var offlineUpdatePackagePattern = regexp.MustCompile(`^NeoTTS-Update-v(\d+)\.(\d+)\.(\d+)\.zip$`)
+var offlineRuntimePackagePattern = regexp.MustCompile(`^NeoTTS-Runtime-(py\d+-(?:cu118|cu128)-v\d+)\.zip$`)
 
 func parseOfflineUpdatePackageName(fileName string) (OfflineUpdateCandidate, bool) {
 	matches := offlineUpdatePackagePattern.FindStringSubmatch(fileName)
@@ -58,45 +65,108 @@ func parseOfflineUpdatePackageName(fileName string) (OfflineUpdateCandidate, boo
 	}
 	version := matches[1] + "." + matches[2] + "." + matches[3]
 	return OfflineUpdateCandidate{
-		FileName:  fileName,
-		ReleaseID: "v" + version,
-		Version:   version,
+		FileName:   fileName,
+		UpdateKind: UpdateKindApplication,
+		ReleaseID:  "v" + version,
+		Version:    version,
+	}, true
+}
+
+func parseOfflineRuntimePackageName(fileName string) (OfflineUpdateCandidate, bool) {
+	matches := offlineRuntimePackagePattern.FindStringSubmatch(fileName)
+	if matches == nil {
+		return OfflineUpdateCandidate{}, false
+	}
+	return OfflineUpdateCandidate{
+		FileName:       fileName,
+		UpdateKind:     UpdateKindRuntime,
+		ReleaseID:      "runtime-" + matches[1],
+		RuntimeVersion: matches[1],
 	}, true
 }
 
 func SelectOfflineUpdateCandidate(rootDir string, currentReleaseID string) (OfflineUpdateCandidate, bool, error) {
-	entries, err := os.ReadDir(rootDir)
-	if err != nil {
+	return selectOfflineUpdateCandidate(rootDir, CurrentState{ReleaseID: currentReleaseID})
+}
+
+func selectOfflineUpdateCandidate(rootDir string, current CurrentState) (OfflineUpdateCandidate, bool, error) {
+	candidates, err := listOfflineUpdateCandidates(rootDir, current)
+	if err != nil || len(candidates) == 0 {
 		return OfflineUpdateCandidate{}, false, err
 	}
+	return candidates[0], true, nil
+}
 
-	var selected OfflineUpdateCandidate
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
+func listOfflineUpdateCandidates(rootDir string, current CurrentState) ([]OfflineUpdateCandidate, error) {
+	retryPendingOfflineArchiveCleanups(rootDir)
+	pendingCleanup := loadPendingOfflineArchiveCleanupSet(rootDir)
 
-		candidate, ok := parseOfflineUpdatePackageName(entry.Name())
-		if !ok || compareSemver(candidate.ReleaseID, currentReleaseID) <= 0 {
-			continue
-		}
+	type dirEntries struct {
+		dir     string
+		entries []os.DirEntry
+	}
+	entries, err := os.ReadDir(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	inboxDir := filepath.Join(rootDir, "cache", "offline-update", "inbox")
+	inboxEntries, err := os.ReadDir(inboxDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 
-		info, err := entry.Info()
-		if err != nil {
-			return OfflineUpdateCandidate{}, false, err
-		}
-		candidate.Path = filepath.Join(rootDir, entry.Name())
-		candidate.ModTime = info.ModTime()
+	var candidates []OfflineUpdateCandidate
+	for _, group := range []dirEntries{{dir: rootDir, entries: entries}, {dir: inboxDir, entries: inboxEntries}} {
+		for _, entry := range group.entries {
+			if entry.IsDir() {
+				continue
+			}
 
-		if selected.ReleaseID == "" || compareOfflineCandidate(candidate, selected) > 0 {
-			selected = candidate
+			candidate, ok := parseOfflineUpdatePackageName(entry.Name())
+			if !ok {
+				candidate, ok = parseOfflineRuntimePackageName(entry.Name())
+			}
+			if !ok {
+				continue
+			}
+			if candidate.UpdateKind == UpdateKindApplication && compareSemver(candidate.ReleaseID, current.ReleaseID) <= 0 {
+				continue
+			}
+			if candidate.UpdateKind == UpdateKindRuntime && !isNewerRuntime(current.Packages["runtime"].Version, candidate.RuntimeVersion) {
+				continue
+			}
+
+			info, err := entry.Info()
+			if err != nil {
+				return nil, err
+			}
+			candidate.Path = filepath.Join(group.dir, entry.Name())
+			if _, excluded := pendingCleanup[canonicalRootKey(candidate.Path)]; excluded {
+				continue
+			}
+			candidate.ModTime = info.ModTime()
+			candidates = append(candidates, candidate)
 		}
 	}
 
-	return selected, selected.ReleaseID != "", nil
+	sort.SliceStable(candidates, func(i int, j int) bool {
+		return compareOfflineCandidate(candidates[i], candidates[j]) > 0
+	})
+	return candidates, nil
 }
 
 func compareOfflineCandidate(left OfflineUpdateCandidate, right OfflineUpdateCandidate) int {
+	if left.UpdateKind != right.UpdateKind {
+		// Apply runtime first. An application package, if present beside it,
+		// remains in the portable root for the next restart.
+		if left.UpdateKind == UpdateKindRuntime {
+			return 1
+		}
+		return -1
+	}
+	if left.UpdateKind == UpdateKindRuntime {
+		return compareRuntimeVersion(left.RuntimeVersion, right.RuntimeVersion)
+	}
 	if result := compareSemver(left.ReleaseID, right.ReleaseID); result != 0 {
 		return result
 	}
@@ -120,8 +190,10 @@ func PrepareOfflineUpdateSource(rootDir string, candidate OfflineUpdateCandidate
 	}
 
 	archivePath := filepath.Join(inboxDir, filepath.Base(candidate.Path))
-	if err := os.Rename(candidate.Path, archivePath); err != nil {
-		return OfflineUpdateSource{}, err
+	if filepath.Clean(candidate.Path) != filepath.Clean(archivePath) {
+		if err := os.Rename(candidate.Path, archivePath); err != nil {
+			return OfflineUpdateSource{}, err
+		}
 	}
 	if err := os.RemoveAll(extractedDir); err != nil {
 		_ = quarantineOfflineArchive(rootDir, archivePath, "failed")
@@ -129,10 +201,19 @@ func PrepareOfflineUpdateSource(rootDir string, candidate OfflineUpdateCandidate
 	}
 	if err := extract(archivePath, extractedDir); err != nil {
 		_ = quarantineOfflineArchive(rootDir, archivePath, "failed")
+		_ = os.RemoveAll(extractedDir)
 		return OfflineUpdateSource{}, err
 	}
 
-	return loadAndValidateOfflineSource(rootDir, candidate.ReleaseID, archivePath, extractedDir)
+	source, err := loadAndValidateOfflineSource(rootDir, candidate.ReleaseID, archivePath, extractedDir)
+	if err != nil {
+		return OfflineUpdateSource{}, err
+	}
+	if candidate.UpdateKind != "" && source.UpdateKind != candidate.UpdateKind {
+		_ = rejectInvalidOfflineArchive(rootDir, archivePath, extractedDir)
+		return OfflineUpdateSource{}, NewBootstrapError(ErrCodeManifestFetchFailed, "offline update type does not match archive name", nil, nil)
+	}
+	return source, nil
 }
 
 func PrepareOfflineUpdateForStartup(_ context.Context, options OfflineStartupOptions) (OfflineStartupResult, error) {
@@ -142,15 +223,27 @@ func PrepareOfflineUpdateForStartup(_ context.Context, options OfflineStartupOpt
 	if !offlinePathExists(filepath.Join(options.RootDir, "portable.flag")) {
 		return OfflineStartupResult{}, nil
 	}
-	candidate, ok, err := SelectOfflineUpdateCandidate(options.RootDir, options.Current.ReleaseID)
-	if err != nil || !ok {
+	candidates, err := listOfflineUpdateCandidates(options.RootDir, options.Current)
+	if err != nil || len(candidates) == 0 {
 		return OfflineStartupResult{}, err
 	}
-	source, err := PrepareOfflineUpdateSource(options.RootDir, candidate, options.Extract)
-	if err != nil {
-		return OfflineStartupResult{}, err
+	var lastErr error
+	for _, candidate := range candidates {
+		source, err := PrepareOfflineUpdateSource(options.RootDir, candidate, options.Extract)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if err := validateReleaseForCurrent(options.Current, source.Manifest); err != nil {
+			// Keep structurally valid archives with missing prerequisites discoverable
+			// so a prerequisite archive in the same batch can be applied first.
+			_ = os.RemoveAll(source.ExtractedDir)
+			lastErr = err
+			continue
+		}
+		return OfflineStartupResult{Found: true, Source: source}, nil
 	}
-	return OfflineStartupResult{Found: true, Source: source}, nil
+	return OfflineStartupResult{}, lastErr
 }
 
 func StageOfflineUpdateAndPrepareSwitch(ctx context.Context, options OfflineSwitchOptions) (CurrentState, error) {
@@ -169,10 +262,19 @@ func StageOfflineUpdateAndPrepareSwitch(ctx context.Context, options OfflineSwit
 	}
 
 	stageSession, err := options.Manager.StageRelease(ctx, StageReleaseRequest{
-		SessionID:              options.SessionID,
-		ReleaseID:              manifest.ReleaseID,
+		SessionID: options.SessionID,
+		ReleaseID: manifest.ReleaseID,
+		TargetReleaseID: func() string {
+			if manifest.UpdateKind == UpdateKindRuntime {
+				return options.Current.ReleaseID
+			}
+			return manifest.ReleaseID
+		}(),
+		UpdateKind:             manifest.UpdateKind,
 		ManifestSHA256:         adapter.Latest().ManifestSHA256,
 		NotesURL:               manifest.NotesURL,
+		Requirements:           manifest.Requirements,
+		OfflineArchivePath:     options.Source.ArchivePath,
 		TargetPackages:         targetPackages,
 		RemotePackages:         manifest.Packages,
 		PackageArchiveResolver: adapter.ResolvePackageArchive,
@@ -184,6 +286,9 @@ func StageOfflineUpdateAndPrepareSwitch(ctx context.Context, options OfflineSwit
 	}
 	candidate, err := options.Switcher.PreparePendingSwitch(options.Current, stageSession)
 	if err != nil {
+		stageSession.Status = StageSessionStatusFailed
+		stageSession.UpdatedAt = options.Manager.now().UTC()
+		_, _ = options.Manager.store.SaveStageSession(stageSession.ReleaseID, stageSession)
 		_ = quarantineOfflineArchive(options.Source.RootDir, options.Source.ArchivePath, "failed")
 		return CurrentState{}, err
 	}
@@ -229,31 +334,38 @@ func loadAndValidateOfflineSource(rootDir string, releaseID string, archivePath 
 	latestPath := filepath.Join(extractedDir, "channels", "stable", "latest.json")
 	latest, _, err := loadOfflineJSON[ChannelLatest](latestPath)
 	if err != nil {
-		_ = quarantineOfflineArchive(rootDir, archivePath, "invalid")
+		_ = rejectInvalidOfflineArchive(rootDir, archivePath, extractedDir)
 		return OfflineUpdateSource{}, err
 	}
 	if latest.ReleaseID != releaseID {
-		_ = quarantineOfflineArchive(rootDir, archivePath, "invalid")
+		_ = rejectInvalidOfflineArchive(rootDir, archivePath, extractedDir)
 		return OfflineUpdateSource{}, NewBootstrapError(ErrCodeManifestFetchFailed, "offline latest release id does not match package name", map[string]any{"releaseId": releaseID, "latestReleaseId": latest.ReleaseID}, nil)
 	}
 
 	manifestPath := filepath.Join(extractedDir, "releases", releaseID, "manifest.json")
 	manifest, manifestPayload, err := loadOfflineJSON[ReleaseManifest](manifestPath)
 	if err != nil {
-		_ = quarantineOfflineArchive(rootDir, archivePath, "invalid")
+		_ = rejectInvalidOfflineArchive(rootDir, archivePath, extractedDir)
 		return OfflineUpdateSource{}, err
 	}
 	if manifest.ReleaseID != releaseID {
-		_ = quarantineOfflineArchive(rootDir, archivePath, "invalid")
+		_ = rejectInvalidOfflineArchive(rootDir, archivePath, extractedDir)
 		return OfflineUpdateSource{}, NewBootstrapError(ErrCodeManifestFetchFailed, "offline manifest release id does not match package name", map[string]any{"releaseId": releaseID, "manifestReleaseId": manifest.ReleaseID}, nil)
+	}
+	if manifest.UpdateKind == "" {
+		manifest.UpdateKind = UpdateKindApplication
+	}
+	if err := validateReleaseManifest(manifest); err != nil {
+		_ = rejectInvalidOfflineArchive(rootDir, archivePath, extractedDir)
+		return OfflineUpdateSource{}, NewBootstrapError(ErrCodeManifestFetchFailed, "offline manifest is invalid", map[string]any{"releaseId": releaseID}, err)
 	}
 	expected := strings.ToLower(strings.TrimSpace(latest.ManifestSHA256))
 	if expected == "" {
-		_ = quarantineOfflineArchive(rootDir, archivePath, "invalid")
+		_ = rejectInvalidOfflineArchive(rootDir, archivePath, extractedDir)
 		return OfflineUpdateSource{}, NewBootstrapError(ErrCodeManifestIntegrityFailed, "offline manifest sha256 is required", map[string]any{"releaseId": releaseID}, nil)
 	}
 	if sha256HexString(manifestPayload) != expected {
-		_ = quarantineOfflineArchive(rootDir, archivePath, "invalid")
+		_ = rejectInvalidOfflineArchive(rootDir, archivePath, extractedDir)
 		return OfflineUpdateSource{}, NewBootstrapError(ErrCodeManifestIntegrityFailed, "offline manifest sha256 mismatch", map[string]any{"releaseId": releaseID}, nil)
 	}
 
@@ -264,7 +376,37 @@ func loadAndValidateOfflineSource(rootDir string, releaseID string, archivePath 
 		ExtractedDir: extractedDir,
 		Latest:       latest,
 		Manifest:     manifest,
+		UpdateKind:   manifest.UpdateKind,
 	}, nil
+}
+
+func isNewerRuntime(currentVersion string, candidateVersion string) bool {
+	current := runtimeVersionPattern.FindStringSubmatch(currentVersion)
+	candidate := runtimeVersionPattern.FindStringSubmatch(candidateVersion)
+	if len(current) == 0 || len(candidate) == 0 || current[1] != candidate[1] || current[2] != candidate[2] {
+		return false
+	}
+	return compareRuntimeVersion(candidateVersion, currentVersion) > 0
+}
+
+func compareRuntimeVersion(left string, right string) int {
+	leftParts := runtimeVersionPattern.FindStringSubmatch(left)
+	rightParts := runtimeVersionPattern.FindStringSubmatch(right)
+	if len(leftParts) == 0 || len(rightParts) == 0 {
+		return strings.Compare(left, right)
+	}
+	leftRevision, _ := strconv.Atoi(leftParts[3])
+	rightRevision, _ := strconv.Atoi(rightParts[3])
+	if leftParts[1] == rightParts[1] && leftParts[2] == rightParts[2] {
+		if leftRevision < rightRevision {
+			return -1
+		}
+		if leftRevision > rightRevision {
+			return 1
+		}
+		return 0
+	}
+	return strings.Compare(left, right)
 }
 
 func loadOfflineJSON[T any](path string) (T, []byte, error) {
@@ -285,6 +427,12 @@ func loadOfflineJSON[T any](path string) (T, []byte, error) {
 		return value, nil, fmt.Errorf("decode %s: %w", path, err)
 	}
 	return value, payload, nil
+}
+
+func rejectInvalidOfflineArchive(rootDir string, archivePath string, extractedDir string) error {
+	quarantineErr := quarantineOfflineArchive(rootDir, archivePath, "invalid")
+	removeErr := os.RemoveAll(extractedDir)
+	return errors.Join(quarantineErr, removeErr)
 }
 
 func quarantineOfflineArchive(rootDir string, archivePath string, bucket string) error {

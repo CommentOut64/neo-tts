@@ -35,6 +35,50 @@ func TestParseOfflineUpdatePackageNameRejectsUnsupportedNames(t *testing.T) {
 	}
 }
 
+func TestParseOfflineRuntimePackageName(t *testing.T) {
+	candidate, ok := parseOfflineRuntimePackageName("NeoTTS-Runtime-py311-cu128-v3.zip")
+	if !ok {
+		t.Fatal("expected valid runtime offline package")
+	}
+	if candidate.UpdateKind != UpdateKindRuntime || candidate.ReleaseID != "runtime-py311-cu128-v3" || candidate.RuntimeVersion != "py311-cu128-v3" {
+		t.Fatalf("unexpected runtime candidate: %+v", candidate)
+	}
+	if _, ok := parseOfflineRuntimePackageName("NeoTTS-Runtime-py311-cu124-v3.zip"); ok {
+		t.Fatal("unsupported CUDA variant should be rejected")
+	}
+}
+
+func TestSelectOfflineUpdateCandidatePrefersMatchingNewRuntime(t *testing.T) {
+	rootDir := t.TempDir()
+	writeOfflinePackageStub(t, rootDir, "NeoTTS-Runtime-py311-cu118-v3.zip")
+	writeOfflinePackageStub(t, rootDir, "NeoTTS-Runtime-py311-cu128-v3.zip")
+	writeOfflinePackageStub(t, rootDir, "NeoTTS-Update-v0.2.4.zip")
+	current := CurrentState{ReleaseID: "v0.2.3", Packages: map[string]PackageState{
+		"runtime": {Version: "py311-cu128-v2"},
+	}}
+	candidate, ok, err := selectOfflineUpdateCandidate(rootDir, current)
+	if err != nil {
+		t.Fatalf("selectOfflineUpdateCandidate returned error: %v", err)
+	}
+	if !ok || candidate.UpdateKind != UpdateKindRuntime || candidate.RuntimeVersion != "py311-cu128-v3" {
+		t.Fatalf("unexpected candidate: ok=%v candidate=%+v", ok, candidate)
+	}
+}
+
+func TestSelectOfflineUpdateCandidateResumesArchiveFromInbox(t *testing.T) {
+	rootDir := t.TempDir()
+	inboxPath := filepath.Join(rootDir, "cache", "offline-update", "inbox", "NeoTTS-Runtime-py311-cu128-v3.zip")
+	writeFile(t, inboxPath, []byte("offline package"))
+	current := CurrentState{ReleaseID: "v0.2.3", Packages: map[string]PackageState{"runtime": {Version: "py311-cu128-v2"}}}
+	candidate, ok, err := selectOfflineUpdateCandidate(rootDir, current)
+	if err != nil {
+		t.Fatalf("selectOfflineUpdateCandidate returned error: %v", err)
+	}
+	if !ok || filepath.Clean(candidate.Path) != filepath.Clean(inboxPath) {
+		t.Fatalf("candidate inbox path = %q, want %q", candidate.Path, inboxPath)
+	}
+}
+
 func TestSelectOfflineUpdateCandidateChoosesHighestAboveCurrent(t *testing.T) {
 	rootDir := t.TempDir()
 	writeOfflinePackageStub(t, rootDir, "NeoTTS-Update-v0.0.2.zip")
@@ -85,6 +129,27 @@ func TestPrepareOfflineUpdateSourceMovesPackageOutOfRoot(t *testing.T) {
 	}
 	if source.ReleaseID != "v0.0.2" || source.Latest.ReleaseID != "v0.0.2" || source.Manifest.ReleaseID != "v0.0.2" {
 		t.Fatalf("unexpected source metadata: %+v", source)
+	}
+}
+
+func TestPrepareOfflineUpdateSourceResumesArchiveAlreadyInInbox(t *testing.T) {
+	rootDir := t.TempDir()
+	archivePath := createOfflineUpdateArchive(t, rootDir, "v0.0.2")
+	inboxPath := filepath.Join(rootDir, "cache", "offline-update", "inbox", filepath.Base(archivePath))
+	if err := os.MkdirAll(filepath.Dir(inboxPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(archivePath, inboxPath); err != nil {
+		t.Fatal(err)
+	}
+	candidate, _ := parseOfflineUpdatePackageName(filepath.Base(inboxPath))
+	candidate.Path = inboxPath
+	source, err := PrepareOfflineUpdateSource(rootDir, candidate, ExtractZip)
+	if err != nil {
+		t.Fatalf("PrepareOfflineUpdateSource returned error: %v", err)
+	}
+	if filepath.Clean(source.ArchivePath) != filepath.Clean(inboxPath) || !pathExists(inboxPath) {
+		t.Fatal("archive already in inbox should remain available for staging")
 	}
 }
 

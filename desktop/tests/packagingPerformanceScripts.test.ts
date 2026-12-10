@@ -91,14 +91,14 @@ describe("packaging performance scripts", () => {
 
     expect(stageRuntime).toContain('[ValidateSet("cu128", "cu118")]');
     expect(stageRuntime).toContain("Get-CudaRuntimeMetadata");
-    expect(stageRuntime).toContain("py311-cu128-v1");
-    expect(stageRuntime).toContain("py311-cu118-v1");
+    expect(stageRuntime).toContain("py311-cu128-v2");
+    expect(stageRuntime).toContain("py311-cu118-v2");
     expect(stageRuntime).toContain("https://download.pytorch.org/whl/cu128");
     expect(stageRuntime).toContain("https://download.pytorch.org/whl/cu118");
     expect(stageRuntime).toContain("Update-RequirementsForCudaRuntime");
     expect(stageRuntime).toContain('Join-Path $cacheRoot (Join-Path "wheelhouse" $CudaRuntime)');
     expect(stageRuntime).toContain('Join-Path $cacheRoot (Join-Path "runtime-python" $CudaRuntime)');
-    expect(stageRuntime).toContain('Join-Path $cacheRoot (Join-Path "staging-metadata" $CudaRuntime)');
+    expect(stageRuntime).toContain('Get-StagingMetadataRoot -CacheRoot $cacheRoot -CudaRuntime $CudaRuntime -StageRoot $stageRootPath');
     expect(stageRuntime).toContain("-UseHardLinks");
 
     expect(layered).toContain("$RuntimeVersionOverride");

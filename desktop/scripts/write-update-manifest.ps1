@@ -11,6 +11,17 @@ param(
 
     [string]$NotesUrl,
 
+    [ValidateSet("application", "runtime")]
+    [string]$UpdateKind = "application",
+
+    [string]$RuntimeVariant,
+
+    [string]$MinAppVersion,
+
+    [string]$MaxAppVersion,
+
+    [string]$RequirementsJson,
+
     [string]$PackagesJson,
 
     [string]$PackagesPath
@@ -92,7 +103,25 @@ $manifest = [ordered]@{
     channel       = $Channel
     releaseKind   = $ReleaseKind
     notesUrl      = $NotesUrl
+    updateKind    = $UpdateKind
     packages      = $packageMap
+}
+
+if (-not [string]::IsNullOrWhiteSpace($RuntimeVariant)) {
+    $manifest.runtimeVariant = $RuntimeVariant
+}
+if (-not [string]::IsNullOrWhiteSpace($MinAppVersion)) {
+    $manifest.minAppVersion = $MinAppVersion
+}
+if (-not [string]::IsNullOrWhiteSpace($MaxAppVersion)) {
+    $manifest.maxAppVersion = $MaxAppVersion
+}
+if (-not [string]::IsNullOrWhiteSpace($RequirementsJson)) {
+    $requirements = $RequirementsJson | ConvertFrom-Json
+    $manifest.requirements = [ordered]@{}
+    foreach ($property in $requirements.PSObject.Properties) {
+        $manifest.requirements[$property.Name] = @($property.Value | ForEach-Object { [string]$_ } | Select-Object -Unique)
+    }
 }
 
 Write-Utf8File -Path $ManifestPath -Content ($manifest | ConvertTo-Json -Depth 20)

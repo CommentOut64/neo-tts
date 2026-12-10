@@ -44,7 +44,7 @@ def test_g2pw_uses_explicit_resources_and_releases_session_on_device_change(tmp_
     first = weakref.ref(backend._get_g2pw())
     assert backend._get_g2pw() is first()
     assert len(calls) == 1
-    assert calls[0]["model_dir"] == str(resources / "GPT_SoVITS" / "text" / "G2PWModel")
+    assert calls[0]["model_dir"] == str(resources / "pretrained_models" / "g2pw" / "G2PWModel")
     assert calls[0]["model_source"] == str(bert)
     assert calls[0]["local_files_only"] is True
     assert calls[0]["device"] == "cpu"
@@ -150,12 +150,21 @@ def test_unknown_g2p_provider_is_not_silently_ignored(tmp_path):
         RuntimeConfig(str(tmp_path), g2p_provider="pypinyin")
 
 
+def test_g2pw_default_resource_path_uses_pretrained_root_not_cwd(tmp_path, monkeypatch):
+    from GPT_SoVITS.text.g2pw.paths import default_g2pw_model_dir
+
+    custom_root = tmp_path / "安装 路径" / "pretrained_models"
+    monkeypatch.setenv("NEO_TTS_PRETRAINED_MODELS_ROOT", str(custom_root))
+    monkeypatch.chdir(tmp_path)
+    assert default_g2pw_model_dir() == custom_root / "g2pw" / "G2PWModel"
+
+
 def test_g2pw_shared_frontend_pool_reuses_and_closes_on_last_release(tmp_path):
     from runtime.gsv.frontend_pool import SharedFrontendPool
 
-    g2pw_dir = tmp_path / "G2PWModel"
+    g2pw_dir = tmp_path / "pretrained_models" / "g2pw" / "G2PWModel"
     bert_dir = tmp_path / "bert"
-    g2pw_dir.mkdir()
+    g2pw_dir.mkdir(parents=True)
     bert_dir.mkdir()
     (g2pw_dir / "g2pW.safetensors").write_bytes(b"weights")
     (bert_dir / "tokenizer.json").write_bytes(b"{}")
@@ -207,7 +216,7 @@ def test_g2pw_torch_real_weights_chunk_32_equivalence():
     from pathlib import Path
 
     repo_root = Path(__file__).resolve().parents[3]
-    model_dir = repo_root / "GPT_SoVITS" / "text" / "G2PWModel"
+    model_dir = repo_root / "pretrained_models" / "g2pw" / "G2PWModel"
     bert_dir = repo_root / "pretrained_models" / "chinese-roberta-wwm-ext-large"
     if not (model_dir / "g2pW.safetensors").is_file() or not bert_dir.is_dir():
         pytest.skip("Real G2PW safetensors or BERT directory not present")

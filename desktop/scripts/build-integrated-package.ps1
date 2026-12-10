@@ -425,13 +425,13 @@ function Get-CudaRuntimeMetadata {
     if ($Value -eq "cu118") {
         return [ordered]@{
             cudaRuntime    = "cu118"
-            runtimeVersion = "py311-cu118-v1"
+            runtimeVersion = "py311-cu118-v2"
         }
     }
 
     return [ordered]@{
         cudaRuntime    = "cu128"
-        runtimeVersion = "py311-cu128-v1"
+        runtimeVersion = "py311-cu128-v2"
     }
 }
 

@@ -307,7 +307,8 @@ $projectRoot = Split-Path -Parent $desktopRoot
 $packageJsonPath = Join-Path $desktopRoot "package.json"
 $portableFlavorPath = Join-Path $desktopRoot "packaging\flavors\portable.v1.json"
 $profilePath = Join-Path $desktopRoot ("packaging\profiles\{0}.v1.json" -f $Profile)
-foreach ($requiredPath in @($packageJsonPath, $portableFlavorPath, $profilePath)) {
+$updateServicePath = Join-Path $desktopRoot "packaging\update-service.json"
+foreach ($requiredPath in @($packageJsonPath, $portableFlavorPath, $profilePath, $updateServicePath)) {
     if (-not (Test-Path -LiteralPath $requiredPath)) {
         throw "Portable assembly prerequisite missing: $requiredPath"
     }
@@ -425,6 +426,7 @@ Ensure-Directory -Path $portableExportsPath
 Write-Utf8File -Path $portableMarkerPath -Content ""
 Copy-PortableItem -SourcePath $bootstrapExePath -DestinationPath $portableExePath
 Copy-PortableItem -SourcePath $updateAgentExePath -DestinationPath $portableUpdateAgentExePath
+Copy-PortableItem -SourcePath $updateServicePath -DestinationPath (Join-Path $portableRootPath "update-service.json")
 if (Test-Path -LiteralPath $tutorialPath) {
     Copy-PortableItem -SourcePath $tutorialPath -DestinationPath (Join-Path $portableRootPath "使用教程.txt")
 }
@@ -466,6 +468,7 @@ Write-Utf8File -Path $currentStatePath -Content ($currentState | ConvertTo-Json 
 foreach ($requiredPath in @(
         $portableExePath,
         $portableUpdateAgentExePath,
+		(Join-Path $portableRootPath "update-service.json"),
         $portableMarkerPath,
         $portableDataPath,
         $portableExportsPath,

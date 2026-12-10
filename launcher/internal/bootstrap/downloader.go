@@ -31,7 +31,7 @@ func DownloadFile(ctx context.Context, client *http.Client, sourceURL string, ta
 	if resumeOffset > 0 {
 		request.Header.Set("Range", fmt.Sprintf("bytes=%d-", resumeOffset))
 	}
-	response, err := client.Do(request)
+	response, err := updateHTTPClient(client).Do(request)
 	if err != nil {
 		return NewBootstrapError(ErrCodeDownloadFailed, "failed to download package", map[string]any{"url": sourceURL}, err)
 	}
