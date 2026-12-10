@@ -18,6 +18,7 @@ from transformers.models.auto.tokenization_auto import AutoTokenizer
 from ..zh_normalization.char_convert import tranditional_to_simplified
 from .dataset import get_char_phoneme_labels, get_phoneme_labels, prepare_g2pw_input
 from .utils import load_config
+from .paths import default_g2pw_model_dir
 
 logger = logging.getLogger(__name__)
 
@@ -144,7 +145,7 @@ class G2PWTorchConverter:
 
     def __init__(
         self,
-        model_dir: str = "G2PWModel/",
+        model_dir: str | Path | None = None,
         style: str = "bopomofo",
         model_source: str | None = None,
         enable_non_tradional_chinese: bool = False,
@@ -165,7 +166,7 @@ class G2PWTorchConverter:
             else:
                 device = "cpu"
 
-        model_dir_path = Path(model_dir)
+        model_dir_path = Path(model_dir) if model_dir is not None else default_g2pw_model_dir()
         for filename in _REQUIRED_MODEL_FILES:
             required_path = model_dir_path / filename
             if not required_path.is_file():

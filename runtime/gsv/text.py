@@ -62,7 +62,7 @@ class G2PWManager:
         self._pool_key = None
 
     def _resolve_paths(self) -> tuple[Path, Path]:
-        g2pw_dir = self.resources_root / "GPT_SoVITS" / "text" / "G2PWModel"
+        g2pw_dir = resolve_pretrained_models_dir(self.resources_root) / "g2pw" / "G2PWModel"
         bert_dir = Path(self.bert_path) if self.bert_path else resolve_pretrained_models_dir(self.resources_root) / "chinese-roberta-wwm-ext-large"
         return g2pw_dir, bert_dir
 

@@ -44,12 +44,13 @@ def _get_default_g2pw():
         return g2pw
     try:
         from text.g2pw import G2PWPinyin
+        from text.g2pw.paths import default_g2pw_model_dir, pretrained_models_dir
 
         g2pw = G2PWPinyin(
-            model_dir=os.path.join(current_file_path, "G2PWModel"),
+            model_dir=str(default_g2pw_model_dir()),
             model_source=os.environ.get(
                 "bert_path",
-                os.path.abspath(os.path.join(current_file_path, "..", "..", "pretrained_models", "chinese-roberta-wwm-ext-large")),
+                str(pretrained_models_dir() / "chinese-roberta-wwm-ext-large"),
             ),
             v_to_u=False,
             neutral_tone_with_five=True,
