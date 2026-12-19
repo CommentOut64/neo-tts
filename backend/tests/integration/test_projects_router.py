@@ -449,3 +449,51 @@ def test_save_as_bind_target_switches_active_project_in_router(test_app_settings
         assert saved_again.json()["save_revision"] == 2
         assert ProjectStore(alpha).read_save_revision() == 1
         assert ProjectStore(beta).read_save_revision() == 2
+
+
+def test_delete_project_file_endpoint_blocks_active_and_removes_closed_project(
+    test_app_settings,
+    tmp_path,
+    monkeypatch,
+):
+    from backend.app.services import project_library_service as pls
+
+    def _fake_recycle(path: Path) -> bool:
+        path.unlink()
+        return True
+
+    monkeypatch.setattr(pls, "_move_file_to_recycle_bin", _fake_recycle)
+
+    application = create_app(settings=test_app_settings)
+    proj = test_app_settings.projects_dir / "removable.neo"
+    with TestClient(application) as client:
+        client.post("/v1/projects/new", json={"project_id": "p-rem", "workspace_id": "w-rem"})
+        saved = client.post("/v1/projects/save", json={"payload": _payload("p-rem"), "target": str(proj)})
+        assert saved.status_code == 200
+
+        # 当前打开的工程禁止删除
+        blocked = client.request("DELETE", "/v1/projects/file", json={"path": str(proj)})
+        assert blocked.status_code == 409
+        assert blocked.json()["error"]["code"] == "NEO_WRITE_BUSY"
+        assert proj.is_file()
+
+        # 关闭后删除，discover 与 recent 立即不包含该项目，且不能再打开
+        closed = client.post("/v1/projects/close")
+        assert closed.status_code == 200
+
+        deleted = client.request("DELETE", "/v1/projects/file", json={"path": str(proj)})
+        assert deleted.status_code == 200
+        assert deleted.json()["deleted"] is True
+        assert deleted.json()["recycled"] is True
+        assert not proj.exists()
+
+        discovered = client.get("/v1/projects/discover")
+        assert discovered.status_code == 200
+        assert [item["name"] for item in discovered.json()["items"]] == []
+
+        recent = client.get("/v1/projects/recent")
+        assert recent.status_code == 200
+        assert [item["name"] for item in recent.json()["items"]] == []
+
+        reopen = client.post("/v1/projects/open", json={"path": str(proj)})
+        assert reopen.status_code in {400, 404}

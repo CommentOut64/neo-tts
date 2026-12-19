@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import ctypes
 import json
 import logging
 import os
@@ -12,6 +13,8 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from backend.app.services.project_store import (
+    NeoStorageError,
+    NeoWriteBusyError,
     ProjectLibraryDirInvalidError,
     ProjectLibraryDirNotFoundError,
     ProjectStore,
@@ -67,6 +70,58 @@ def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _move_file_to_recycle_bin(target: Path) -> bool:
+    """将指定本地文件移入系统回收站（Windows 使用 SHFileOperationW，其余平台直接删除）。"""
+    if os.name != "nt":
+        target.unlink()
+        return False
+
+    from ctypes import wintypes
+
+    class _SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("wFunc", wintypes.UINT),
+            ("pFrom", wintypes.LPCWSTR),
+            ("pTo", wintypes.LPCWSTR),
+            ("fFlags", ctypes.c_ushort),
+            ("fAnyOperationsAborted", wintypes.BOOL),
+            ("hNameMappings", ctypes.c_void_p),
+            ("lpszProgressTitle", wintypes.LPCWSTR),
+        ]
+
+    FO_DELETE = 3
+    FOF_SILENT = 0x0004
+    FOF_NOCONFIRMATION = 0x0010
+    FOF_ALLOWUNDO = 0x0040
+    FOF_NOERRORUI = 0x0400
+
+    # Win32 SHFileOperationW 要求 pFrom 以双 NUL 结尾
+    double_null_path = f"{str(target)}\0\0"
+    op = _SHFILEOPSTRUCTW()
+    op.hwnd = None
+    op.wFunc = FO_DELETE
+    op.pFrom = double_null_path
+    op.pTo = None
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT
+    op.fAnyOperationsAborted = False
+    op.hNameMappings = None
+    op.lpszProgressTitle = None
+
+    shell32 = ctypes.windll.shell32
+    shell32.SHFileOperationW.argtypes = [ctypes.POINTER(_SHFILEOPSTRUCTW)]
+    shell32.SHFileOperationW.restype = ctypes.c_int
+    code = shell32.SHFileOperationW(ctypes.byref(op))
+    if code != 0 or op.fAnyOperationsAborted:
+        # 32: ERROR_SHARING_VIOLATION, 33: ERROR_LOCK_VIOLATION, 5: ERROR_ACCESS_DENIED
+        if code in {5, 32, 33}:
+            raise NeoWriteBusyError(f"工程文件正在被占用，无法移入回收站: {target}")
+        raise NeoStorageError(f"移入回收站失败 (code={code}): {target}")
+    if target.exists():
+        raise NeoWriteBusyError(f"工程文件未能移入回收站，可能仍被占用: {target}")
+    return True
 
 
 def _is_path_discoverable_in_dirs(
@@ -627,6 +682,56 @@ class ProjectLibraryService:
             if items:
                 self._write_raw_recent([])
             return {"ok": True, "removed_count": len(items)}
+
+    def delete_project_file(
+        self,
+        path: str,
+        *,
+        active_target_path: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """安全删除指定 `.neo` 工程文件（Windows 默认移入回收站），并同步清理最近记录与摘要缓存。"""
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("path is required")
+        raw_path = Path(path.strip())
+        if not raw_path.is_absolute():
+            raise ValueError("工程文件路径必须为绝对路径")
+        if _has_symlink_in_path(raw_path):
+            raise ValueError("不支持删除符号链接路径下的工程文件")
+        if raw_path.suffix.lower() != ".neo":
+            raise ValueError("仅允许删除 .neo 工程文件")
+        if not raw_path.exists() or not raw_path.is_file():
+            raise FileNotFoundError(f"工程文件不存在: {path}")
+
+        resolved = raw_path.resolve()
+        target_norm = normalize_project_path(resolved)
+        if active_target_path is not None:
+            active_norm = normalize_project_path(active_target_path)
+            if target_norm == active_norm:
+                raise NeoWriteBusyError("当前已打开的工程无法删除，请先关闭工程")
+
+        with self._lock:
+            try:
+                recycled = _move_file_to_recycle_bin(resolved)
+            except PermissionError as exc:
+                raise NeoWriteBusyError(f"工程文件正在被占用，无法删除: {resolved}") from exc
+
+            items = self._read_raw_recent()
+            kept = [item for item in items if item["normalized_path"] != target_norm]
+            removed_from_recent = len(kept) != len(items)
+            if removed_from_recent:
+                self._write_raw_recent(kept)
+
+            stale_keys = [key for key in self._summary_cache if key[0] == target_norm]
+            for key in stale_keys:
+                self._summary_cache.pop(key, None)
+
+            return {
+                "ok": True,
+                "path": str(resolved),
+                "deleted": True,
+                "recycled": recycled,
+                "removed_from_recent": removed_from_recent,
+            }
 
     def rename_recent(self, source: Path, target: Path, *, writer: Callable[[Path, bytes], None]) -> None:
         """Replace the old path, retaining its pin and history in one tracked write."""

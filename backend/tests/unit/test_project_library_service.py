@@ -344,3 +344,55 @@ def test_library_config_update_and_validation(tmp_path: Path):
 
     with pytest.raises(ProjectLibraryDirInvalidError):
         library.update_config(scan_depth=3)
+
+
+def test_delete_project_file_recycles_file_and_clears_recent_and_discover(tmp_path: Path, monkeypatch):
+    from backend.app.services import project_library_service as pls
+    from backend.app.services.project_store import NeoWriteBusyError
+
+    user_data = tmp_path / "user-data"
+    projects_dir = user_data / "projects"
+    library = ProjectLibraryService(user_data_root=user_data, default_projects_dir=projects_dir)
+
+    target = projects_dir / "to-delete.neo"
+    ProjectStore(target).save(_sample_payload("p-del"))
+    library.record_recent(target, last_action="save")
+
+    assert len(library.discover_projects(depth=1)["items"]) == 1
+    assert len(library.list_recent()["items"]) == 1
+
+    recycled_paths: list[Path] = []
+
+    def _fake_recycle(path: Path) -> bool:
+        recycled_paths.append(path)
+        path.unlink()
+        return True
+
+    monkeypatch.setattr(pls, "_move_file_to_recycle_bin", _fake_recycle)
+
+    # 正在打开的工程禁止删除
+    with pytest.raises(NeoWriteBusyError):
+        library.delete_project_file(str(target), active_target_path=target)
+    assert target.is_file()
+
+    # 关闭后可正常删除，并同步从 recent 和 discover 消失
+    result = library.delete_project_file(str(target), active_target_path=None)
+    assert result["ok"] is True
+    assert result["deleted"] is True
+    assert result["recycled"] is True
+    assert result["removed_from_recent"] is True
+    assert recycled_paths == [target.resolve()]
+    assert not target.exists()
+    assert library.discover_projects(depth=1)["items"] == []
+    assert library.list_recent()["items"] == []
+
+    # 再次删除不存在的文件抛 FileNotFoundError
+    with pytest.raises(FileNotFoundError):
+        library.delete_project_file(str(target))
+
+    # 非 .neo 文件拒绝删除
+    other = projects_dir / "note.txt"
+    other.write_text("hi", encoding="utf-8")
+    with pytest.raises(ValueError):
+        library.delete_project_file(str(other))
+    assert other.is_file()
