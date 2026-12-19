@@ -265,6 +265,7 @@ describe("desktop main", () => {
       "requestSingleInstanceLock",
       "whenReady",
       "createMainWindow",
+      "loadURL",
       "show",
       "loadFile",
     ]);
@@ -378,7 +379,7 @@ describe("desktop main", () => {
     expect(focus).toHaveBeenCalledOnce();
   });
 
-  it("main starts backend before showing the window", async () => {
+  it("main shows startup splash before backend finishes, then loads renderer", async () => {
     const order: string[] = [];
     const backendExit = createDeferred<Error | null>();
     const app: AppStub = {
@@ -417,8 +418,8 @@ describe("desktop main", () => {
           loadFile: async () => {
             order.push("loadFile");
           },
-          loadURL: async () => {
-            order.push("loadURL");
+          loadURL: async (url: string) => {
+            order.push(url.startsWith("data:text/html") ? "loadSplash" : "loadURL");
           },
           show: () => {
             order.push("show");
@@ -430,9 +431,10 @@ describe("desktop main", () => {
     expect(order).toEqual([
       "requestSingleInstanceLock",
       "whenReady",
-      "startBackend",
       "createMainWindow",
+      "loadSplash",
       "show",
+      "startBackend",
       "loadFile",
     ]);
     backendExit.resolve(null);
@@ -1153,17 +1155,18 @@ describe("desktop main", () => {
           show: () => {
             order.push("show");
           },
-          loadURL: async () => {
-            order.push("loadURL");
+          loadURL: async (url: string) => {
+            order.push(url.startsWith("data:text/html") ? "loadSplash" : "loadURL");
           },
         }),
     });
 
     expect(order).toEqual([
       "whenReady",
+      "loadSplash",
+      "show",
       "startBackend",
       "clearRendererCache",
-      "show",
       "loadURL",
     ]);
   });
@@ -1322,5 +1325,344 @@ describe("desktop main", () => {
     } finally {
       (Module as unknown as { _load: (...args: unknown[]) => unknown })._load = originalLoad;
     }
+  });
+
+  it("closing the main window runs prepareForExit and stops backend before quitting", async () => {
+    const order: string[] = [];
+    const backendExit = createDeferred<Error | null>();
+    const windowListeners = new Map<string, (...args: unknown[]) => void>();
+    const appListeners = new Map<string, (...args: unknown[]) => void>();
+    const app: AppStub = {
+      requestSingleInstanceLock: () => true,
+      whenReady: async () => {},
+      on: (event, listener) => {
+        appListeners.set(event, listener);
+      },
+      quit: () => {
+        order.push("quit");
+        appListeners.get("before-quit")?.({ preventDefault: vi.fn() });
+      },
+    };
+
+    await runMain({
+      app,
+      ipcMain: {
+        handle: () => {},
+        on: () => {},
+      },
+      projectRoot: "F:/neo-tts",
+      startBackend: async () => ({
+        origin: "http://127.0.0.1:18600",
+        prepareForExit: async () => {
+          order.push("prepareForExit");
+        },
+        stop: async () => {
+          order.push("stopBackend");
+        },
+        exited: backendExit.promise,
+      }),
+      createMainWindow: () => ({
+        ...createWindowStub({
+          close: () => {
+            order.push("closeWindow");
+            windowListeners.get("close")?.({ preventDefault: vi.fn() });
+          },
+        }),
+        on: (event: string, listener: (...args: unknown[]) => void) => {
+          windowListeners.set(event, listener);
+        },
+      }),
+    });
+
+    const preventDefault = vi.fn();
+    windowListeners.get("close")?.({ preventDefault });
+    expect(preventDefault).toHaveBeenCalledOnce();
+
+    await vi.waitFor(() => {
+      expect(order).toEqual(["prepareForExit", "stopBackend", "closeWindow", "quit"]);
+    });
+    backendExit.resolve(null);
+  });
+
+  it("window-all-closed triggers backend shutdown when window close event was bypassed", async () => {
+    const order: string[] = [];
+    const backendExit = createDeferred<Error | null>();
+    const appListeners = new Map<string, (...args: unknown[]) => void>();
+
+    await runMain({
+      app: {
+        requestSingleInstanceLock: () => true,
+        whenReady: async () => {},
+        on: (event, listener) => {
+          appListeners.set(event, listener);
+        },
+        quit: () => {
+          order.push("quit");
+        },
+      },
+      ipcMain: {
+        handle: () => {},
+        on: () => {},
+      },
+      projectRoot: "F:/neo-tts",
+      startBackend: async () => ({
+        origin: "http://127.0.0.1:18600",
+        prepareForExit: async () => {
+          order.push("prepareForExit");
+        },
+        stop: async () => {
+          order.push("stopBackend");
+        },
+        exited: backendExit.promise,
+      }),
+      createMainWindow: () =>
+        createWindowStub({
+          close: () => {
+            order.push("closeWindow");
+          },
+        }),
+    });
+
+    appListeners.get("window-all-closed")?.();
+    await vi.waitFor(() => {
+      expect(order).toEqual(["prepareForExit", "stopBackend", "closeWindow", "quit"]);
+    });
+    backendExit.resolve(null);
+  });
+
+  it("calls event.preventDefault with the Event receiver intact on window close and app before-quit", async () => {
+    const createNativeLikeEvent = () => {
+      let prevented = false;
+      const evt = {
+        preventDefault(this: unknown) {
+          if (this !== evt) {
+            throw new TypeError("Illegal invocation: Function must be called on an object of type Event");
+          }
+          prevented = true;
+        },
+        get defaultPrevented() {
+          return prevented;
+        },
+      };
+      return evt;
+    };
+
+    const runScenario = async (trigger: "window-close" | "before-quit") => {
+      const backendExit = createDeferred<Error | null>();
+      const appListeners = new Map<string, (...args: unknown[]) => void>();
+      const windowListeners = new Map<string, (...args: unknown[]) => void>();
+
+      await runMain({
+        app: {
+          requestSingleInstanceLock: () => true,
+          whenReady: async () => {},
+          on: (event, listener) => {
+            appListeners.set(event, listener);
+          },
+          quit: vi.fn(),
+        },
+        ipcMain: {
+          handle: () => {},
+          on: () => {},
+        },
+        projectRoot: "F:/neo-tts",
+        startBackend: async () => ({
+          origin: "http://127.0.0.1:18600",
+          prepareForExit: async () => {},
+          stop: async () => {},
+          exited: backendExit.promise,
+        }),
+        createMainWindow: () =>
+          createWindowStub({
+            on: (event, listener) => {
+              windowListeners.set(event, listener);
+            },
+          }),
+      });
+
+      const nativeEvent = createNativeLikeEvent();
+      if (trigger === "window-close") {
+        windowListeners.get("close")?.(nativeEvent);
+      } else {
+        appListeners.get("before-quit")?.(nativeEvent);
+      }
+      expect(nativeEvent.defaultPrevented).toBe(true);
+      backendExit.resolve(null);
+    };
+
+    await runScenario("window-close");
+    await runScenario("before-quit");
+  });
+
+  it("ignores second-instance when mainWindow is already destroyed or closed", async () => {
+    const backendExit = createDeferred<Error | null>();
+    const appListeners = new Map<string, (...args: unknown[]) => void>();
+    const windowListeners = new Map<string, (...args: unknown[]) => void>();
+    let destroyed = false;
+
+    const isMinimized = vi.fn(() => {
+      if (destroyed) {
+        throw new TypeError("Object has been destroyed");
+      }
+      return false;
+    });
+    const show = vi.fn();
+    const focus = vi.fn();
+
+    await runMain({
+      app: {
+        requestSingleInstanceLock: () => true,
+        whenReady: async () => {},
+        on: (event, listener) => {
+          appListeners.set(event, listener);
+        },
+        quit: vi.fn(),
+      },
+      ipcMain: {
+        handle: () => {},
+        on: () => {},
+      },
+      projectRoot: "F:/neo-tts",
+      startBackend: async () => ({
+        origin: "http://127.0.0.1:18600",
+        prepareForExit: async () => {},
+        stop: async () => {},
+        exited: backendExit.promise,
+      }),
+      createMainWindow: () =>
+        createWindowStub({
+          isDestroyed: () => destroyed,
+          isMinimized,
+          show,
+          focus,
+          on: (event, listener) => {
+            windowListeners.set(event, listener);
+          },
+        }),
+    });
+
+    destroyed = true;
+    expect(() => appListeners.get("second-instance")?.()).not.toThrow();
+    expect(isMinimized).not.toHaveBeenCalled();
+
+    windowListeners.get("closed")?.();
+    expect(() => appListeners.get("second-instance")?.()).not.toThrow();
+    backendExit.resolve(null);
+  });
+
+  it("hides the window immediately on first close click and stops backend even if closed during startup splash", async () => {
+    const backendStart = createDeferred<ReturnType<typeof createBackendOwnerStub>>();
+    const backendExit = createDeferred<Error | null>();
+    const stop = vi.fn(async () => {});
+    const hide = vi.fn();
+    const loadFile = vi.fn();
+    const windowListeners = new Map<string, (...args: unknown[]) => void>();
+    const quit = vi.fn();
+
+    const runPromise = runMain({
+      app: {
+        requestSingleInstanceLock: () => true,
+        whenReady: async () => {},
+        on: () => {},
+        quit,
+      },
+      ipcMain: {
+        handle: () => {},
+        on: () => {},
+      },
+      projectRoot: "F:/neo-tts",
+      startBackend: () => backendStart.promise,
+      createMainWindow: () =>
+        createWindowStub({
+          hide,
+          loadFile,
+          on: (event, listener) => {
+            windowListeners.set(event, listener);
+          },
+        }),
+    });
+
+    await vi.waitFor(() => {
+      expect(windowListeners.has("close")).toBe(true);
+    });
+
+    let defaultPrevented = false;
+    windowListeners.get("close")?.({
+      preventDefault() {
+        defaultPrevented = true;
+      },
+    });
+    expect(defaultPrevented).toBe(true);
+    expect(hide).toHaveBeenCalledOnce();
+
+    backendStart.resolve({
+      origin: "http://127.0.0.1:18600",
+      prepareForExit: async () => {},
+      stop,
+      exited: backendExit.promise,
+    });
+    await runPromise;
+
+    expect(stop).toHaveBeenCalledOnce();
+    expect(loadFile).not.toHaveBeenCalled();
+    expect(quit).toHaveBeenCalled();
+    backendExit.resolve(null);
+  });
+
+  it("registers synchronous runtime-info IPC before loading the startup splash to avoid preload sendSync deadlock", async () => {
+    const syncListeners = new Map<string, (event: { returnValue?: unknown }) => void>();
+    const backendExit = createDeferred<Error | null>();
+    let splashRuntimeInfo: unknown = null;
+    let finalRuntimeInfo: unknown = null;
+
+    await runMain({
+      app: {
+        requestSingleInstanceLock: () => true,
+        whenReady: async () => {},
+        on: () => {},
+        quit: vi.fn(),
+      },
+      ipcMain: {
+        handle: () => {},
+        on: (channel, listener) => {
+          syncListeners.set(channel, listener);
+        },
+      },
+      projectRoot: "F:/neo-tts",
+      startBackend: async () => ({
+        origin: "http://127.0.0.1:19999",
+        prepareForExit: async () => {},
+        stop: async () => {},
+        exited: backendExit.promise,
+      }),
+      createMainWindow: () =>
+        createWindowStub({
+          loadURL: async (url: string) => {
+            if (url.startsWith("data:text/html")) {
+              const listener = syncListeners.get("app:get-runtime-info");
+              expect(listener).toBeDefined();
+              const event: { returnValue?: unknown } = {};
+              listener?.(event);
+              splashRuntimeInfo = event.returnValue;
+            }
+          },
+          loadFile: async () => {
+            const listener = syncListeners.get("app:get-runtime-info");
+            const event: { returnValue?: unknown } = {};
+            listener?.(event);
+            finalRuntimeInfo = event.returnValue;
+          },
+        }),
+    });
+
+    expect(splashRuntimeInfo).toMatchObject({
+      runtime: "electron",
+      backendOrigin: "http://127.0.0.1:18600",
+    });
+    expect(finalRuntimeInfo).toMatchObject({
+      runtime: "electron",
+      backendOrigin: "http://127.0.0.1:19999",
+    });
+    backendExit.resolve(null);
   });
 });
