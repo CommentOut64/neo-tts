@@ -403,7 +403,8 @@ func main() {
 	})
 
 	for {
-		reportStartupGPUCompatibilityNotice(currentState, session.LogFilePath)
+		// GPU 兼容探针改为后台并发执行，避免 nvidia-smi 串行阻塞 Electron 壳冷启动 1.5~10s
+		go reportStartupGPUCompatibilityNotice(currentState, session.LogFilePath)
 
 		launchSpec, err := bootstrap.BuildShellLaunchSpec(bootstrap.BuildShellLaunchSpecOptions{
 			RootDir:       options.RootDir,
