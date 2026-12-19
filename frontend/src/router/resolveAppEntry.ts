@@ -11,12 +11,12 @@ function shouldEnterWorkspace(status: SessionStatus | null | undefined): boolean
 
 export function resolveAppEntryFromStatus(
   status: SessionStatus | null | undefined,
-  showWelcomeOnCleanStart = false,
+  hasActiveProject = false,
 ): AppEntryPath {
   if (shouldEnterWorkspace(status)) {
     return '/workspace'
   }
-  return showWelcomeOnCleanStart ? '/projects' : '/text-input'
+  return hasActiveProject ? '/text-input' : '/projects'
 }
 
 export async function resolveAppEntryPath(
@@ -28,20 +28,24 @@ export async function resolveAppEntryPath(
     loadProjectState(),
   ])
 
-  const showWelcome =
+  const hasActiveProject =
     stateResult.status === 'fulfilled'
-      ? stateResult.value.show_welcome_on_clean_start === true
+      ? Boolean(
+          stateResult.value.workspace_id ||
+          stateResult.value.project_id ||
+          stateResult.value.target_path,
+        )
       : false
 
   if (snapshotResult.status === 'fulfilled') {
-    return resolveAppEntryFromStatus(snapshotResult.value.session_status, showWelcome)
+    return resolveAppEntryFromStatus(snapshotResult.value.session_status, hasActiveProject)
   }
 
   const error = snapshotResult.reason
   if (extractStatusCode(error) === 404) {
-    return showWelcome ? '/projects' : '/text-input'
+    return hasActiveProject ? '/text-input' : '/projects'
   }
 
-  console.warn('[router] failed to resolve app entry, fallback to text input', error)
-  return '/text-input'
+  console.warn('[router] failed to resolve app entry, fallback to projects', error)
+  return hasActiveProject ? '/text-input' : '/projects'
 }

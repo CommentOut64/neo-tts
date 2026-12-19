@@ -52,6 +52,8 @@ export interface PendingProjectRestore {
   clearLocalDrafts: boolean;
 }
 
+export type ProjectStage = "none" | "draft" | "workspace";
+
 const defaultProjectsDir = ref<string | null>(null);
 const showWelcomeOnCleanStart = ref(true);
 const libraryConfig = ref<ProjectLibraryConfig | null>(null);
@@ -61,11 +63,13 @@ const projectListRevision = ref(0);
 const renameDialogOpen = ref(false);
 const isChoosingProjectPath = ref(false);
 const pendingRestoreProject = ref<PendingProjectRestore | null>(null);
+const hasHydrated = ref(false);
 
 let workspaceHooks: WorkspaceProjectHooks | null = null;
 let pendingSwitchClearLocalDrafts = false;
 let installedRouter: Router | null = null;
 let lifecycleInstance: ReturnType<typeof useProjectLifecycle> | null = null;
+let hydrateInFlight: Promise<void> | null = null;
 
 function buildFallbackProjectPayload(): ProjectPayload {
   const editSession = useEditSession();
@@ -80,7 +84,6 @@ function buildFallbackProjectPayload(): ProjectPayload {
     lifecycleInstance?.projectId.value ??
     `workspace-${Date.now()}`;
   const version = snapshot?.document_version ?? editSession.documentVersion.value ?? 0;
-  const snapshotId = `${documentId}-head-${version}`;
   const currentSegments =
     editSession.segments.value.length > 0
       ? editSession.segments.value
@@ -89,6 +92,9 @@ function buildFallbackProjectPayload(): ProjectPayload {
     editSession.edges.value.length > 0
       ? editSession.edges.value
       : (snapshot?.edges ?? []);
+  const hasMaterializedSession =
+    editSession.sessionStatus.value === "ready" && currentSegments.length > 0;
+  const snapshotId = hasMaterializedSession ? `${documentId}-head-${version}` : null;
   const voiceBindings = editSession.voiceBindings.value;
   const defaultBinding =
     voiceBindings.find(
@@ -146,11 +152,14 @@ function buildFallbackProjectPayload(): ProjectPayload {
 
   const draftEnvelope = workspaceDraftPersistence.captureEnvelope({
     documentId,
-    baseSnapshotId: snapshotId,
+    baseSnapshotId: snapshotId ?? "",
     inputRevision: inputDraft.draftRevision.value,
     parameterPatch: {},
     stagedOrder: null,
-    segmentDiff: editor.baseline.value?.documentId === documentId ? editor.exportDraftDiff() : null,
+    segmentDiff:
+      hasMaterializedSession && editor.baseline.value?.documentId === documentId
+        ? editor.exportDraftDiff()
+        : null,
     inputDraft: {
       text: inputDraft.text.value,
       draftRevision: inputDraft.draftRevision.value,
@@ -165,10 +174,10 @@ function buildFallbackProjectPayload(): ProjectPayload {
       workspace_id: null,
       head_snapshot_id: snapshotId,
       baseline_snapshot_id: null,
-      timeline_manifest_id: timelineId,
-      head_revision: version,
+      timeline_manifest_id: hasMaterializedSession ? timelineId : null,
+      head_revision: hasMaterializedSession ? version : 0,
       baseline_revision: 0,
-      timeline_revision: timeline?.timeline_version ?? 0,
+      timeline_revision: hasMaterializedSession ? (timeline?.timeline_version ?? 0) : 0,
       checkpoint_partial_revision: 0,
       checkpoint_working_revision: 0,
       input_revision: inputDraft.draftRevision.value,
@@ -178,65 +187,67 @@ function buildFallbackProjectPayload(): ProjectPayload {
       model_identity: modelIdentity,
       model_resolution_status: "exact",
     },
-    snapshots: [
-      {
-        snapshot_id: snapshotId,
-        kind: "head",
-        revision: version,
-        config: {
-          default_render_profile_id: snapshot?.default_render_profile_id ?? null,
-          default_voice_binding_id: snapshot?.default_voice_binding_id ?? null,
-          timeline_manifest_id: timelineId,
-          block_ids:
-            timeline?.block_entries?.map((entry) => entry.block_asset_id) ?? [],
-          composition_manifest_id: null,
-          render_profiles: editSession.renderProfiles.value,
-          voice_bindings: voiceBindings,
-          groups: editSession.groups.value,
-        },
-        segments: currentSegments.map((segment, position) => ({
-          segment_id: segment.segment_id,
-          position,
-          group_id: segment.group_id,
-          text: segment.text ?? buildSegmentDisplayText(segment),
-          binding:
-            voiceBindings.find(
-              (binding) => binding.voice_binding_id === segment.voice_binding_id,
-            ) ?? {},
-          parameters: segment.inference_override,
-          status: {
-            render_status: segment.render_status,
-            render_version: segment.render_version,
-            segment_revision: segment.segment_revision,
+    snapshots: hasMaterializedSession && snapshotId
+      ? [
+          {
+            snapshot_id: snapshotId,
+            kind: "head",
+            revision: version,
+            config: {
+              default_render_profile_id: snapshot?.default_render_profile_id ?? null,
+              default_voice_binding_id: snapshot?.default_voice_binding_id ?? null,
+              timeline_manifest_id: timelineId,
+              block_ids:
+                timeline?.block_entries?.map((entry) => entry.block_asset_id) ?? [],
+              composition_manifest_id: null,
+              render_profiles: editSession.renderProfiles.value,
+              voice_bindings: voiceBindings,
+              groups: editSession.groups.value,
+            },
+            segments: currentSegments.map((segment, position) => ({
+              segment_id: segment.segment_id,
+              position,
+              group_id: segment.group_id,
+              text: segment.text ?? buildSegmentDisplayText(segment),
+              binding:
+                voiceBindings.find(
+                  (binding) => binding.voice_binding_id === segment.voice_binding_id,
+                ) ?? {},
+              parameters: segment.inference_override,
+              status: {
+                render_status: segment.render_status,
+                render_version: segment.render_version,
+                segment_revision: segment.segment_revision,
+              },
+              formal_asset_id: segment.render_asset_id,
+            })),
+            edges: currentEdges.map((edge, position) => ({
+              edge_id: edge.edge_id,
+              position,
+              from_segment_id: edge.left_segment_id,
+              to_segment_id: edge.right_segment_id,
+              policy: {
+                pause_duration_seconds: edge.pause_duration_seconds,
+                boundary_strategy: edge.boundary_strategy,
+                effective_boundary_strategy: edge.effective_boundary_strategy,
+              },
+              status: {
+                edge_status: edge.edge_status,
+                edge_version: edge.edge_version,
+              },
+            })),
+            groups: editSession.groups.value.map((group, position) => ({
+              group_id: group.group_id,
+              position,
+              binding: { voice_binding_id: group.voice_binding_id },
+              parameters: { render_profile_id: group.render_profile_id },
+            })),
           },
-          formal_asset_id: segment.render_asset_id,
-        })),
-        edges: currentEdges.map((edge, position) => ({
-          edge_id: edge.edge_id,
-          position,
-          from_segment_id: edge.left_segment_id,
-          to_segment_id: edge.right_segment_id,
-          policy: {
-            pause_duration_seconds: edge.pause_duration_seconds,
-            boundary_strategy: edge.boundary_strategy,
-            effective_boundary_strategy: edge.effective_boundary_strategy,
-          },
-          status: {
-            edge_status: edge.edge_status,
-            edge_version: edge.edge_version,
-          },
-        })),
-        groups: editSession.groups.value.map((group, position) => ({
-          group_id: group.group_id,
-          position,
-          binding: { voice_binding_id: group.voice_binding_id },
-          parameters: { render_profile_id: group.render_profile_id },
-        })),
-      },
-    ],
-    assets: [...assetById.values()],
+        ]
+      : [],
+    assets: hasMaterializedSession ? [...assetById.values()] : [],
     references: [],
-    asset_refs: assetRefs,
+    asset_refs: hasMaterializedSession ? assetRefs : [],
     blobs: [],
   };
 }
@@ -245,7 +256,38 @@ function clearLocalDraftsFallback() {
   useWorkspaceDraftPersistence().clearAllSnapshots();
   useParameterPanel().discardDraft();
   useWorkspaceEditor().reset();
-  useInputDraft().setText("");
+  useInputDraft().resetDraft();
+}
+
+function extractRestoredInputDraftText(project: Record<string, unknown> | undefined): string {
+  if (!project || typeof project !== "object") {
+    return "";
+  }
+  const rawDraft = project.draft_payload;
+  if (!rawDraft || typeof rawDraft !== "object") {
+    return "";
+  }
+  const envelope = useWorkspaceDraftPersistence().restoreEnvelope(rawDraft);
+  return envelope?.inputDraft?.text ?? "";
+}
+
+function hasProjectMaterializedSnapshot(project: Record<string, unknown> | undefined): boolean {
+  if (!project || typeof project !== "object") {
+    return false;
+  }
+  const headRevision = typeof project.head_revision === "number" ? project.head_revision : 0;
+  const baselineRevision = typeof project.baseline_revision === "number" ? project.baseline_revision : 0;
+  if (headRevision > 0 || baselineRevision > 0) {
+    return true;
+  }
+  const baselineSnapshotId =
+    typeof project.baseline_snapshot_id === "string" ? project.baseline_snapshot_id : "";
+  if (baselineSnapshotId.length > 0) {
+    return true;
+  }
+  const headSnapshotId =
+    typeof project.head_snapshot_id === "string" ? project.head_snapshot_id : "";
+  return headSnapshotId.length > 0 && !headSnapshotId.endsWith("-head-0");
 }
 
 function resetLocalSession() {
@@ -313,17 +355,47 @@ export function resetProjectControllerForTests(): void {
   projectListRevision.value = 0;
   renameDialogOpen.value = false;
   isChoosingProjectPath.value = false;
+  hasHydrated.value = false;
+  hydrateInFlight = null;
 }
 
 export function useProjectController() {
   const lifecycle = ensureLifecycle();
   const runtimeState = useRuntimeState();
   const appSettings = useAppSettings();
+  const editSession = useEditSession();
 
   const renderJobActive = computed(() =>
     isRenderJobBlockingProjectSwitch(runtimeState.currentRenderJob.value),
   );
+  const exportJobActive = computed(() =>
+    Boolean(
+      runtimeState.currentExportJob.value &&
+      !["completed", "failed"].includes(runtimeState.currentExportJob.value.status),
+    ),
+  );
   const hasBoundFile = computed(() => Boolean(lifecycle.targetPath.value));
+  const hasActiveProject = computed(() =>
+    Boolean(
+      lifecycle.workspaceId.value ||
+      lifecycle.projectId.value ||
+      lifecycle.targetPath.value ||
+      editSession.sessionStatus.value === "ready" ||
+      editSession.sessionStatus.value === "initializing",
+    ),
+  );
+  const projectStage = computed<ProjectStage>(() => {
+    if (!hasActiveProject.value) {
+      return "none";
+    }
+    if (
+      editSession.sessionStatus.value === "ready" ||
+      editSession.sessionStatus.value === "initializing"
+    ) {
+      return "workspace";
+    }
+    return "draft";
+  });
   const displayName = computed(
     () => extractProjectDisplayName(lifecycle.targetPath.value) ?? "未命名工程",
   );
@@ -331,8 +403,14 @@ export function useProjectController() {
     hasBoundFile.value ? `${displayName.value}.neo` : "未命名工程",
   );
   const busy = computed(() => lifecycle.isBusy.value || isChoosingProjectPath.value);
-  const renameBlocked = computed(() => renameDialogOpen.value || busy.value || !hasBoundFile.value || renderJobActive.value ||
-    Boolean(runtimeState.currentExportJob.value && !["completed", "failed"].includes(runtimeState.currentExportJob.value.status)));
+  const renameBlocked = computed(
+    () =>
+      renameDialogOpen.value ||
+      busy.value ||
+      !hasBoundFile.value ||
+      renderJobActive.value ||
+      exportJobActive.value,
+  );
 
   async function handleRenameProject(): Promise<boolean> {
     if (renameBlocked.value) return false;
@@ -361,11 +439,15 @@ export function useProjectController() {
   }
 
   function guardRenderJobInactive(actionLabel: string): boolean {
-    if (!renderJobActive.value) {
-      return true;
+    if (renderJobActive.value) {
+      ElMessage.warning(`后台渲染任务进行中，请先暂停或取消后再${actionLabel}`);
+      return false;
     }
-    ElMessage.warning(`后台渲染任务进行中，请先暂停或取消后再${actionLabel}`);
-    return false;
+    if (exportJobActive.value) {
+      ElMessage.warning(`导出任务进行中，请等待完成后再${actionLabel}`);
+      return false;
+    }
+    return true;
   }
 
   function resolveSuggestedProjectSourceText(): string {
@@ -448,7 +530,27 @@ export function useProjectController() {
       }
       void refreshRecentProjects();
     }
+    hasHydrated.value = true;
     return response;
+  }
+
+  async function ensureHydrated(): Promise<void> {
+    if (hasHydrated.value) {
+      return;
+    }
+    if (!hydrateInFlight) {
+      hydrateInFlight = Promise.allSettled([
+        hydrateState(),
+        editSession.discoverSession(),
+      ])
+        .then(() => {
+          hasHydrated.value = true;
+        })
+        .finally(() => {
+          hydrateInFlight = null;
+        });
+    }
+    await hydrateInFlight;
   }
 
   async function runProjectPathDialog(
@@ -487,7 +589,7 @@ export function useProjectController() {
     return true;
   }
 
-  async function handleNewProject(): Promise<boolean> {
+  async function handleNewProject(router?: Router): Promise<boolean> {
     if (!guardRenderJobInactive("新建工程")) {
       return false;
     }
@@ -507,7 +609,13 @@ export function useProjectController() {
     clearLocalDrafts();
     await useGlobalInitConfig().applyNewProjectDefaults();
     pendingRestoreProject.value = null;
+    projectListRevision.value += 1;
+    void refreshRecentProjects();
     ElMessage.success("已创建新项目工作区");
+    const targetRouter = router ?? installedRouter;
+    if (targetRouter) {
+      await targetRouter.push("/text-input");
+    }
     return true;
   }
 
@@ -536,10 +644,48 @@ export function useProjectController() {
       if (!response) {
         return false;
       }
-      ElMessage.success("项目已打开");
+      projectListRevision.value += 1;
       void refreshRecentProjects();
+      ElMessage.success("项目已打开");
+
       const targetRouter = options.router ?? installedRouter;
-      if (pendingRestoreProject.value && targetRouter) {
+      if (!workspaceHooks) {
+        // 同步探测后端已安装的编辑会话，准确区分“已生成分段工程”与“纯文本草稿工程”
+        try {
+          await editSession.discoverSession();
+        } catch {
+          // discoverSession 失败时回退到工程元数据判定
+        }
+      }
+      const discoveredStatus = editSession.sessionStatus.value;
+      const isWorkspaceReady =
+        discoveredStatus === "ready"
+          ? editSession.segments.value.length > 0 ||
+            Boolean(runtimeState.recoverableCheckpoint.value)
+          : discoveredStatus === "empty"
+            ? false
+            : hasProjectMaterializedSnapshot(response.project);
+
+      if (!isWorkspaceReady && !workspaceHooks) {
+        // 打开的是尚未生成分段的纯文本草稿 .neo：恢复起稿文本并进入文本输入页
+        const restoredText = extractRestoredInputDraftText(response.project);
+        pendingRestoreProject.value = null;
+        if (editSession.sessionStatus.value !== "empty") {
+          editSession.resetSessionState();
+        }
+        const inputDraft = useInputDraft();
+        inputDraft.resetDraft();
+        if (restoredText) {
+          inputDraft.setText(restoredText);
+        }
+        lifecycle.markDirty(false);
+        if (targetRouter) {
+          await targetRouter.push("/text-input");
+        }
+        return true;
+      }
+
+      if (!workspaceHooks && targetRouter) {
         await targetRouter.push("/workspace");
       }
       return true;
@@ -593,9 +739,18 @@ export function useProjectController() {
       if (!response) {
         return false;
       }
+      projectListRevision.value += 1;
+      void refreshRecentProjects();
       ElMessage.success("已导入旧工程");
+      if (!workspaceHooks) {
+        try {
+          await editSession.discoverSession();
+        } catch {
+          // 导入旧会话后由工作区挂载时继续补全
+        }
+      }
       const targetRouter = router ?? installedRouter;
-      if (pendingRestoreProject.value && targetRouter) {
+      if (targetRouter) {
         await targetRouter.push("/workspace");
       }
       return true;
@@ -672,7 +827,7 @@ export function useProjectController() {
     return true;
   }
 
-  async function handleCloseProject(): Promise<boolean> {
+  async function handleCloseProject(router?: Router): Promise<boolean> {
     if (!guardRenderJobInactive("关闭工程")) {
       return false;
     }
@@ -691,7 +846,83 @@ export function useProjectController() {
     resetLocalSession();
     clearLocalDrafts();
     pendingRestoreProject.value = null;
+    projectListRevision.value += 1;
+    void refreshRecentProjects();
     ElMessage.success("已关闭当前工程");
+    const targetRouter = router ?? installedRouter;
+    if (targetRouter) {
+      await targetRouter.push("/projects");
+    }
+    return true;
+  }
+
+  /**
+   * 从工作区（状态 2）显式退回文本输入（状态 1）：
+   * 原子提取工作区最新全文 → 清空当前分段会话与工作区草稿 → 将全文移交给 inputDraft 作为唯一真源 → 跳转 /text-input。
+   */
+  async function handleReturnToTextInput(router?: Router): Promise<boolean> {
+    if (projectStage.value !== "workspace") {
+      return false;
+    }
+    if (!guardRenderJobInactive("返回文本重编")) {
+      return false;
+    }
+    if (lifecycle.readOnly.value) {
+      ElMessage.warning("当前工程处于只读降级状态，无法退回重写全文，请先另存为副本");
+      return false;
+    }
+
+    const dirtyWarning = lifecycle.dirty.value
+      ? "当前项目有未保存的分段或音频修改，如需保留请先取消并保存或另存为。"
+      : "在重新保存前，磁盘上的原 .neo 文件不会被覆盖。";
+    try {
+      await ElMessageBox.confirm(
+        `将把当前工程正文合并回纯文本，并清空当前分段与已生成的音频，回到文本输入页重新编辑。${dirtyWarning}是否继续？`,
+        "返回文本重编",
+        {
+          type: "warning",
+          confirmButtonText: "确认返回重编",
+          cancelButtonText: "取消",
+          closeOnClickModal: false,
+          closeOnPressEscape: false,
+          lockScroll: false,
+        },
+      );
+    } catch {
+      return false;
+    }
+
+    // 优先提取工作区编辑器内尚未提交的最新全文，避免刚改的文字丢失
+    const editor = useWorkspaceEditor();
+    const workingSegments = editor.doc.value.working.segments;
+    const latestFullText =
+      workingSegments.length > 0
+        ? workingSegments.map((segment) => segment.text).join("")
+        : editSession.appliedText.value || useInputDraft().text.value;
+
+    try {
+      await editSession.clearSession();
+    } catch (error) {
+      ElMessage.error(error instanceof Error ? error.message : "清空当前分段会话失败，请稍后重试");
+      return false;
+    }
+
+    useWorkspaceDraftPersistence().clearAllSnapshots();
+    useParameterPanel().discardDraft();
+    editor.reset();
+    pendingRestoreProject.value = null;
+
+    const inputDraft = useInputDraft();
+    inputDraft.resetDraft();
+    if (latestFullText) {
+      inputDraft.setText(latestFullText);
+    }
+    lifecycle.markDirty(true);
+
+    const targetRouter = router ?? installedRouter;
+    if (targetRouter) {
+      await targetRouter.push("/text-input");
+    }
     return true;
   }
 
@@ -727,6 +958,9 @@ export function useProjectController() {
       const key = event.key.toLowerCase();
       if (key === "s") {
         event.preventDefault();
+        if (!hasActiveProject.value) {
+          return;
+        }
         if (event.shiftKey) {
           void handleSaveProjectAs();
         } else if (!lifecycle.readOnly.value) {
@@ -736,10 +970,19 @@ export function useProjectController() {
       }
       if (key === "o" && !event.shiftKey) {
         event.preventDefault();
+        if (hasActiveProject.value) {
+          ElMessage.info("请先关闭当前工程，再打开其他工程");
+          return;
+        }
         if (!guardRenderJobInactive("打开工程")) {
           return;
         }
         void handleOpenProject(router);
+        return;
+      }
+      if (key === "w" && !event.shiftKey && hasActiveProject.value) {
+        event.preventDefault();
+        void handleCloseProject(router);
       }
     };
 
@@ -787,7 +1030,12 @@ export function useProjectController() {
     lastError: lifecycle.lastError,
     busy,
     renderJobActive,
+    exportJobActive,
     hasBoundFile,
+    hasActiveProject,
+    projectStage,
+    hasPendingWorkspaceRestore: computed(() => pendingRestoreProject.value !== null),
+    hasHydrated: computed(() => hasHydrated.value),
     displayName,
     fileName,
     defaultProjectsDir: computed(() => defaultProjectsDir.value),
@@ -798,6 +1046,7 @@ export function useProjectController() {
     clearError: lifecycle.clearError,
     markDirty: lifecycle.markDirty,
     hydrateState,
+    ensureHydrated,
     loadLibraryConfig,
     saveLibraryConfig,
     refreshRecentProjects,
@@ -814,6 +1063,7 @@ export function useProjectController() {
     renameBlocked,
     projectListRevision,
     handleCloseProject,
+    handleReturnToTextInput,
     installAppBindings,
   };
 }

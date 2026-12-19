@@ -1,32 +1,20 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, watch } from "vue";
 import { ElMessage } from "element-plus";
 
 import { useEditSession } from "@/composables/useEditSession";
-import { useInputDraft } from "@/composables/useInputDraft";
-import { useParameterPanel } from "@/composables/useParameterPanel";
 import { useProjectCapability } from "@/composables/useProjectLifecycle";
 import { useRuntimeState } from "@/composables/useRuntimeState";
 import { useWorkspaceEditor } from "@/composables/useWorkspaceEditor";
 import { registerWorkspaceExitHandlers } from "@/composables/useWorkspaceExitBridge";
 import { useWorkspaceProcessing } from "@/composables/useWorkspaceProcessing";
-import EndSessionDialog from "./EndSessionDialog.vue";
 import WorkspaceCompositionSandbox from "./WorkspaceCompositionSandbox.vue";
 import WorkspaceListEditor from "./WorkspaceListEditor.vue";
 import type { WorkspaceEditorLayoutMode } from "./workspace-editor/layoutTypes";
-import {
-  buildSessionHeadText,
-  resolveEndSessionChoiceResult,
-  resolveEndSessionGuard,
-  type EndSessionChoice,
-  type EndSessionGuard,
-} from "./sessionHandoff";
 
 const editSession = useEditSession();
-const inputDraft = useInputDraft();
 const editor = useWorkspaceEditor();
 const runtimeState = useRuntimeState();
-const parameterPanel = useParameterPanel();
 const projectCapability = useProjectCapability();
 const workspaceProcessing = useWorkspaceProcessing();
 
@@ -42,9 +30,6 @@ const layoutMode = computed(() =>
   isGenerating.value ? "list" : editor.layoutMode.value,
 );
 const isAutoPlayEnabled = computed(() => editor.autoPlayEnabled.value);
-const endSessionDialogVisible = ref(false);
-const endSessionDialogMode = ref<EndSessionGuard>("confirm_plain");
-const isEndingSession = computed(() => editor.txState.value === "ending_session");
 
 const isBusyOrLocked = computed(
   () =>
@@ -155,7 +140,6 @@ function handleGlobalUndoRedoKeydown(event: KeyboardEvent) {
   }
   if (key === "a" && !event.shiftKey && !event.altKey) {
     if (
-      endSessionDialogVisible.value ||
       editor.isEditingText.value ||
       isActiveTextEditingElement() ||
       editor.segments.value.length === 0
@@ -180,60 +164,6 @@ function handleGlobalUndoRedoKeydown(event: KeyboardEvent) {
 
 function switchLayoutMode(nextMode: WorkspaceEditorLayoutMode) {
   editor.switchLayoutMode(nextMode);
-}
-
-function requestEndSession() {
-  endSessionDialogMode.value = resolveEndSessionGuard({
-    hasPendingTextChanges: editor.hasPendingTextChanges.value,
-    hasPendingRerender: editor.pendingRenderCount.value > 0,
-    hasDirtyParameterDraft:
-      editor.hasPendingParamChanges.value ||
-      editor.hasPendingEdgeChanges.value ||
-      editor.hasPendingDefaultChanges.value,
-    hasPendingReorderDraft: editor.orderDirty.value,
-  });
-  endSessionDialogVisible.value = true;
-}
-
-async function finalizeEndSession(choice: EndSessionChoice) {
-  const previewResult = resolveEndSessionChoiceResult({
-    choice,
-    workingText: editor.segments.value.map((s) => s.text).join("\n"),
-    appliedText: buildSessionHeadText(editSession.segments.value),
-  });
-  if (!previewResult.shouldEndSession) {
-    endSessionDialogVisible.value = false;
-    return;
-  }
-
-  const ok = await editor.finalizeEndSession({
-    applyBeforeEnd: Boolean(previewResult.shouldApplyUpdatesBeforeEndSession),
-    buildHandoffText: () => {
-      const latest = resolveEndSessionChoiceResult({
-        choice,
-        workingText: editor.segments.value.map((s) => s.text).join("\n"),
-        appliedText:
-          editor.segments.value.map((s) => s.text).join("\n") ||
-          buildSessionHeadText(editSession.segments.value),
-      });
-      return latest.nextInputText ?? "";
-    },
-    onEnded: (handoffText) => {
-      editSession.resetSessionState();
-      parameterPanel.discardDraft();
-      if (previewResult.nextInputSource === "applied_text" && handoffText) {
-        inputDraft.backfillFromAppliedText(handoffText);
-      } else if (previewResult.nextInputSource === "input_handoff" && handoffText) {
-        inputDraft.handoffFromWorkspace(handoffText);
-      } else if (handoffText) {
-        inputDraft.setText(handoffText);
-      }
-      endSessionDialogVisible.value = false;
-    },
-  });
-  if (!ok && editor.lastError.value) {
-    ElMessage.error(editor.lastError.value);
-  }
 }
 
 let unregisterExitBridge: (() => void) | null = null;
@@ -333,27 +263,11 @@ onBeforeUnmount(() => {
         >
           自动播放
         </button>
-
-        <button
-          type="button"
-          class="rounded border border-destructive/30 px-2.5 py-1 text-xs font-medium text-destructive transition-colors hover:bg-destructive/10 disabled:opacity-50"
-          :disabled="isEndingSession"
-          @click="requestEndSession"
-        >
-          结束工作区
-        </button>
       </div>
     </header>
 
     <!-- 主编辑视图：纯 Vue List 引擎 / 组合视图沙箱 -->
     <WorkspaceListEditor v-if="layoutMode === 'list'" />
     <WorkspaceCompositionSandbox v-else />
-
-    <EndSessionDialog
-      v-model:visible="endSessionDialogVisible"
-      :mode="endSessionDialogMode"
-      :loading="isEndingSession"
-      @choose="finalizeEndSession"
-    />
   </section>
 </template>

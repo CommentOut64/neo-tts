@@ -450,18 +450,24 @@ describe("projectController & projectFileDialog", () => {
 
     expect(navbarSource).toContain("ProjectDocumentPill");
     expect(navbarSource).toContain("ProjectSaveSplitButton");
+    expect(navbarSource).toContain("关闭当前项目并返回项目页");
+    expect(navbarSource).toContain("返回文本重编");
     expect(workspaceSource).not.toContain("ProjectToolbar");
     expect(workspaceSource).not.toContain("pt-16");
     expect(workspaceSource).toContain("py-6");
     expect(pillSource).toContain("controller.displayName.value");
-    expect(pillSource).toContain("item.name");
-    expect(pillSource).toContain("switchBlockedByRender");
+    expect(pillSource).toContain("actionBlockedByJob");
+    expect(pillSource).toContain("返回文本重编...");
+    expect(pillSource).toContain("关闭当前工程");
+    expect(pillSource).not.toContain("新建工程");
     expect(pillSource).toContain('icon="uil:edit"');
     expect(pillSource).toContain(">F2</kbd>");
     expect(splitButtonSource).toContain("<el-button");
     expect(splitButtonSource).not.toContain("<el-dropdown");
     expect(splitButtonSource).not.toContain("<Icon");
     expect(homeSource).toContain("{{ item.name }}");
+    expect(homeSource).toContain("controller.handleNewProject(router)");
+    expect(homeSource).toContain("deleteProjectFile");
     expect(homeSource).toContain("controller.renderJobActive.value");
   });
 
@@ -541,5 +547,173 @@ describe("projectController & projectFileDialog", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("三态跃迁：新建进入 draft 并跳转 /text-input，关闭回到 none 并跳转 /projects 且清空输入草稿", async () => {
+    projectsApiMock.createProject.mockResolvedValueOnce(
+      makeActionResponse({
+        project_id: "p-new",
+        workspace_id: "w-new",
+        target_path: null,
+        dirty: false,
+      }),
+    );
+    projectsApiMock.closeProject.mockResolvedValueOnce(
+      makeActionResponse({
+        project_id: null,
+        workspace_id: null,
+        target_path: null,
+        dirty: false,
+      }),
+    );
+
+    const { useProjectController, resetProjectControllerForTests } = await import(
+      "../src/composables/useProjectController"
+    );
+    const { useInputDraft } = await import("../src/composables/useInputDraft");
+    resetProjectControllerForTests();
+    const controller = useProjectController();
+    const inputDraft = useInputDraft();
+    const push = vi.fn().mockResolvedValue(undefined);
+
+    expect(controller.projectStage.value).toBe("none");
+
+    const created = await controller.handleNewProject({ push } as any);
+    expect(created).toBe(true);
+    expect(controller.projectStage.value).toBe("draft");
+    expect(push).toHaveBeenCalledWith("/text-input");
+
+    inputDraft.setText("草稿正文");
+    const closed = await controller.handleCloseProject({ push } as any);
+    expect(closed).toBe(true);
+    expect(controller.projectStage.value).toBe("none");
+    expect(inputDraft.text.value).toBe("");
+    expect(push).toHaveBeenLastCalledWith("/projects");
+  });
+
+  it("返回文本重编：原子提取最新全文、清空当前分段会话并切回 draft 跳转到 /text-input", async () => {
+    const { useProjectController, resetProjectControllerForTests } = await import(
+      "../src/composables/useProjectController"
+    );
+    const { useEditSession } = await import("../src/composables/useEditSession");
+    const { useWorkspaceEditor } = await import("../src/composables/useWorkspaceEditor");
+    const { useInputDraft } = await import("../src/composables/useInputDraft");
+    resetProjectControllerForTests();
+
+    const controller = useProjectController();
+    const editSession = useEditSession();
+    const editor = useWorkspaceEditor();
+    const inputDraft = useInputDraft();
+    const push = vi.fn().mockResolvedValue(undefined);
+
+    projectsApiMock.openProject.mockResolvedValueOnce(
+      makeActionResponse({
+        project_id: "p-ws",
+        workspace_id: "w-ws",
+        target_path: "F:/projects/demo.neo",
+        project: { project_id: "p-ws", head_snapshot_id: "snap-1" },
+      }),
+    );
+    await controller.openProjectByPath("F:/projects/demo.neo");
+    editSession.sessionStatus.value = "ready";
+    editor.doc.value = {
+      ...editor.doc.value,
+      working: {
+        ...editor.doc.value.working,
+        segments: [
+          { uid: "u1", serverId: "s1", text: "第一句。" } as any,
+          { uid: "u2", serverId: "s2", text: "修改后的第二句！" } as any,
+        ],
+      },
+    };
+    expect(controller.projectStage.value).toBe("workspace");
+
+    elementPlusMock.confirm.mockResolvedValueOnce("confirm");
+    editSessionApiMock.deleteSession.mockResolvedValueOnce(undefined);
+
+    const returned = await controller.handleReturnToTextInput({ push } as any);
+    expect(returned).toBe(true);
+    expect(editSessionApiMock.deleteSession).toHaveBeenCalledOnce();
+    expect(editSession.sessionStatus.value).toBe("empty");
+    expect(controller.projectStage.value).toBe("draft");
+    expect(controller.dirty.value).toBe(true);
+    expect(inputDraft.text.value).toBe("第一句。修改后的第二句！");
+    expect(push).toHaveBeenLastCalledWith("/text-input");
+  });
+
+  it("起稿态保存不伪造空 head 快照，重新打开草稿工程智能恢复文本并跳转 /text-input", async () => {
+    const { useProjectController, resetProjectControllerForTests } = await import(
+      "../src/composables/useProjectController"
+    );
+    const { useEditSession } = await import("../src/composables/useEditSession");
+    const { useInputDraft } = await import("../src/composables/useInputDraft");
+    resetProjectControllerForTests();
+
+    const controller = useProjectController();
+    const editSession = useEditSession();
+    const inputDraft = useInputDraft();
+    const push = vi.fn().mockResolvedValue(undefined);
+
+    projectsApiMock.createProject.mockResolvedValueOnce(
+      makeActionResponse({
+        project_id: "p-draft",
+        workspace_id: "w-draft",
+        target_path: null,
+        dirty: false,
+      }),
+    );
+    await controller.handleNewProject({ push } as any);
+    inputDraft.setText("退回文本输入页保存的草稿正文");
+
+    dialogMock.chooseNeoProjectSavePath.mockResolvedValueOnce("F:/projects/draft.neo");
+    projectsApiMock.saveProject.mockResolvedValueOnce(
+      makeActionResponse({
+        project_id: "p-draft",
+        workspace_id: "w-draft",
+        target_path: "F:/projects/draft.neo",
+        save_revision: 1,
+        dirty: false,
+      }),
+    );
+    const saved = await controller.handleSaveProject();
+    expect(saved).toBe(true);
+    const savedPayload = projectsApiMock.saveProject.mock.calls.at(-1)?.[0] as Record<string, any>;
+    expect(savedPayload.project.head_snapshot_id).toBeNull();
+    expect(savedPayload.snapshots).toEqual([]);
+    expect(savedPayload.project.draft_payload.inputDraft.text).toBe("退回文本输入页保存的草稿正文");
+
+    // 模拟重开该草稿工程（即便兼容旧版带 0 段 head_snapshot_id，只要后端判定 session_status=empty 即回 /text-input）
+    editSession.resetSessionState();
+    editSessionApiMock.getEditorState.mockResolvedValueOnce({
+      state_revision: 2,
+      project_id: "p-draft",
+      workspace_id: "w-draft",
+      session_status: "empty",
+      snapshot: null,
+    });
+    projectsApiMock.openProject.mockResolvedValueOnce(
+      makeActionResponse({
+        project_id: "p-draft",
+        workspace_id: "w-draft",
+        target_path: "F:/projects/draft.neo",
+        dirty: false,
+        project: {
+          project_id: "p-draft",
+          head_snapshot_id: "p-draft-head-0",
+          head_revision: 0,
+          draft_payload: savedPayload.project.draft_payload,
+        },
+      }),
+    );
+    inputDraft.resetDraft();
+
+    const reopened = await controller.openProjectByPath("F:/projects/draft.neo", {
+      router: { push } as any,
+    });
+    expect(reopened).toBe(true);
+    expect(push).toHaveBeenLastCalledWith("/text-input");
+    expect(inputDraft.text.value).toBe("退回文本输入页保存的草稿正文");
+    expect(controller.projectStage.value).toBe("draft");
+    expect(controller.dirty.value).toBe(false);
   });
 });

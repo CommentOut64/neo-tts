@@ -212,6 +212,22 @@ export function useInputDraft() {
     persistDraftState()
   }
 
+  /**
+   * 彻底重置当前输入草稿与持久化状态，用于关闭/切换/新建项目或清空起稿内容。
+   */
+  function resetDraft() {
+    text.value = ''
+    draftRevision.value = 0
+    lastSentToSessionRevision.value = null
+    source.value = 'manual'
+    lastSessionInitialText.value = null
+    textLanguage.value = 'auto'
+    pendingRebuildHandoff.value = false
+    if (hasBrowserStorage()) {
+      window.localStorage.removeItem(STORAGE_KEY)
+    }
+  }
+
   return {
     text,
     textLanguage,
@@ -231,5 +247,6 @@ export function useInputDraft() {
     restoreLastSessionInitialText,
     setText,
     setTextLanguage,
+    resetDraft,
   }
 }

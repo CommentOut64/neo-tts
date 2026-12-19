@@ -66,7 +66,7 @@ export function createMainWindow(): BrowserWindow {
 	});
 	mainWindow.webContents.on("will-navigate", (event, targetUrl) => {
 		const currentUrl = mainWindow.webContents.getURL();
-		if (currentUrl.length === 0 || !isHttpUrl(targetUrl)) {
+		if (currentUrl.length === 0 || !isHttpUrl(currentUrl) || !isHttpUrl(targetUrl)) {
 			return;
 		}
 		try {

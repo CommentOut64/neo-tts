@@ -968,3 +968,48 @@ def test_open_project_fallback_joins_multi_segments_without_newlines_when_source
     assert restored is not None
     assert restored.initialize_request is not None
     assert restored.initialize_request.raw_text == "第一句。第二句。"
+
+
+def test_open_empty_draft_project_does_not_fabricate_ready_session(tmp_path):
+    """纯文本起稿态保存（含无快照或旧版 0 段空 head 快照）重开后应保持空会话，不伪造 ready 工作区。"""
+    empty_head_payload = {
+        "project": {
+            "project_id": "p-empty-draft",
+            "head_snapshot_id": "p-empty-draft-head-0",
+            "head_revision": 0,
+            "draft_payload": {
+                "schemaVersion": 2,
+                "documentId": "p-empty-draft",
+                "baseSnapshotId": "p-empty-draft-head-0",
+                "inputDraft": {"text": "尚未生成的纯文本草稿", "draftRevision": 1, "source": "manual"},
+            },
+        },
+        "snapshots": [
+            {
+                "snapshot_id": "p-empty-draft-head-0",
+                "kind": "head",
+                "revision": 0,
+                "config": {},
+                "segments": [],
+                "edges": [],
+                "groups": [],
+            }
+        ],
+        "assets": [],
+        "references": [],
+        "asset_refs": [],
+        "blobs": [],
+    }
+    neo_path = tmp_path / "draft-empty.neo"
+    ProjectStore(neo_path).save(empty_head_payload)
+
+    target_repo = EditSessionRepository(
+        project_root=tmp_path / "target",
+        db_file=tmp_path / "target" / "edit.db",
+    )
+    target_repo.initialize_schema()
+    service = ProjectSessionService(user_data_root=tmp_path / "target", edit_session_repository=target_repo)
+
+    opened = service.open_project(neo_path)
+    assert target_repo.get_active_session() is None
+    assert opened["project"]["draft_payload"]["inputDraft"]["text"] == "尚未生成的纯文本草稿"

@@ -796,7 +796,7 @@ $frontendDistRoot = Join-Path $frontendRoot "dist"
 $desktopDistRoot = Join-Path $desktopRoot "dist"
 $desktopSourceRoot = Join-Path $desktopRoot "src"
 
-foreach ($requiredPath in @($frontendRoot, $stageRuntimeScript, $buildBootstrapScript, $buildLayeredReleaseScript, $desktopPackageJsonPath, $profilePath, $portableFlavorPath, $installedFlavorPath, $tutorialSourcePath)) {
+foreach ($requiredPath in @($frontendRoot, $stageRuntimeScript, $buildBootstrapScript, $buildLayeredReleaseScript, $desktopPackageJsonPath, $profilePath, $portableFlavorPath, $installedFlavorPath)) {
     if (-not (Test-Path -LiteralPath $requiredPath)) {
         throw "Build prerequisite missing: $requiredPath"
     }
@@ -1010,9 +1010,8 @@ foreach ($requiredPath in @($winUnpackedBootstrapExe, $winUnpackedShellExe, $win
     }
 }
 
-Copy-Item -LiteralPath $tutorialSourcePath -Destination $tutorialTargetPath -Force
-if (-not (Test-Path -LiteralPath $tutorialTargetPath)) {
-    throw "Integrated package validation failed after tutorial copy: missing $tutorialTargetPath"
+if (Test-Path -LiteralPath $tutorialSourcePath) {
+    Copy-Item -LiteralPath $tutorialSourcePath -Destination $tutorialTargetPath -Force
 }
 
 if ($BuildUpdatePackages) {
@@ -1076,8 +1075,7 @@ if ($Distribution -eq "portable") {
                 (Join-Path $portableRootPath "portable.flag"),
                 (Join-Path $portableRootPath "$portableStateRootName\current.json"),
                 (Join-Path $portableRootPath "$portablePackagesRootName\shell\$releaseId\NeoTTSApp.exe"),
-                (Join-Path $portableRootPath "$portablePackagesRootName\app-core\$releaseId\backend"),
-                (Join-Path $portableRootPath "使用教程.txt")
+                (Join-Path $portableRootPath "$portablePackagesRootName\app-core\$releaseId\backend")
             )) {
             if (-not (Test-Path -LiteralPath $requiredPath)) {
                 throw "Portable package validation failed: missing $requiredPath"
@@ -1099,7 +1097,7 @@ if ($Distribution -eq "portable") {
         if (-not (Test-Path -LiteralPath $portableZipPath)) {
             throw "Missing required artifact: portable zip ($portableZipPath)"
         }
-        foreach ($requiredPath in @($winUnpackedBootstrapExe, $winUnpackedShellExe, $winUnpackedUpdateAgentExe, $tutorialTargetPath, $portableZipPath)) {
+        foreach ($requiredPath in @($winUnpackedBootstrapExe, $winUnpackedShellExe, $winUnpackedUpdateAgentExe, $portableZipPath)) {
             if (-not (Test-Path -LiteralPath $requiredPath)) {
                 throw "Portable package validation failed: missing $requiredPath"
             }

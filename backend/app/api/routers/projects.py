@@ -553,6 +553,22 @@ def list_recent_projects(
         return _raise_project_error(exc, request)
 
 
+@router.delete("/file")
+def delete_project_file(
+    request: Request,
+    body: dict[str, Any] | None = Body(default=None),
+):
+    library = _library(request)
+    try:
+        payload = body if isinstance(body, dict) else {}
+        return library.delete_project_file(
+            payload.get("path"),
+            active_target_path=_active_target_path(request),
+        )
+    except Exception as exc:
+        return _raise_project_error(exc, request)
+
+
 @router.delete("/recent/all")
 def clear_recent_projects(request: Request):
     library = _library(request)

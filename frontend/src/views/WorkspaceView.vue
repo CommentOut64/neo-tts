@@ -73,6 +73,7 @@ const {
   source,
   consumeRebuildHandoff,
   setText,
+  resetDraft,
 } = useInputDraft()
 const {
   currentRenderJob,
@@ -419,7 +420,7 @@ function clearLocalProjectDrafts() {
   workspaceDraftPersistence.clearAllSnapshots()
   parameterPanel.discardDraft()
   editor.reset()
-  setText("")
+  resetDraft()
   if (!alreadySuppressed) {
     void nextTick(() => { suppressRebuildPrompt.value = false })
   }

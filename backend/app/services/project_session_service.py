@@ -3691,14 +3691,25 @@ class ProjectSessionService:
         # from the restored head snapshot; edit/render endpoints require this
         # context and otherwise report a misleading "active session not found".
         head_snapshot = next((item for item in converted if item.snapshot_id == head_id), converted[-1])
+        # A paused head contains only completed segments; its working root owns
+        # the full input needed by resume and subsequent draft comparisons.
+        source_snapshot = next((item for item in converted if item.snapshot_id == project.get("checkpoint_working_id")), head_snapshot)
+        # 既无分段也无时间线/块/合成资产时（如起稿态保存或旧版 0 段空壳快照），保持空会话让前端进入文本输入页
+        has_materialized_content = bool(
+            head_snapshot.segments
+            or source_snapshot.segments
+            or head_snapshot.timeline_manifest_id
+            or head_snapshot.block_ids
+            or head_snapshot.composition_manifest_id
+        )
+        if not has_materialized_content:
+            repository.clear()
+            return
         binding_id = head_snapshot.default_voice_binding_id
         binding = next(
             (item for item in head_snapshot.voice_bindings if item.voice_binding_id == binding_id),
             head_snapshot.voice_bindings[0] if head_snapshot.voice_bindings else None,
         )
-        # A paused head contains only completed segments; its working root owns
-        # the full input needed by resume and subsequent draft comparisons.
-        source_snapshot = next((item for item in converted if item.snapshot_id == project.get("checkpoint_working_id")), head_snapshot)
         raw_text, text_language = self._resolve_restored_initialize_source(project, source_snapshot)
         initialize_request = InitializeEditSessionRequest(
             raw_text=raw_text,

@@ -810,12 +810,15 @@ class ModelCatalogService:
         gpt: Path,
         sovits: Path,
         capabilities: tuple[str, ...],
+        *,
+        skip_static_validate: bool = False,
     ) -> ModelRecord:
         if not gpt.is_file() or not sovits.is_file():
             raise FileNotFoundError("Both GPT and SoVITS checkpoint files are required.")
         if gpt.suffix.lower() != ".ckpt" or sovits.suffix.lower() != ".pth":
             raise ValueError("GPT must use .ckpt and SoVITS must use .pth.")
-        capabilities = tuple(sorted(set(capabilities) | set(self._static_validate(gpt, sovits))))
+        validated_caps = () if skip_static_validate else self._static_validate(gpt, sovits)
+        capabilities = tuple(sorted(set(capabilities) | set(validated_caps)))
         gpt_hash, sovits_hash = _sha256(gpt), _sha256(sovits)
         revision = f"{gpt_hash}:{sovits_hash}"
         now = _now()
@@ -900,6 +903,9 @@ class ModelCatalogService:
                     self._resolve_path(voice["gpt_path"]),
                     self._resolve_path(voice["sovits_path"]),
                     (),
+                    # 随包内置模型在首次启动 lifespan 中跳过同步 torch.load 反序列化，
+                    # 避免冷启动阻塞 15s+；实际加载与校验交由后台预热/推理阶段完成。
+                    skip_static_validate=True,
                 )
                 self.create_preset(
                     model_id,
