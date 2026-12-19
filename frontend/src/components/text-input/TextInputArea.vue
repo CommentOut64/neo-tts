@@ -1,17 +1,27 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { Delete, RefreshLeft, Upload } from '@element-plus/icons-vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { useEditSession } from '@/composables/useEditSession'
+import { Delete, Upload } from '@element-plus/icons-vue'
 import { useInputDraft } from '@/composables/useInputDraft'
-import { runClearInputDraftFlow } from './clearInputDraftFlow'
+import { useProjectController } from '@/composables/useProjectController'
 import FileImportZone from './FileImportZone.vue'
 
 const draft = useInputDraft()
-const editSession = useEditSession()
+const projectController = useProjectController()
 
 const importDialogVisible = ref(false)
 const fileImportZoneRef = ref<InstanceType<typeof FileImportZone> | null>(null)
+
+function syncDraftDirtyState() {
+  if (projectController.readOnly.value || !projectController.hasActiveProject.value) {
+    return
+  }
+  // 尚未绑定磁盘文件的空起稿清空后恢复为干净态，避免关闭空项目弹出保存确认
+  if (!projectController.hasBoundFile.value && draft.isEmpty.value) {
+    projectController.markDirty(false)
+    return
+  }
+  projectController.markDirty(true)
+}
 
 function openImportDialog() {
   importDialogVisible.value = true
@@ -19,6 +29,7 @@ function openImportDialog() {
 
 function handleImported() {
   importDialogVisible.value = false
+  syncDraftDirtyState()
 }
 
 function handleImportDialogClose() {
@@ -36,47 +47,16 @@ watch(importDialogVisible, (visible) => {
   }
 })
 
-async function handleClear() {
+function handleClear() {
   if (draft.isEmpty.value) return
-
-  try {
-    await runClearInputDraftFlow({
-      confirmClearDraft: async () => {
-        await ElMessageBox.confirm(
-          '这会同时清空输入框和当前会话，请先导出音频后再清空',
-          '清空输入与会话',
-          {
-            confirmButtonText: '确认清空',
-            cancelButtonText: '取消',
-            type: 'warning',
-            closeOnClickModal: false,
-            closeOnPressEscape: false,
-            lockScroll: false,
-          },
-        )
-      },
-      executeClear: async () => {
-        await editSession.endSession({
-          nextInputText: '',
-          nextInputSource: 'manual',
-        })
-      },
-    })
-  } catch (error) {
-    const message = error instanceof Error ? error.message : '清理失败，请稍后重试'
-    ElMessage.error(message)
-  }
-}
-
-function handleRestoreInitialText() {
-  if (!draft.restoreLastSessionInitialText()) {
-    return
-  }
-  ElMessage.success('已恢复最初版本')
+  // 起稿态以输入框为唯一真源，清空仅清草稿文本，不触发任何后端会话销毁
+  draft.resetDraft()
+  syncDraftDirtyState()
 }
 
 function handleInput(val: string) {
   draft.setText(val)
+  syncDraftDirtyState()
 }
 </script>
 
@@ -92,15 +72,6 @@ function handleInput(val: string) {
           @click="openImportDialog"
         >
           导入文件
-        </el-button>
-        <el-button
-          v-if="draft.lastSessionInitialText.value"
-          text
-          size="small"
-          :icon="RefreshLeft"
-          @click="handleRestoreInitialText"
-        >
-          恢复最初版本
         </el-button>
         <el-button 
           type="danger" text size="small" :icon="Delete" 
@@ -120,9 +91,6 @@ function handleInput(val: string) {
       @update:model-value="handleInput"
     />
     <div class="mt-2 flex items-center justify-between gap-3 shrink-0 text-xs text-muted-fg">
-      <span v-if="draft.lastSessionInitialText.value">
-        可随时恢复到本次会话开始时的文字。
-      </span>
       <span class="ml-auto">{{ draft.text.value.length }} 字</span>
     </div>
 
