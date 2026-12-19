@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onActivated, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import { Icon } from "@iconify/vue";
 
 import {
   clearMissingRecentProjects,
+  deleteProjectFile,
   discoverProjects,
   getRecentProjects,
   pinRecentProject,
@@ -28,7 +29,7 @@ import {
 } from "@/platform/fileSelection";
 import type { ProjectListItem } from "@/types/projects";
 
-type RowCommand = "open" | "pin" | "copy-path" | "remove-recent";
+type RowCommand = "open" | "pin" | "copy-path" | "remove-recent" | "delete-file";
 
 const router = useRouter();
 const appSettings = useAppSettings();
@@ -169,6 +170,62 @@ async function handleRemoveRecent(item: ProjectListItem) {
   }
 }
 
+function normalizePathForCompare(rawPath: string): string {
+  return rawPath.trim().replace(/\\/g, "/").toLowerCase();
+}
+
+function canShowRemoveRecent(item: ProjectListItem): boolean {
+  if (item.health === "missing") {
+    return true;
+  }
+  if (item.source === "recent") {
+    return true;
+  }
+  // 位于扫描目录中的工程在「全部」视图下只隐藏历史记录仍会被磁盘扫描带回，仅在「最近打开」Tab 展示移除历史
+  return item.source === "both" && activeTab.value === "recent";
+}
+
+async function handleDeleteProject(item: ProjectListItem) {
+  if (controller.busy.value || controller.renderJobActive.value) {
+    if (controller.renderJobActive.value) {
+      ElMessage.warning("后台渲染任务进行中，请先暂停或取消后再删除工程");
+    }
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(
+      `确定将工程「${item.name}」对应的本地 .neo 文件移入回收站并从列表中移除吗？\n${item.path}`,
+      "删除工程",
+      {
+        type: "warning",
+        confirmButtonText: "移入回收站",
+        cancelButtonText: "取消",
+        closeOnClickModal: false,
+        closeOnPressEscape: false,
+        lockScroll: false,
+      },
+    );
+  } catch {
+    return;
+  }
+
+  try {
+    const result = await deleteProjectFile(item.path);
+    const targetKey = normalizePathForCompare(item.path);
+    recentItems.value = recentItems.value.filter(
+      (entry) => normalizePathForCompare(entry.path) !== targetKey,
+    );
+    discoveredItems.value = discoveredItems.value.filter(
+      (entry) => normalizePathForCompare(entry.path) !== targetKey,
+    );
+    ElMessage.success(result.recycled ? "已将工程移入回收站" : "已删除工程文件");
+    await loadProjects(false);
+    void controller.refreshRecentProjects();
+  } catch (error) {
+    presentError(error, { operation: "删除工程", surface: "toast" });
+  }
+}
+
 async function handleClearMissing() {
   try {
     const result = await clearMissingRecentProjects();
@@ -206,6 +263,9 @@ function handleRowCommand(command: RowCommand, item: ProjectListItem) {
       return;
     case "remove-recent":
       void handleRemoveRecent(item);
+      return;
+    case "delete-file":
+      void handleDeleteProject(item);
       return;
   }
 }
@@ -314,8 +374,10 @@ function formatTimeSummary(item: ProjectListItem): string {
       <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
         <button
           type="button"
-          class="group flex items-center justify-between gap-4 rounded-card border border-border bg-card p-4 text-left shadow-card transition-all duration-150 hover:border-cta/50 hover:shadow-card-hover focus-visible:outline-none animate-fall"
-          @click="router.push('/text-input')"
+          class="group flex items-center justify-between gap-4 rounded-card border border-border bg-card p-4 text-left shadow-card transition-all duration-150 hover:border-cta/50 hover:shadow-card-hover focus-visible:outline-none animate-fall disabled:opacity-50 disabled:cursor-not-allowed"
+          :disabled="controller.busy.value || controller.renderJobActive.value"
+          :title="controller.renderJobActive.value ? '渲染任务进行中，请先暂停或取消' : undefined"
+          @click="controller.handleNewProject(router)"
         >
           <div class="flex items-center gap-3.5 min-w-0">
             <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-btn bg-cta/10 text-cta">
@@ -633,11 +695,19 @@ function formatTimeSummary(item: ProjectListItem): string {
                     复制路径
                   </el-dropdown-item>
                   <el-dropdown-item
-                    v-if="item.source === 'recent' || item.source === 'both'"
+                    v-if="canShowRemoveRecent(item)"
                     divided
                     command="remove-recent"
                   >
-                    <span class="text-destructive/85">从最近列表移除</span>
+                    <span class="text-muted-fg">从最近列表移除</span>
+                  </el-dropdown-item>
+                  <el-dropdown-item
+                    v-if="item.exists && item.health !== 'missing'"
+                    :divided="!canShowRemoveRecent(item)"
+                    command="delete-file"
+                    :disabled="controller.busy.value || controller.renderJobActive.value"
+                  >
+                    <span class="text-destructive/85">删除工程（移入回收站）</span>
                   </el-dropdown-item>
                 </el-dropdown-menu>
               </template>

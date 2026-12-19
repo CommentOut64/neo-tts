@@ -1,5 +1,6 @@
 import axios from "./http";
 import type {
+  DeleteProjectFileResponse,
   DiscoverProjectsResponse,
   PinRecentResponse,
   ProjectActionResponse,
@@ -158,6 +159,13 @@ export async function getRecentProjects(options?: {
 
 export async function removeRecentProject(path: string): Promise<RemoveRecentResponse> {
   const { data } = await axios.delete<RemoveRecentResponse>("/v1/projects/recent", {
+    data: { path },
+  });
+  return data;
+}
+
+export async function deleteProjectFile(path: string): Promise<DeleteProjectFileResponse> {
+  const { data } = await axios.delete<DeleteProjectFileResponse>("/v1/projects/file", {
     data: { path },
   });
   return data;

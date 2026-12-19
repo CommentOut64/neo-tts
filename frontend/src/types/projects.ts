@@ -112,6 +112,14 @@ export interface RemoveRecentResponse {
   removed_count: number;
 }
 
+export interface DeleteProjectFileResponse {
+  ok: boolean;
+  path: string;
+  deleted: boolean;
+  recycled: boolean;
+  removed_from_recent: boolean;
+}
+
 export interface PinRecentResponse {
   ok: boolean;
   path: string;
