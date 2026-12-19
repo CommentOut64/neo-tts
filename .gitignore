@@ -18,6 +18,7 @@ frontend/node_modules/.vite/
 *.zip
 *.wav
 logs/
+promo-v2/
 /onnx
 /pretrained_models
 /onnx_export/
@@ -45,4 +46,9 @@ desktop/node_modules/
 /llmdoc/
 legacy/
 config/voices.json
-
+AGENTS.md
+/.agents
+/.trellis
+/desktop/packaging/resources/open_jtalk_dic_utf_8-1.11.tar.gz
+/desktop/packaging/update-service.json
+skills-lock.json
