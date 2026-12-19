@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -23,7 +24,11 @@ const (
 type StageReleaseRequest struct {
 	SessionID              string
 	ReleaseID              string
+	TargetReleaseID        string
+	UpdateKind             string
 	ManifestSHA256         string
+	Requirements           map[string][]string
+	OfflineArchivePath     string
 	NotesURL               string
 	EstimatedDownloadBytes int64
 	TargetPackages         []string
@@ -103,7 +108,7 @@ func NewUpdateManager(options UpdateManagerOptions) *UpdateManager {
 }
 
 func (manager *UpdateManager) StageRelease(ctx context.Context, request StageReleaseRequest) (StageSessionState, error) {
-	if strings.TrimSpace(request.ReleaseID) == "" {
+	if !isSafePathSegment(request.ReleaseID) {
 		return StageSessionState{}, NewBootstrapError(ErrCodeStageFailed, "release id is required", nil, nil)
 	}
 	if strings.TrimSpace(request.ManifestSHA256) == "" {
@@ -114,11 +119,6 @@ func (manager *UpdateManager) StageRelease(ctx context.Context, request StageRel
 	}
 
 	now := manager.now().UTC()
-	session, err := manager.loadOrInitializeSession(request, now)
-	if err != nil {
-		return StageSessionState{}, err
-	}
-
 	lock, acquired, err := TryAcquireUpdateLock(manager.rootDir, UpdateLockMetadata{
 		OwnerPID:   os.Getpid(),
 		SessionID:  request.SessionID,
@@ -126,16 +126,21 @@ func (manager *UpdateManager) StageRelease(ctx context.Context, request StageRel
 		AcquiredAt: now,
 	})
 	if err != nil {
-		return session, err
+		return StageSessionState{}, err
 	}
 	if !acquired {
-		return session, NewBootstrapError(ErrCodePermissionDenied, "update lock is already held by another process", map[string]any{"releaseId": request.ReleaseID}, nil)
+		return StageSessionState{}, NewBootstrapError(ErrCodePermissionDenied, "update lock is already held by another process", map[string]any{"releaseId": request.ReleaseID}, nil)
 	}
 	defer func() {
 		if lock != nil {
 			_ = lock.Close()
 		}
 	}()
+
+	session, priorCompleted, err := manager.loadOrInitializeSession(request, now)
+	if err != nil {
+		return StageSessionState{}, err
+	}
 
 	for _, packageID := range request.TargetPackages {
 		remotePackage, ok := request.RemotePackages[packageID]
@@ -155,18 +160,20 @@ func (manager *UpdateManager) StageRelease(ctx context.Context, request StageRel
 				nil,
 			))
 		}
+		if !isSafePathSegment(packageID) || !isSafePathSegment(remotePackage.Version) {
+			return session, manager.failStageSession(session, NewBootstrapError(
+				ErrCodeStageFailed,
+				"package id or version contains invalid path characters",
+				map[string]any{"releaseId": request.ReleaseID, "packageId": packageID, "version": remotePackage.Version},
+				nil,
+			))
+		}
 
 		session.PackageVersions[packageID] = remotePackage.Version
 		targetRoot := manager.packageVersionRoot(packageID, remotePackage.Version)
-		if sessionMarksPackageComplete(session, packageID) && directoryExists(targetRoot) && packageIntegrityMatches(targetRoot, remotePackage.SHA256) {
-			if err := validateStagedPackage(packageID, targetRoot); err != nil {
-				return session, manager.failStageSession(session, NewBootstrapError(
-					ErrCodeStageFailed,
-					"existing package directory is invalid",
-					map[string]any{"releaseId": request.ReleaseID, "packageId": packageID, "root": targetRoot},
-					err,
-				))
-			}
+		if directoryExists(targetRoot) &&
+			validateStagedPackage(packageID, targetRoot) == nil &&
+			packageIntegrityMatches(targetRoot, remotePackage.SHA256, priorCompleted[packageID]) {
 			manager.emitProgress(request.Progress, StageProgress{
 				ReleaseID:         request.ReleaseID,
 				PackageID:         packageID,
@@ -181,14 +188,27 @@ func (manager *UpdateManager) StageRelease(ctx context.Context, request StageRel
 				"packageId": packageID,
 				"sessionId": request.SessionID,
 			})
+			session.CompletedPackages = appendUniqueString(session.CompletedPackages, packageID)
 			continue
 		}
-
-		downloadSessionID := strings.TrimSpace(request.SessionID)
-		if downloadSessionID == "" {
-			downloadSessionID = request.ReleaseID
+		if directoryExists(targetRoot) {
+			referenced, refErr := manager.installedPackageRoots()
+			if refErr != nil {
+				return session, manager.failStageSession(session, refErr)
+			}
+			if isRootReferenced(referenced, targetRoot) {
+				return session, manager.failStageSession(session, NewBootstrapError(
+					ErrCodeStageFailed,
+					"refusing to replace an existing referenced package version",
+					map[string]any{"releaseId": request.ReleaseID, "packageId": packageID, "version": remotePackage.Version},
+					nil,
+				))
+			}
 		}
-		archivePath := filepath.Join(manager.rootDir, "cache", "downloads", downloadSessionID, packageID+".zip.partial")
+
+		cacheIdentityBytes := sha256.Sum256([]byte(strings.TrimSpace(request.ManifestSHA256)))
+		cacheIdentity := hex.EncodeToString(cacheIdentityBytes[:])
+		archivePath := filepath.Join(manager.rootDir, "cache", "downloads", request.ReleaseID, cacheIdentity, packageID+".zip.partial")
 		stagingRoot := filepath.Join(manager.rootDir, "cache", "staging", request.ReleaseID, "work", packageID)
 
 		if err := os.RemoveAll(stagingRoot); err != nil {
@@ -299,7 +319,12 @@ func (manager *UpdateManager) StageRelease(ctx context.Context, request StageRel
 				err,
 			))
 		}
-		if err := writePackageIntegrity(targetRoot, PackageIntegrityState{SHA256: remotePackage.SHA256}); err != nil {
+		fileHashes, err := computeDirectoryFileHashes(targetRoot)
+		if err != nil {
+			_ = deletePathIfExists(archivePath)
+			return session, manager.failStageSession(session, err)
+		}
+		if err := writePackageIntegrity(targetRoot, PackageIntegrityState{SHA256: remotePackage.SHA256, Files: fileHashes}); err != nil {
 			_ = deletePathIfExists(archivePath)
 			return session, manager.failStageSession(session, err)
 		}
@@ -374,6 +399,19 @@ func (manager *UpdateManager) RecoverPendingSwitch() (bool, error) {
 	if pending.ReleaseID == "" {
 		return false, nil
 	}
+	if pending.CommitConfirmed {
+		current, err := manager.store.LoadCurrent()
+		if err != nil {
+			return false, err
+		}
+		if current.ReleaseID != pending.ReleaseID || !packageStatesEqual(current.Packages, pending.Packages) {
+			return false, NewBootstrapError(ErrCodeRollbackFailed, "confirmed candidate state does not match pending switch", map[string]any{"pendingReleaseId": pending.ReleaseID, "currentReleaseId": current.ReleaseID}, nil)
+		}
+		if err := NewSwitcher(SwitcherOptions{RootDir: manager.rootDir, Store: manager.store, Now: manager.now}).CommitPendingSwitch(current); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
 
 	lastKnownGood, err := manager.store.LoadLastKnownGood()
 	if err != nil {
@@ -387,11 +425,29 @@ func (manager *UpdateManager) RecoverPendingSwitch() (bool, error) {
 
 	if _, err := manager.store.SaveFailedRelease(FailedReleaseState{
 		SchemaVersion: 1,
-		ReleaseID:     pending.ReleaseID,
+		ReleaseID:     pendingUpdateID(pending),
 		Code:          ErrCodeSwitchFailed,
 		Message:       "detected interrupted pending switch during bootstrap startup",
 		FailedAt:      manager.now().UTC(),
 	}); err != nil {
+		return false, err
+	}
+	updateID := pendingUpdateID(pending)
+	if updateID != "" {
+		stageSession, err := manager.store.LoadStageSession(updateID)
+		if err != nil {
+			return false, err
+		}
+		if stageSession.ReleaseID != "" {
+			stageSession.Status = StageSessionStatusFailed
+			stageSession.UpdatedAt = manager.now().UTC()
+			if _, err := manager.store.SaveStageSession(updateID, stageSession); err != nil {
+				return false, err
+			}
+		}
+	}
+	finishOfflineArchiveOrDefer(manager.rootDir, pending.OfflineArchivePath, "failed")
+	if err := finishOfflineArtifacts(manager.rootDir, pending.UpdateID); err != nil {
 		return false, err
 	}
 
@@ -427,7 +483,7 @@ func (manager *UpdateManager) CleanupObsoletePackages() error {
 		if !info.IsDir() {
 			continue
 		}
-		if _, keep := referencedRoots[filepath.Clean(path)]; keep {
+		if isRootReferenced(referencedRoots, path) {
 			continue
 		}
 		if now.Sub(info.ModTime()) < packageRetentionWindow {
@@ -469,6 +525,7 @@ func (manager *UpdateManager) referencedPackageRoots() (map[string]struct{}, err
 	for _, loader := range []func() (CurrentState, error){
 		manager.store.LoadCurrent,
 		manager.store.LoadLastKnownGood,
+		manager.store.LoadPrevious,
 	} {
 		state, err := loader()
 		if err != nil {
@@ -501,19 +558,46 @@ func (manager *UpdateManager) referencedPackageRoots() (map[string]struct{}, err
 	return referenced, nil
 }
 
-func (manager *UpdateManager) loadOrInitializeSession(request StageReleaseRequest, now time.Time) (StageSessionState, error) {
+func (manager *UpdateManager) installedPackageRoots() (map[string]struct{}, error) {
+	referenced := make(map[string]struct{})
+	for _, loader := range []func() (CurrentState, error){
+		manager.store.LoadCurrent,
+		manager.store.LoadLastKnownGood,
+		manager.store.LoadPrevious,
+	} {
+		state, err := loader()
+		if err != nil {
+			return nil, err
+		}
+		addCurrentStatePackageRoots(referenced, manager.rootDir, state)
+	}
+	pending, err := manager.store.LoadPendingSwitch()
+	if err != nil {
+		return nil, err
+	}
+	addPendingStatePackageRoots(referenced, manager.rootDir, pending)
+	return referenced, nil
+}
+
+func (manager *UpdateManager) loadOrInitializeSession(request StageReleaseRequest, now time.Time) (StageSessionState, map[string]bool, error) {
 	session, err := manager.store.LoadStageSession(request.ReleaseID)
 	if err != nil {
-		return StageSessionState{}, err
+		return StageSessionState{}, nil, err
 	}
 
+	priorCompleted := make(map[string]bool)
 	if session.ReleaseID == "" || session.ManifestSha256 != request.ManifestSHA256 {
 		session = StageSessionState{
 			SchemaVersion:          1,
 			ReleaseID:              request.ReleaseID,
+			UpdateID:               request.ReleaseID,
+			TargetReleaseID:        request.TargetReleaseID,
 			ManifestSha256:         request.ManifestSHA256,
 			TargetPackages:         append([]string(nil), request.TargetPackages...),
-			PackageVersions:        make(map[string]string, len(request.RemotePackages)),
+			PackageVersions:        make(map[string]string, len(request.TargetPackages)),
+			UpdateKind:             request.UpdateKind,
+			Requirements:           cloneVersionRequirements(request.Requirements),
+			OfflineArchivePath:     request.OfflineArchivePath,
 			NotesURL:               request.NotesURL,
 			EstimatedDownloadBytes: request.EstimatedDownloadBytes,
 			Status:                 StageSessionStatusPartial,
@@ -521,7 +605,23 @@ func (manager *UpdateManager) loadOrInitializeSession(request StageReleaseReques
 			UpdatedAt:              now,
 		}
 	} else {
+		for _, packageID := range request.TargetPackages {
+			remotePackage, hasRemote := request.RemotePackages[packageID]
+			if !hasRemote {
+				continue
+			}
+			if sessionMarksPackageComplete(session, packageID) && session.PackageVersions[packageID] == remotePackage.Version {
+				priorCompleted[packageID] = true
+			}
+		}
+		session.UpdateID = request.ReleaseID
+		session.TargetReleaseID = request.TargetReleaseID
 		session.TargetPackages = append([]string(nil), request.TargetPackages...)
+		session.PackageVersions = make(map[string]string, len(request.TargetPackages))
+		session.CompletedPackages = nil
+		session.UpdateKind = request.UpdateKind
+		session.Requirements = cloneVersionRequirements(request.Requirements)
+		session.OfflineArchivePath = request.OfflineArchivePath
 		session.NotesURL = request.NotesURL
 		session.EstimatedDownloadBytes = request.EstimatedDownloadBytes
 		session.Status = StageSessionStatusPartial
@@ -531,7 +631,11 @@ func (manager *UpdateManager) loadOrInitializeSession(request StageReleaseReques
 		}
 	}
 
-	for packageID, remotePackage := range request.RemotePackages {
+	for _, packageID := range request.TargetPackages {
+		remotePackage, ok := request.RemotePackages[packageID]
+		if !ok {
+			continue
+		}
 		if strings.TrimSpace(remotePackage.Version) == "" {
 			continue
 		}
@@ -539,9 +643,32 @@ func (manager *UpdateManager) loadOrInitializeSession(request StageReleaseReques
 	}
 
 	if _, err := manager.store.SaveStageSession(session.ReleaseID, session); err != nil {
-		return StageSessionState{}, err
+		return StageSessionState{}, nil, err
 	}
-	return session, nil
+	return session, priorCompleted, nil
+}
+
+func cloneVersionRequirements(requirements map[string][]string) map[string][]string {
+	if requirements == nil {
+		return nil
+	}
+	cloned := make(map[string][]string, len(requirements))
+	for packageID, versions := range requirements {
+		cloned[packageID] = append([]string(nil), versions...)
+	}
+	return cloned
+}
+
+func isSafePathSegment(value string) bool {
+	if value == "" || value == "." || value == ".." || strings.TrimSpace(value) != value {
+		return false
+	}
+	for _, char := range value {
+		if !(char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || char == '-' || char == '_' || char == '.') {
+			return false
+		}
+	}
+	return true
 }
 
 func (manager *UpdateManager) failStageSession(session StageSessionState, err error) error {
@@ -651,6 +778,33 @@ func validateStagedPackage(packageID string, root string) error {
 	return nil
 }
 
+func canonicalRootKey(path string) string {
+	cleaned := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		cleaned = resolved
+	}
+	if runtime.GOOS == "windows" {
+		cleaned = strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+func isRootReferenced(referenced map[string]struct{}, targetRoot string) bool {
+	if _, ok := referenced[canonicalRootKey(targetRoot)]; ok {
+		return true
+	}
+	targetInfo, err := os.Stat(targetRoot)
+	if err != nil {
+		return false
+	}
+	for root := range referenced {
+		if info, err := os.Stat(root); err == nil && os.SameFile(info, targetInfo) {
+			return true
+		}
+	}
+	return false
+}
+
 func addCurrentStatePackageRoots(target map[string]struct{}, rootDir string, state CurrentState) {
 	for packageID, packageState := range state.Packages {
 		root := strings.TrimSpace(packageState.Root)
@@ -660,7 +814,7 @@ func addCurrentStatePackageRoots(target map[string]struct{}, rootDir string, sta
 		if root == "" {
 			continue
 		}
-		target[filepath.Clean(root)] = struct{}{}
+		target[canonicalRootKey(root)] = struct{}{}
 	}
 }
 
@@ -673,7 +827,7 @@ func addPendingStatePackageRoots(target map[string]struct{}, rootDir string, sta
 		if root == "" {
 			continue
 		}
-		target[filepath.Clean(root)] = struct{}{}
+		target[canonicalRootKey(root)] = struct{}{}
 	}
 }
 
@@ -720,7 +874,7 @@ func (manager *UpdateManager) logEvent(level string, message string, fields map[
 	}
 }
 
-func packageIntegrityMatches(root string, expectedSHA256 string) bool {
+func packageIntegrityMatches(root string, expectedSHA256 string, hasTrustedCompletion bool) bool {
 	if strings.TrimSpace(expectedSHA256) == "" {
 		return false
 	}
@@ -728,7 +882,89 @@ func packageIntegrityMatches(root string, expectedSHA256 string) bool {
 	if err != nil {
 		return false
 	}
-	return strings.EqualFold(strings.TrimSpace(integrity.SHA256), strings.TrimSpace(expectedSHA256))
+	if !strings.EqualFold(strings.TrimSpace(integrity.SHA256), strings.TrimSpace(expectedSHA256)) {
+		return false
+	}
+	if len(integrity.Files) == 0 {
+		return hasTrustedCompletion
+	}
+	return verifyPackageIntegrityFiles(root, integrity.Files) == nil
+}
+
+func verifyPackageIntegrityIfPresent(root string) error {
+	integrityPath := filepath.Join(root, PackageIntegrityFilename)
+	if !offlinePathExists(integrityPath) {
+		return nil
+	}
+	integrity, err := loadJSON[PackageIntegrityState](integrityPath)
+	if err != nil {
+		return err
+	}
+	if len(integrity.Files) == 0 {
+		return nil
+	}
+	return verifyPackageIntegrityFiles(root, integrity.Files)
+}
+
+func computeDirectoryFileHashes(root string) (map[string]string, error) {
+	hashes := make(map[string]string)
+	cleanedRoot := filepath.Clean(root)
+	err := filepath.WalkDir(cleanedRoot, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(cleanedRoot, path)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		if relSlash == PackageIntegrityFilename {
+			return nil
+		}
+		digest, err := fileSHA256Hex(path)
+		if err != nil {
+			return err
+		}
+		hashes[relSlash] = digest
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return hashes, nil
+}
+
+func verifyPackageIntegrityFiles(root string, expected map[string]string) error {
+	actual, err := computeDirectoryFileHashes(root)
+	if err != nil {
+		return err
+	}
+	if len(actual) != len(expected) {
+		return fmt.Errorf("package file count mismatch: got %d want %d", len(actual), len(expected))
+	}
+	for rel, expectedHash := range expected {
+		actualHash, ok := actual[rel]
+		if !ok || !strings.EqualFold(actualHash, expectedHash) {
+			return fmt.Errorf("package file %s failed integrity check", rel)
+		}
+	}
+	return nil
+}
+
+func fileSHA256Hex(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
 func writePackageIntegrity(root string, integrity PackageIntegrityState) error {

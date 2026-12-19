@@ -29,9 +29,3 @@ def test_build_segment_progress_reaches_completion_exactly_on_last_segment():
     assert build_segment_progress(completed_segments=1, total_segments=3) == pytest.approx(0.2 + 0.8 / 3)
     assert build_segment_progress(completed_segments=2, total_segments=3) == pytest.approx(0.2 + 0.8 * 2 / 3)
     assert build_segment_progress(completed_segments=3, total_segments=3) == pytest.approx(1.0)
-
-
-def test_tts_router_does_not_force_progress_back_to_097():
-    source = Path("backend/app/api/routers/tts.py").read_text(encoding="utf-8")
-
-    assert "progress=0.97" not in source

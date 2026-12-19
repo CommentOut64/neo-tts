@@ -11,7 +11,6 @@ from backend.app.schemas.edit_session import (
     TimelineSegmentEntry,
 )
 from backend.app.services.subtitle_export_service import SubtitleExportService
-from backend.app.text.terminal_capsule import parse_terminal_capsule
 
 
 def _build_subtitle_request(
@@ -34,11 +33,8 @@ def _build_snapshot(*segments: tuple[str, str]) -> DocumentSnapshot:
             segment_id=segment_id,
             document_id="doc-1",
             order_key=index,
-            stem=parse_terminal_capsule(raw_text).stem,
+            text=raw_text,
             text_language="zh",
-            terminal_raw=parse_terminal_capsule(raw_text).terminal_raw,
-            terminal_closer_suffix=parse_terminal_capsule(raw_text).terminal_closer_suffix,
-            terminal_source=parse_terminal_capsule(raw_text).terminal_source,
             render_asset_id=f"render-{segment_id}",
         )
         for index, (segment_id, raw_text) in enumerate(segments, start=1)
@@ -147,7 +143,7 @@ def test_export_srt_can_strip_segment_terminal_punctuation():
     assert "1\n00:00:00,000 --> 00:00:01,000\n真的吗\n" in result.payload
 
 
-def test_export_srt_uses_structured_stem_and_capsule_without_legacy_raw_text_fields():
+def test_export_srt_preserves_plain_segment_text_and_upgrades_legacy_fields():
     timeline = _build_timeline(sample_rate=10, entries=[("seg-1", 0, 10)])
     snapshot = DocumentSnapshot(
         snapshot_id="snapshot-1",
@@ -162,9 +158,9 @@ def test_export_srt_uses_structured_stem_and_capsule_without_legacy_raw_text_fie
                 order_key=1,
                 stem="Hello world",
                 text_language="en",
-                terminal_raw="",
+                terminal_raw=".",
                 terminal_closer_suffix="",
-                terminal_source="synthetic",
+                terminal_source="original",
                 render_asset_id="render-seg-1",
             )
         ],

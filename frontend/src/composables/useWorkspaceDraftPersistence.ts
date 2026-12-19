@@ -1,9 +1,15 @@
-import type { WorkspaceDraftSnapshot } from "@/utils/workspaceDraftSnapshot";
+import type { WorkspaceDraftDiff } from "@/types/workspaceEditor";
+import type {
+  WorkspaceDraftEnvelope,
+  WorkspaceDraftSnapshot,
+} from "@/utils/workspaceDraftSnapshot";
 import {
   WORKSPACE_DRAFT_INDEX_KEY,
   buildWorkspaceDraftStorageKey,
   isWorkspaceDraftCompatible,
   normalizeWorkspaceDraftSnapshot,
+  normalizeWorkspaceDraftEnvelope,
+  WORKSPACE_DRAFT_ENVELOPE_SCHEMA_VERSION,
   type WorkspaceDraftCompatibilityInput,
 } from "@/utils/workspaceDraftSnapshot";
 
@@ -13,7 +19,6 @@ function getStorage(): StorageLike {
   if (typeof window === "undefined" || typeof window.localStorage === "undefined") {
     return null;
   }
-
   return window.localStorage;
 }
 
@@ -21,19 +26,16 @@ function readIndex(storage: StorageLike = getStorage()): string[] {
   if (!storage) {
     return [];
   }
-
   const raw = storage.getItem(WORKSPACE_DRAFT_INDEX_KEY);
   if (!raw) {
     return [];
   }
-
   try {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) {
       storage.removeItem(WORKSPACE_DRAFT_INDEX_KEY);
       return [];
     }
-
     return parsed;
   } catch {
     storage.removeItem(WORKSPACE_DRAFT_INDEX_KEY);
@@ -45,12 +47,10 @@ function writeIndex(documentIds: string[], storage: StorageLike = getStorage()) 
   if (!storage) {
     return;
   }
-
   if (documentIds.length === 0) {
     storage.removeItem(WORKSPACE_DRAFT_INDEX_KEY);
     return;
   }
-
   storage.setItem(
     WORKSPACE_DRAFT_INDEX_KEY,
     JSON.stringify([...new Set(documentIds)]),
@@ -61,7 +61,6 @@ function trackDocumentId(documentId: string, storage: StorageLike = getStorage()
   if (!storage) {
     return;
   }
-
   const nextIds = new Set(readIndex(storage));
   nextIds.add(documentId);
   writeIndex([...nextIds], storage);
@@ -71,7 +70,6 @@ function untrackDocumentId(documentId: string, storage: StorageLike = getStorage
   if (!storage) {
     return;
   }
-
   const nextIds = readIndex(storage).filter((id) => id !== documentId);
   writeIndex(nextIds, storage);
 }
@@ -82,19 +80,16 @@ export function useWorkspaceDraftPersistence() {
     if (!storage) {
       return null;
     }
-
     const raw = storage.getItem(buildWorkspaceDraftStorageKey(documentId));
     if (!raw) {
       return null;
     }
-
     try {
       const snapshot = normalizeWorkspaceDraftSnapshot(JSON.parse(raw));
       if (!snapshot) {
         clearSnapshot(documentId);
         return null;
       }
-
       return snapshot;
     } catch {
       clearSnapshot(documentId);
@@ -109,7 +104,6 @@ export function useWorkspaceDraftPersistence() {
     if (!snapshot) {
       return null;
     }
-
     return isWorkspaceDraftCompatible(snapshot, input) ? snapshot : null;
   }
 
@@ -118,7 +112,6 @@ export function useWorkspaceDraftPersistence() {
     if (!storage) {
       return false;
     }
-
     try {
       storage.setItem(
         buildWorkspaceDraftStorageKey(snapshot.documentId),
@@ -137,7 +130,6 @@ export function useWorkspaceDraftPersistence() {
     if (!storage) {
       return;
     }
-
     storage.removeItem(buildWorkspaceDraftStorageKey(documentId));
     untrackDocumentId(documentId, storage);
   }
@@ -147,12 +139,57 @@ export function useWorkspaceDraftPersistence() {
     if (!storage) {
       return;
     }
-
     const documentIds = readIndex(storage);
     documentIds.forEach((documentId) => {
       storage.removeItem(buildWorkspaceDraftStorageKey(documentId));
     });
     storage.removeItem(WORKSPACE_DRAFT_INDEX_KEY);
+  }
+
+  function captureEnvelope(input: {
+    documentId: string;
+    baseSnapshotId: string | null;
+    inputRevision: number;
+    parameterPatch?: Record<string, unknown>;
+    stagedOrder?: string[] | null;
+    segmentDiff?: WorkspaceDraftDiff | null;
+    inputDraft: {
+      text: string;
+      draftRevision: number;
+      source: string;
+      referenceDraft?: Record<string, unknown> | null;
+    };
+    updatedAt?: string;
+  }): WorkspaceDraftEnvelope {
+    if (!input.documentId || !Number.isFinite(input.inputRevision)) {
+      throw new Error("workspace draft capture requires documentId and inputRevision");
+    }
+    return {
+      schemaVersion: WORKSPACE_DRAFT_ENVELOPE_SCHEMA_VERSION,
+      documentId: input.documentId,
+      baseSnapshotId: input.baseSnapshotId,
+      inputRevision: input.inputRevision,
+      parameterPatch: { ...(input.parameterPatch ?? {}) },
+      stagedOrder: input.stagedOrder ? [...input.stagedOrder] : null,
+      segmentDiff: input.segmentDiff ?? null,
+      inputDraft: {
+        text: input.inputDraft.text,
+        draftRevision: input.inputDraft.draftRevision,
+        source: input.inputDraft.source,
+        referenceDraft: input.inputDraft.referenceDraft ? { ...input.inputDraft.referenceDraft } : null,
+      },
+      updatedAt: input.updatedAt ?? new Date().toISOString(),
+    };
+  }
+
+  function restoreEnvelope(raw: unknown): WorkspaceDraftEnvelope | null {
+    return normalizeWorkspaceDraftEnvelope(raw);
+  }
+
+  function capture(
+    input: Parameters<typeof captureEnvelope>[0],
+  ): WorkspaceDraftEnvelope {
+    return captureEnvelope(input);
   }
 
   return {
@@ -161,5 +198,8 @@ export function useWorkspaceDraftPersistence() {
     saveSnapshot,
     clearSnapshot,
     clearAllSnapshots,
+    capture,
+    captureEnvelope,
+    restoreEnvelope,
   };
 }

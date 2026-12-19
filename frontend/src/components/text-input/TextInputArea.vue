@@ -1,68 +1,77 @@
 <script setup lang="ts">
-import { Delete, RefreshLeft } from '@element-plus/icons-vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { useEditSession } from '@/composables/useEditSession'
+import { ref, watch } from 'vue'
+import { Delete, Upload } from '@element-plus/icons-vue'
 import { useInputDraft } from '@/composables/useInputDraft'
-import { runClearInputDraftFlow } from './clearInputDraftFlow'
+import { useProjectController } from '@/composables/useProjectController'
+import FileImportZone from './FileImportZone.vue'
 
 const draft = useInputDraft()
-const editSession = useEditSession()
+const projectController = useProjectController()
 
-async function handleClear() {
-  if (draft.isEmpty.value) return
+const importDialogVisible = ref(false)
+const fileImportZoneRef = ref<InstanceType<typeof FileImportZone> | null>(null)
 
-  try {
-    await runClearInputDraftFlow({
-      confirmClearDraft: () => ElMessageBox.confirm(
-        '这会同时清空输入框和当前会话，请先导出音频后再清空',
-        '清空输入与会话',
-        {
-          confirmButtonText: '确认清空',
-          cancelButtonText: '取消',
-          type: 'warning',
-          closeOnClickModal: false,
-          closeOnPressEscape: false,
-          lockScroll: false,
-        },
-      ),
-      executeClear: async () => {
-        await editSession.endSession({
-          nextInputText: '',
-          nextInputSource: 'manual',
-        })
-      },
-    })
-  } catch (error) {
-    const message = error instanceof Error ? error.message : '清理失败，请稍后重试'
-    ElMessage.error(message)
-  }
-}
-
-function handleRestoreInitialText() {
-  if (!draft.restoreLastSessionInitialText()) {
+function syncDraftDirtyState() {
+  if (projectController.readOnly.value || !projectController.hasActiveProject.value) {
     return
   }
-  ElMessage.success('已恢复最初版本')
+  // 尚未绑定磁盘文件的空起稿清空后恢复为干净态，避免关闭空项目弹出保存确认
+  if (!projectController.hasBoundFile.value && draft.isEmpty.value) {
+    projectController.markDirty(false)
+    return
+  }
+  projectController.markDirty(true)
+}
+
+function openImportDialog() {
+  importDialogVisible.value = true
+}
+
+function handleImported() {
+  importDialogVisible.value = false
+  syncDraftDirtyState()
+}
+
+function handleImportDialogClose() {
+  fileImportZoneRef.value?.cancelPendingRead()
+}
+
+function cancelImportDialog() {
+  handleImportDialogClose()
+  importDialogVisible.value = false
+}
+
+watch(importDialogVisible, (visible) => {
+  if (!visible) {
+    handleImportDialogClose()
+  }
+})
+
+function handleClear() {
+  if (draft.isEmpty.value) return
+  // 起稿态以输入框为唯一真源，清空仅清草稿文本，不触发任何后端会话销毁
+  draft.resetDraft()
+  syncDraftDirtyState()
 }
 
 function handleInput(val: string) {
   draft.setText(val)
+  syncDraftDirtyState()
 }
 </script>
 
 <template>
-  <div class="flex flex-col h-full bg-card rounded-card shadow-card p-4 border border-border dark:border-transparent animate-fall">
+  <div class="flex flex-col bg-card rounded-card shadow-card p-4 border border-border dark:border-transparent animate-fall">
     <div class="flex items-center justify-between mb-3 shrink-0">
       <h3 class="text-[13px] font-semibold text-foreground">输入文本</h3>
       <div class="flex items-center gap-2">
         <el-button
-          v-if="draft.lastSessionInitialText.value"
           text
           size="small"
-          :icon="RefreshLeft"
-          @click="handleRestoreInitialText"
+          :icon="Upload"
+          @click="openImportDialog"
         >
-          恢复最初版本
+          导入文件
         </el-button>
         <el-button 
           type="danger" text size="small" :icon="Delete" 
@@ -82,11 +91,23 @@ function handleInput(val: string) {
       @update:model-value="handleInput"
     />
     <div class="mt-2 flex items-center justify-between gap-3 shrink-0 text-xs text-muted-fg">
-      <span v-if="draft.lastSessionInitialText.value">
-        可随时恢复到本次会话开始时的文字。
-      </span>
       <span class="ml-auto">{{ draft.text.value.length }} 字</span>
     </div>
+
+    <el-dialog
+      v-model="importDialogVisible"
+      title="导入 .txt 文件"
+      width="480px"
+      append-to-body
+      :close-on-click-modal="false"
+      :lock-scroll="false"
+      @close="handleImportDialogClose"
+    >
+      <FileImportZone ref="fileImportZoneRef" @imported="handleImported" />
+      <template #footer>
+        <el-button @click="cancelImportDialog">取消</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 

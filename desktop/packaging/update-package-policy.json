@@ -1,7 +1,6 @@
 {
   "schemaVersion": 1,
-  "baseUrl": "https://cdn.example.com/neotts",
-  "notesUrlTemplate": "https://cdn.example.com/neotts/release-notes/{releaseId}.md",
+  "notesUrlTemplate": "",
   "includePackages": {
     "runtime": true,
     "models": true,

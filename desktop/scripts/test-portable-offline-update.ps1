@@ -5,6 +5,17 @@ param(
 
     [string]$ReleaseId,
 
+    [ValidateSet("application", "runtime")]
+    [string]$UpdateKind = "application",
+
+    [string]$RuntimeVersion,
+
+    [string]$MinAppVersion,
+
+    [string]$MaxAppVersion,
+
+    [string]$BootstrapDistRoot,
+
     [string]$OfflinePackagePath,
 
     [string]$WorkRoot,
@@ -83,8 +94,13 @@ function Copy-DirectoryTree {
         [string]$DestinationPath
     )
 
-    if (Test-Path -LiteralPath $DestinationPath) {
-        Remove-Item -LiteralPath $DestinationPath -Recurse -Force
+    if (Test-Path -LiteralPath $DestinationPath) { throw "Refusing to overwrite acceptance copy: $DestinationPath" }
+    $sourceFull = (Get-FullPath $SourcePath).TrimEnd('\')
+    $destinationFull = (Get-FullPath $DestinationPath).TrimEnd('\')
+    if ($destinationFull.StartsWith($sourceFull + '\', [System.StringComparison]::OrdinalIgnoreCase)) { throw "Acceptance copy must be outside source portable root." }
+    if ((Get-Item -LiteralPath $SourcePath).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "Reparse source is not allowed: $SourcePath" }
+    foreach ($entry in (Get-ChildItem -LiteralPath $SourcePath -Recurse -Force)) {
+        if ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { throw "Reparse entry is not allowed: $($entry.FullName)" }
     }
     Ensure-Directory -Path $DestinationPath
     & robocopy.exe $SourcePath $DestinationPath /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Host
@@ -212,46 +228,18 @@ function Resolve-DefaultBaselinePortableRoot {
     return [string]$candidates[0].Path
 }
 
-function Ensure-ChannelLatest {
-    param(
-        [Parameter(Mandatory = $true)]
-        [string]$LayeredRoot,
-
-        [Parameter(Mandatory = $true)]
-        [string]$TargetReleaseId,
-
-        [Parameter(Mandatory = $true)]
-        [string]$TargetChannel
-    )
-
-    $manifestPath = Join-Path $LayeredRoot ("releases\{0}\manifest.json" -f $TargetReleaseId)
-    Assert-RequiredPath -Path $manifestPath -Description "target manifest"
-    $manifest = Load-JsonFile -Path $manifestPath
-    if ([string]$manifest.releaseId -ne $TargetReleaseId) {
-        throw "manifest.releaseId must match ReleaseId. manifest=$($manifest.releaseId), expected=$TargetReleaseId"
-    }
-    $manifestSha256 = Get-FileSha256 -Path $manifestPath
-    $latestPath = Join-Path $LayeredRoot ("channels\{0}\latest.json" -f $TargetChannel)
-    if (Test-Path -LiteralPath $latestPath) {
-        $latest = Load-JsonFile -Path $latestPath
-        if ([string]$latest.releaseId -eq $TargetReleaseId -and [string]$latest.manifestSha256 -eq $manifestSha256) {
-            return $latestPath
-        }
-    }
-
-    $latestPayload = [ordered]@{
-        schemaVersion       = 1
-        channel             = $TargetChannel
-        enableDevRelease    = $false
-        releaseId           = $TargetReleaseId
-        releaseKind         = if ([string]::IsNullOrWhiteSpace([string]$manifest.releaseKind)) { "stable" } else { [string]$manifest.releaseKind }
-        manifestUrl         = "releases/$TargetReleaseId/manifest.json"
-        manifestSha256      = $manifestSha256
-        minBootstrapVersion = "0.0.0"
-        publishedAt         = (Get-Date).ToUniversalTime().ToString("o")
-    }
-    Write-Utf8File -Path $latestPath -Content ($latestPayload | ConvertTo-Json -Depth 20)
-    return $latestPath
+function Read-OfflineManifest {
+    param([string]$ArchivePath, [string]$UpdateId)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+    try {
+        $entry = $archive.GetEntry("releases/$UpdateId/manifest.json")
+        if ($null -eq $entry) { throw "Offline ZIP has no manifest for $UpdateId" }
+        $reader = New-Object System.IO.StreamReader($entry.Open())
+        try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+        if ([string]$manifest.releaseId -ne $UpdateId) { throw "Offline manifest identity mismatch" }
+        return $manifest
+    } finally { $archive.Dispose() }
 }
 
 function Stop-PortableProcesses {
@@ -260,7 +248,7 @@ function Stop-PortableProcesses {
         [string]$PortableRoot
     )
 
-    $normalizedRoot = (Get-FullPath -Path $PortableRoot).TrimEnd('\')
+    $normalizedRoot = (Get-FullPath -Path $PortableRoot).TrimEnd('\') + '\'
     $processes = Get-CimInstance Win32_Process | Where-Object {
         $exe = [string]$_.ExecutablePath
         -not [string]::IsNullOrWhiteSpace($exe) -and $exe.StartsWith($normalizedRoot, [System.StringComparison]::OrdinalIgnoreCase)
@@ -287,6 +275,9 @@ function Test-UpdatedState {
         [object]$Manifest,
 
         [Parameter(Mandatory = $true)]
+        [object]$BaselineState,
+
+        [Parameter(Mandatory = $true)]
         [string]$OfflineZipName
     )
 
@@ -310,11 +301,33 @@ function Test-UpdatedState {
         return $false
     }
     foreach ($packageProperty in $Manifest.packages.PSObject.Properties) {
+        foreach ($descriptor in @($current, $lastKnownGood)) {
+            $installed = $descriptor.packages.PSObject.Properties[$packageProperty.Name]
+            if ($null -eq $installed -or [string]$installed.Value.version -ne [string]$packageProperty.Value.version) { return $false }
+        }
         $packageDir = Join-Path $PortableRoot ("packages\{0}\{1}" -f $packageProperty.Name, [string]$packageProperty.Value.version)
         if (-not (Test-Path -LiteralPath $packageDir)) {
             return $false
         }
     }
+    foreach ($property in $BaselineState.packages.PSObject.Properties) {
+        if ($null -ne $Manifest.packages.PSObject.Properties[$property.Name]) { continue }
+        foreach ($descriptor in @($current, $lastKnownGood)) {
+            $installed = $descriptor.packages.PSObject.Properties[$property.Name]
+            if ($null -eq $installed -or [string]$installed.Value.version -ne [string]$property.Value.version) { return $false }
+        }
+    }
+    $previousPath = Join-Path $PortableRoot 'state\previous.json'
+    if (-not (Test-Path -LiteralPath $previousPath)) { return $false }
+    $previous = Load-JsonFile $previousPath
+    if ([string]$previous.releaseId -ne [string]$BaselineState.releaseId) { return $false }
+    foreach ($property in $BaselineState.packages.PSObject.Properties) {
+        $old = $previous.packages.PSObject.Properties[$property.Name]
+        if ($null -eq $old -or [string]$old.Value.version -ne [string]$property.Value.version) { return $false }
+    }
+    $sessionPath = Join-Path $PortableRoot ("cache\staging\{0}\session.json" -f [string]$Manifest.releaseId)
+    if (-not (Test-Path -LiteralPath $sessionPath)) { return $false }
+    if ((Load-JsonFile $sessionPath).status -ne 'applied') { return $false }
     foreach ($forbiddenPath in @(
             (Join-Path $PortableRoot $OfflineZipName),
             (Join-Path $PortableRoot ("cache\offline-update\inbox\{0}" -f $OfflineZipName)),
@@ -393,17 +406,24 @@ function Get-DiagnosticSummary {
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $desktopRoot = Split-Path -Parent $scriptDir
 
-if ([string]::IsNullOrWhiteSpace($LayeredReleaseRoot)) {
-    $LayeredReleaseRoot = Resolve-DefaultLayeredReleaseRoot -DesktopRoot $desktopRoot
+$layeredRootPath = ""
+if ([string]::IsNullOrWhiteSpace($OfflinePackagePath)) {
+    if ([string]::IsNullOrWhiteSpace($LayeredReleaseRoot)) { $LayeredReleaseRoot = Resolve-DefaultLayeredReleaseRoot -DesktopRoot $desktopRoot }
+    $layeredRootPath = Get-FullPath -Path $LayeredReleaseRoot
+    Assert-RequiredPath -Path $layeredRootPath -Description "layered release root"
 }
-$layeredRootPath = Get-FullPath -Path $LayeredReleaseRoot
-Assert-RequiredPath -Path $layeredRootPath -Description "layered release root"
-
-if ([string]::IsNullOrWhiteSpace($ReleaseId)) {
-    $ReleaseId = Resolve-DefaultReleaseId -LayeredRoot $layeredRootPath
-}
-if ($ReleaseId -notmatch '^v\d+\.\d+\.\d+$') {
-    throw "ReleaseId must use v<major>.<minor>.<patch> format: $ReleaseId"
+if ($UpdateKind -eq 'runtime') {
+    if ([string]::IsNullOrWhiteSpace($RuntimeVersion) -and -not [string]::IsNullOrWhiteSpace($OfflinePackagePath) -and (Split-Path -Leaf $OfflinePackagePath) -match '^NeoTTS-Runtime-(py\d+-(?:cu118|cu128)-v\d+)\.zip$') { $RuntimeVersion = $Matches[1] }
+    if ($RuntimeVersion -notmatch '^py\d+-(?:cu118|cu128)-v\d+$') { throw 'Pass -RuntimeVersion py311-cu118|cu128-vN for runtime acceptance.' }
+    $updateId = "runtime-$RuntimeVersion"
+    $expectedZipName = "NeoTTS-Runtime-$RuntimeVersion.zip"
+    if ([string]::IsNullOrWhiteSpace($BaselinePortableRoot)) { throw 'Runtime acceptance requires explicit -BaselinePortableRoot.' }
+} else {
+    if ([string]::IsNullOrWhiteSpace($ReleaseId) -and -not [string]::IsNullOrWhiteSpace($OfflinePackagePath) -and (Split-Path -Leaf $OfflinePackagePath) -match '^NeoTTS-Update-(v\d+\.\d+\.\d+)\.zip$') { $ReleaseId = $Matches[1] }
+    if ([string]::IsNullOrWhiteSpace($ReleaseId)) { $ReleaseId = Resolve-DefaultReleaseId -LayeredRoot $layeredRootPath }
+    if ($ReleaseId -notmatch '^v\d+\.\d+\.\d+$') { throw "ReleaseId must use v<major>.<minor>.<patch> format: $ReleaseId" }
+    $updateId = $ReleaseId
+    $expectedZipName = "NeoTTS-Update-$ReleaseId.zip"
 }
 
 if ([string]::IsNullOrWhiteSpace($BaselinePortableRoot)) {
@@ -419,19 +439,25 @@ $baselineState = Load-JsonFile -Path (Join-Path $baselinePortablePath "state\cur
 if ([string]$baselineState.distributionKind -ne "portable") {
     throw "Baseline current.json must describe a portable distribution."
 }
-if ((Get-ReleaseSortKey -Value ([string]$baselineState.releaseId)) -ge (Get-ReleaseSortKey -Value $ReleaseId)) {
+if (Test-Path -LiteralPath (Join-Path $baselinePortablePath 'state\pending-switch.json')) { throw 'Baseline has an unfinished pending switch; use a stable portable baseline.' }
+foreach ($property in $baselineState.packages.PSObject.Properties) {
+    $rootProperty = $property.Value.PSObject.Properties['root']
+    if ($null -ne $rootProperty -and -not [string]::IsNullOrWhiteSpace([string]$rootProperty.Value)) { throw 'Acceptance baseline must use relocatable package descriptors without explicit root paths.' }
+}
+if ($UpdateKind -eq 'application' -and (Get-ReleaseSortKey -Value ([string]$baselineState.releaseId)) -ge (Get-ReleaseSortKey -Value $ReleaseId)) {
     throw "Baseline release $($baselineState.releaseId) must be older than target $ReleaseId."
 }
 
-$manifestPath = Join-Path $layeredRootPath ("releases\{0}\manifest.json" -f $ReleaseId)
-Assert-RequiredPath -Path $manifestPath -Description "target manifest"
-$manifest = Load-JsonFile -Path $manifestPath
-Ensure-ChannelLatest -LayeredRoot $layeredRootPath -TargetReleaseId $ReleaseId -TargetChannel $Channel | Out-Null
+if ($UpdateKind -eq 'runtime') { $ReleaseId = [string]$baselineState.releaseId }
+if ([string]::IsNullOrWhiteSpace($BootstrapDistRoot)) { $BootstrapDistRoot = Join-Path (Split-Path -Parent $desktopRoot) 'launcher\dist' }
+foreach ($binary in @('NeoTTS.exe', 'NeoTTSUpdateAgent.exe')) { Assert-RequiredPath -Path (Join-Path $BootstrapDistRoot $binary) -Description 'newly built launcher binary' }
 
 if ([string]::IsNullOrWhiteSpace($WorkRoot)) {
     $WorkRoot = Join-Path ([System.IO.Path]::GetTempPath()) "neo-tts-portable-offline-update-tests"
 }
 $workRootPath = Get-FullPath -Path $WorkRoot
+$sourcePrefix = $baselinePortablePath.TrimEnd('\') + '\'
+if ($workRootPath.TrimEnd('\') -eq $baselinePortablePath.TrimEnd('\') -or $workRootPath.StartsWith($sourcePrefix, [System.StringComparison]::OrdinalIgnoreCase)) { throw 'WorkRoot must be outside the source baseline.' }
 Ensure-Directory -Path $workRootPath
 $testRoot = Join-Path $workRootPath ("run-{0}" -f ([System.Guid]::NewGuid().ToString("N")))
 $portableRoot = Join-Path $testRoot "NeoTTS-Portable"
@@ -440,38 +466,47 @@ Ensure-Directory -Path $testRoot
 Ensure-Directory -Path $offlineOutputRoot
 
 try {
-    Copy-DirectoryTree -SourcePath $baselinePortablePath -DestinationPath $portableRoot
-
     if ([string]::IsNullOrWhiteSpace($OfflinePackagePath)) {
+        if ($UpdateKind -eq 'runtime') {
+            if ([string]::IsNullOrWhiteSpace($MinAppVersion)) { throw 'Building runtime acceptance package requires -MinAppVersion.' }
+            $runtimeArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $scriptDir 'build-offline-update-package.ps1'), '-LayeredReleaseRoot', $layeredRootPath, '-UpdateKind', 'runtime', '-RuntimeVersion', $RuntimeVersion, '-MinAppVersion', $MinAppVersion, '-OutputRoot', $offlineOutputRoot)
+            if (-not [string]::IsNullOrWhiteSpace($MaxAppVersion)) { $runtimeArgs += @('-MaxAppVersion', $MaxAppVersion) }
+            & powershell.exe @runtimeArgs
+        } else {
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scriptDir "build-offline-update-package.ps1") `
             -LayeredReleaseRoot $layeredRootPath `
             -ReleaseId $ReleaseId `
             -Channel $Channel `
             -BaselinePortableRoot $baselinePortablePath `
             -OutputRoot $offlineOutputRoot
+        }
         if ($LASTEXITCODE -ne 0) {
             throw "build-offline-update-package.ps1 failed with exit code $LASTEXITCODE"
         }
-        $OfflinePackagePath = Join-Path $offlineOutputRoot ("NeoTTS-Update-v{0}.zip" -f $ReleaseId.Substring(1))
+        $OfflinePackagePath = Join-Path $offlineOutputRoot $expectedZipName
     }
 
     $offlinePackageFullPath = Get-FullPath -Path $OfflinePackagePath
     Assert-RequiredPath -Path $offlinePackageFullPath -Description "offline update package"
     $offlineZipName = Split-Path -Leaf $offlinePackageFullPath
-    if ($offlineZipName -ne ("NeoTTS-Update-v{0}.zip" -f $ReleaseId.Substring(1))) {
-        throw "Offline package name must match target release. actual=$offlineZipName expected=NeoTTS-Update-v$($ReleaseId.Substring(1)).zip"
-    }
+    if ($offlineZipName -ne $expectedZipName) { throw "Offline package name mismatch: expected=$expectedZipName actual=$offlineZipName" }
+    $manifest = Read-OfflineManifest -ArchivePath $offlinePackageFullPath -UpdateId $updateId
+    $manifestKind = if ($null -eq $manifest.PSObject.Properties['updateKind']) { 'application' } else { [string]$manifest.updateKind }
+    if ($manifestKind -ne $UpdateKind) { throw 'Offline manifest updateKind does not match requested acceptance mode.' }
+    Copy-DirectoryTree -SourcePath $baselinePortablePath -DestinationPath $portableRoot
+    foreach ($binary in @('NeoTTS.exe', 'NeoTTSUpdateAgent.exe')) { Copy-Item -LiteralPath (Join-Path $BootstrapDistRoot $binary) -Destination (Join-Path $portableRoot $binary) -Force }
+    Write-Utf8File -Path (Join-Path $portableRoot 'update-service.json') -Content '{"enabled":false,"baseUrl":"","latestUrl":""}'
     Copy-Item -LiteralPath $offlinePackageFullPath -Destination (Join-Path $portableRoot $offlineZipName) -Force
 
     Write-Host "[test-portable-offline-update] Baseline: $($baselineState.releaseId) -> Target: $ReleaseId"
     Write-Host "[test-portable-offline-update] Portable root: $portableRoot"
     Write-Host "[test-portable-offline-update] Offline package: $offlinePackageFullPath"
 
-    $process = Start-Process -FilePath (Join-Path $portableRoot "NeoTTS.exe") -WorkingDirectory $portableRoot -PassThru
+    $process = Start-Process -FilePath (Join-Path $portableRoot "NeoTTS.exe") -WorkingDirectory $portableRoot -WindowStyle Hidden -PassThru
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     $success = $false
     while ((Get-Date) -lt $deadline) {
-        if (Test-UpdatedState -PortableRoot $portableRoot -TargetReleaseId $ReleaseId -Manifest $manifest -OfflineZipName $offlineZipName) {
+        if (Test-UpdatedState -PortableRoot $portableRoot -TargetReleaseId $ReleaseId -Manifest $manifest -BaselineState $baselineState -OfflineZipName $offlineZipName) {
             $success = $true
             break
         }

@@ -6,6 +6,8 @@ import {
   startAppUpdateDownload,
 } from "@/api/system";
 import { ElMessage } from "element-plus";
+import { useErrorPresenter } from "@/composables/useErrorPresenter";
+import { useWorkspaceExitBridge } from "@/composables/useWorkspaceExitBridge";
 import type {
   AppUpdateCheckResponse,
   AppUpdateProgress,
@@ -21,6 +23,7 @@ export function formatVersionLabel(version: string): string {
 }
 
 export function useAppUpdate() {
+  const { presentError } = useErrorPresenter();
   const version = ref("获取中...");
   const isCheckingUpdate = ref(false);
   const updateState = ref<AppUpdateState>({
@@ -66,6 +69,14 @@ export function useAppUpdate() {
 
       updateState.value = stateFromCheckResponse(response);
       if (
+        silent &&
+        (updateState.value.status === "unavailable" ||
+          updateState.value.status === "error")
+      ) {
+        updateState.value = { status: "idle" };
+        return;
+      }
+      if (
         updateState.value.status === "downloading" &&
         typeof updateState.value.releaseId === "string" &&
         updateState.value.releaseId.length > 0
@@ -77,14 +88,16 @@ export function useAppUpdate() {
         ElMessage.success("当前已是最新版本");
       }
     } catch (error) {
+      if (silent) {
+        updateState.value = { status: "idle" };
+        return;
+      }
       const errorMessage = extractErrorMessage(error);
       updateState.value = {
         status: "error",
         errorMessage,
       };
-      if (!silent) {
-        ElMessage.error(`检查更新失败: ${errorMessage}`);
-      }
+      presentError(error, { operation: "检查更新", surface: "toast" });
     } finally {
       isCheckingUpdate.value = false;
     }
@@ -121,7 +134,7 @@ export function useAppUpdate() {
         status: "error",
         errorMessage,
       };
-      ElMessage.error(`下载更新失败: ${errorMessage}`);
+      presentError(error, { operation: "下载更新", surface: "toast" });
     }
   }
 
@@ -129,6 +142,14 @@ export function useAppUpdate() {
     const releaseId = updateState.value.releaseId;
     if (!releaseId) {
       return;
+    }
+
+    const exitBridge = useWorkspaceExitBridge();
+    if (exitBridge.hasDirtyProject?.() && exitBridge.prepareProjectForUpdate) {
+      const ready = await exitBridge.prepareProjectForUpdate();
+      if (!ready) {
+        return;
+      }
     }
 
     const previousState = updateState.value;
@@ -145,7 +166,7 @@ export function useAppUpdate() {
         status: "error",
         errorMessage,
       };
-      ElMessage.error(`重启更新失败: ${errorMessage}`);
+      presentError(error, { operation: "重启并应用更新", surface: "toast" });
     }
   }
 
@@ -265,6 +286,7 @@ function normalizeStatus(status: string, fallback: AppUpdateStatus): AppUpdateSt
   switch (status) {
     case "idle":
     case "checking":
+    case "unavailable":
     case "up-to-date":
     case "update-available":
     case "bootstrap-upgrade-required":

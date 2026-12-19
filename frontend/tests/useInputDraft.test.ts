@@ -139,4 +139,33 @@ describe("useInputDraft", () => {
     expect(reloadedDraft.text.value).toBe("第一次进入会话时的正文");
     expect(draft.source.value).toBe("manual");
   });
+
+  it("支持一次性的重建会话 handoff 信号标记与消费", async () => {
+    const { useInputDraft } = await loadUseInputDraftModule();
+    const draft = useInputDraft();
+
+    expect(draft.consumeRebuildHandoff()).toBe(false);
+    draft.requestRebuildHandoff();
+    expect(draft.consumeRebuildHandoff()).toBe(true);
+    expect(draft.consumeRebuildHandoff()).toBe(false);
+  });
+
+  it("默认文本语言为 auto，且旧缓存中的 ko 会自动回退为 auto", async () => {
+    localStorageMock.setItem(
+      "neo-tts-input-draft",
+      JSON.stringify({
+        text: "legacy",
+        draftRevision: 1,
+        lastSentToSessionRevision: null,
+        source: "manual",
+        lastSessionInitialText: null,
+        textLanguage: "ko",
+      }),
+    );
+
+    const { useInputDraft } = await loadUseInputDraftModule();
+    const draft = useInputDraft();
+
+    expect(draft.textLanguage.value).toBe("auto");
+  });
 });

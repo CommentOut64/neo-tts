@@ -6,7 +6,7 @@
     "dev": "vite",
     "test": "vitest run",
     "test:watch": "vitest",
-    "build": "vue-tsc --noEmit && vite build",
+    "build": "vue-tsc -p tsconfig.app.json --noEmit && vite build",
     "preview": "vite preview"
   },
   "keywords": [],

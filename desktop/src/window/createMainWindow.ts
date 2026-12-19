@@ -33,7 +33,12 @@ export function createMainWindow(): BrowserWindow {
 		webPreferences: {
 			preload: path.join(__dirname, "..", "preload.js"),
 			contextIsolation: true,
-			sandbox: true,
+			// 必须关闭 sandbox：preload 需要 require("./ipc/channels") 读取通道常量，
+			// 而沙箱化 preload 的 require 只能加载 electron/少量内置模块，相对模块会直接抛
+			// "module not found: ./ipc/channels"，导致 window.neoTTS 整体缺失（getPathForFile、
+			// 项目打开/保存对话框、更新入口全部失效）。contextIsolation 与 nodeIntegration 保持
+			// 关闭，渲染进程仍拿不到 Node 能力。
+			sandbox: false,
 			nodeIntegration: false,
 		},
 	});
@@ -61,7 +66,7 @@ export function createMainWindow(): BrowserWindow {
 	});
 	mainWindow.webContents.on("will-navigate", (event, targetUrl) => {
 		const currentUrl = mainWindow.webContents.getURL();
-		if (currentUrl.length === 0 || !isHttpUrl(targetUrl)) {
+		if (currentUrl.length === 0 || !isHttpUrl(currentUrl) || !isHttpUrl(targetUrl)) {
 			return;
 		}
 		try {

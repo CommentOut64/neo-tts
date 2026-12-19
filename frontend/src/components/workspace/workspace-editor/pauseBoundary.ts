@@ -2,9 +2,11 @@ import { Node, mergeAttributes } from "@tiptap/core";
 import { VueNodeViewRenderer } from "@tiptap/vue-3";
 
 import PauseBoundaryNodeView from "./PauseBoundaryNodeView.vue";
+import type { PauseBoundaryViewContext } from "./compositionSandboxPlugin";
 
 export interface PauseBoundaryOptions {
   onActivateEdge: (edgeId: string | null) => void;
+  edgeViewState?: PauseBoundaryViewContext;
 }
 
 export const PauseBoundary = Node.create<PauseBoundaryOptions>({
@@ -17,6 +19,7 @@ export const PauseBoundary = Node.create<PauseBoundaryOptions>({
   addOptions() {
     return {
       onActivateEdge: () => {},
+      edgeViewState: undefined,
     };
   },
 

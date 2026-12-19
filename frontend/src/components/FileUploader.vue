@@ -20,10 +20,13 @@ const props = withDefaults(defineProps<{
   placeholder?: string
   hint?: string
   selectionMode?: 'file' | 'path'
+  /** 路径模式且无原生路径桥接时，拖入文件降级为普通文件（由父组件改为托管上传）。 */
+  pathFallbackToFile?: boolean
 }>(), {
   maxSize: 10 * 1024 * 1024,
   placeholder: '拖拽文件到此处，或点击选择',
   selectionMode: 'file',
+  pathFallbackToFile: false,
 })
 
 const emit = defineEmits<{
@@ -82,11 +85,24 @@ async function handleFile(file: File) {
   emit('change', file)
 }
 
+async function handleFallbackFile(file: File) {
+  if (!validateFile(file)) return
+  selectedEntry.value = {
+    name: file.name,
+    detail: '无法读取绝对路径，提交时将复制到模型库（托管）',
+  }
+  emit('change', file)
+}
+
 async function onDrop(e: DragEvent) {
   isDragOver.value = false
   if (props.disabled) return
   const file = e.dataTransfer?.files[0]
   if (props.selectionMode === 'path' && !supportsNativeFilePathBridge()) {
+    if (props.pathFallbackToFile && file) {
+      await handleFallbackFile(file)
+      return
+    }
     emit('error', '当前运行环境不支持通过拖拽解析绝对路径，请点击选择文件')
     return
   }

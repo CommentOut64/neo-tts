@@ -22,17 +22,19 @@ interface ResolveWorkspaceEntryActionInput {
   draftRevision: number;
   lastSentToSessionRevision: number | null;
   sourceDraftRevision: number | null;
+  suppressRebuildPrompt?: boolean;
 }
 
 interface SessionSegmentLike {
   segment_id: string;
-  stem: string;
+  text?: string;
+  stem?: string;
   order_key: number;
   text_language?: string | null;
   terminal_raw?: string;
   terminal_closer_suffix?: string;
   terminal_source?: "original" | "synthetic";
-  detected_language?: "zh" | "ja" | "en" | "unknown" | null;
+  detected_language?: "zh" | "ja" | "en" | "mixed" | "unknown" | null;
 }
 
 interface ResolveNavbarRuntimeHintInput {
@@ -61,25 +63,39 @@ function isTerminalRenderStatus(status: RenderJobSummary["status"]) {
   return ["completed", "failed", "cancelled_partial"].includes(status);
 }
 
+const BLOCKING_RENDER_JOB_STATUSES = new Set<string>([
+  "queued",
+  "preparing",
+  "rendering",
+  "composing",
+  "committing",
+  "pause_requested",
+  "cancel_requested",
+]);
+
+export function isRenderJobBlockingProjectSwitch(job: RenderJobSummary | null): boolean {
+  if (!job) {
+    return false;
+  }
+
+  return BLOCKING_RENDER_JOB_STATUSES.has(job.status);
+}
+
 export function isExportBlockedByRenderJob(job: RenderJobSummary | null): boolean {
   if (!job) {
     return false;
   }
 
-  return [
-    "queued",
-    "preparing",
-    "rendering",
-    "composing",
-    "committing",
-    "pause_requested",
-    "cancel_requested",
-  ].includes(job.status);
+  return BLOCKING_RENDER_JOB_STATUSES.has(job.status);
 }
 
 export function resolveWorkspaceEntryAction(
   input: ResolveWorkspaceEntryActionInput,
 ): WorkspaceEntryAction {
+  if (input.suppressRebuildPrompt) {
+    return "idle";
+  }
+
   if (!input.hasInputText) {
     return "idle";
   }
@@ -121,11 +137,16 @@ export function resolveEndSessionGuard(
     return "confirm_with_text_options";
   }
 
-  if (input.hasPendingReorderDraft) {
+  // 仅当无文本/结构/参数/停顿修改的纯重排时才进入专用 confirm_apply_reorder 分支
+  if (
+    input.hasPendingReorderDraft &&
+    !input.hasPendingRerender &&
+    !input.hasDirtyParameterDraft
+  ) {
     return "confirm_apply_reorder";
   }
 
-  if (input.hasPendingRerender || input.hasDirtyParameterDraft) {
+  if (input.hasPendingReorderDraft || input.hasPendingRerender || input.hasDirtyParameterDraft) {
     return "confirm_discard_only";
   }
 

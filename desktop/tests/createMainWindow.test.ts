@@ -153,4 +153,27 @@ describe("createMainWindow", () => {
       }),
     );
   });
+
+  it("keeps preload functional: sandbox off, context isolation on", async () => {
+    vi.resetModules();
+    browserWindowSpy.mockReset();
+    const { createMainWindow } = await import("../src/window/createMainWindow");
+
+    createMainWindow();
+
+    const options = browserWindowSpy.mock.calls[0]?.[0] as {
+      webPreferences?: {
+        sandbox?: boolean;
+        contextIsolation?: boolean;
+        nodeIntegration?: boolean;
+        preload?: string;
+      };
+    };
+    // preload 需要 require("./ipc/channels")；sandbox:true 会让该相对 require 失败，
+    // 导致 window.neoTTS 整体缺失（getPathForFile / 文件对话框 / 更新入口全部失效）。
+    expect(options.webPreferences?.sandbox).toBe(false);
+    expect(options.webPreferences?.contextIsolation).toBe(true);
+    expect(options.webPreferences?.nodeIntegration).toBe(false);
+    expect(options.webPreferences?.preload).toContain("preload.js");
+  });
 });

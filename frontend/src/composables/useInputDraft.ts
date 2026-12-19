@@ -4,7 +4,7 @@ import type { Router } from 'vue-router'
 const STORAGE_KEY = 'neo-tts-input-draft'
 
 export type InputDraftSource = 'manual' | 'applied_text' | 'input_handoff'
-export type InputTextLanguage = 'auto' | 'zh' | 'en' | 'ja' | 'ko'
+export type InputTextLanguage = 'auto' | 'zh' | 'en' | 'ja'
 
 interface InputDraftEnvelope {
   text: string
@@ -21,6 +21,7 @@ const lastSentToSessionRevision = ref<number | null>(null)
 const source = ref<InputDraftSource>('manual')
 const lastSessionInitialText = ref<string | null>(null)
 const textLanguage = ref<InputTextLanguage>('auto')
+const pendingRebuildHandoff = ref(false)
 let hydrated = false
 
 function hasBrowserStorage(): boolean {
@@ -82,8 +83,7 @@ function normalizeEnvelope(raw: unknown): InputDraftEnvelope | null {
     textLanguage:
       candidate.textLanguage === 'zh' ||
       candidate.textLanguage === 'en' ||
-      candidate.textLanguage === 'ja' ||
-      candidate.textLanguage === 'ko'
+      candidate.textLanguage === 'ja'
         ? candidate.textLanguage
         : 'auto',
   }
@@ -157,6 +157,16 @@ export function useInputDraft() {
     return router.push('/workspace')
   }
 
+  function requestRebuildHandoff() {
+    pendingRebuildHandoff.value = true
+  }
+
+  function consumeRebuildHandoff(): boolean {
+    const requested = pendingRebuildHandoff.value
+    pendingRebuildHandoff.value = false
+    return requested
+  }
+
   function markSentToSession(rev: number) {
     lastSentToSessionRevision.value = rev
     persistDraftState()
@@ -202,6 +212,22 @@ export function useInputDraft() {
     persistDraftState()
   }
 
+  /**
+   * 彻底重置当前输入草稿与持久化状态，用于关闭/切换/新建项目或清空起稿内容。
+   */
+  function resetDraft() {
+    text.value = ''
+    draftRevision.value = 0
+    lastSentToSessionRevision.value = null
+    source.value = 'manual'
+    lastSessionInitialText.value = null
+    textLanguage.value = 'auto'
+    pendingRebuildHandoff.value = false
+    if (hasBrowserStorage()) {
+      window.localStorage.removeItem(STORAGE_KEY)
+    }
+  }
+
   return {
     text,
     textLanguage,
@@ -212,6 +238,8 @@ export function useInputDraft() {
     hasUnsent,
     isEmpty,
     sendToWorkspace,
+    requestRebuildHandoff,
+    consumeRebuildHandoff,
     markSentToSession,
     backfillFromAppliedText,
     handoffFromWorkspace,
@@ -219,5 +247,6 @@ export function useInputDraft() {
     restoreLastSessionInitialText,
     setText,
     setTextLanguage,
+    resetDraft,
   }
 }

@@ -1,16 +1,18 @@
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import queue
 import shutil
 import threading
+from typing import Callable, Iterable
 from uuid import uuid4
 
-from backend.app.core.exceptions import EditSessionNotFoundError
+from backend.app.core.exceptions import EditSessionNotFoundError, ExportBlockedPendingRenderError
 from backend.app.inference.audio_processing import build_wav_bytes, float_audio_chunk_to_pcm16_bytes
+from backend.app.inference.editable_types import build_boundary_asset_id
 from backend.app.repositories.edit_session_repository import EditSessionRepository
 from backend.app.schemas.edit_session import (
     CompositionExportRequest,
@@ -24,6 +26,7 @@ from backend.app.schemas.edit_session import (
     SegmentExportRequest,
 )
 from backend.app.services.composition_builder import CompositionBuilder
+from backend.app.services.app_preferences_service import resolve_export_base_name
 from backend.app.services.edit_asset_store import EditAssetStore
 from backend.app.services.subtitle_export_service import SubtitleExportService
 
@@ -38,12 +41,18 @@ class ExportService:
         repository: EditSessionRepository,
         asset_store: EditAssetStore,
         subtitle_export_service: SubtitleExportService | None = None,
+        asset_pinner: Callable[[Iterable[str]], object] | None = None,
         run_jobs_in_background: bool = True,
+        lifecycle_lock: object | None = None,
+        app_preferences: object | None = None,
     ) -> None:
         self._repository = repository
         self._asset_store = asset_store
         self._subtitle_export_service = subtitle_export_service or SubtitleExportService()
+        self._asset_pinner = asset_pinner
         self._run_jobs_in_background = run_jobs_in_background
+        self._lifecycle_lock = lifecycle_lock
+        self._app_preferences = app_preferences
         self._composition_builder = CompositionBuilder()
         self._lock = threading.Lock()
         self._jobs: dict[str, ExportJobResponse] = {}
@@ -124,7 +133,8 @@ class ExportService:
                 progress=0.05,
                 message="正在准备导出目录与清单。",
             )
-            output_manifest = self._export(job)
+            with self._pin_job_assets(job):
+                output_manifest = self._export(job)
         except Exception as exc:
             current_job = self.get_job(export_job_id)
             if current_job is not None and current_job.staging_dir:
@@ -156,7 +166,47 @@ class ExportService:
             staging_dir=None,
         )
 
+    def _pin_job_assets(self, job: ExportJobResponse):
+        if self._asset_pinner is None:
+            return nullcontext()
+        snapshot = self._repository.get_snapshot_by_document_version(job.document_id, job.document_version)
+        asset_ids: set[str] = set()
+        if snapshot is not None:
+            asset_ids.update(segment.render_asset_id for segment in snapshot.segments if segment.render_asset_id)
+            asset_ids.update(snapshot.block_ids)
+            segments_by_id = {segment.segment_id: segment for segment in snapshot.segments}
+            for edge in snapshot.edges:
+                left = segments_by_id.get(edge.left_segment_id)
+                right = segments_by_id.get(edge.right_segment_id)
+                if left is None or right is None or left.render_asset_id is None or right.render_asset_id is None:
+                    continue
+                asset_ids.add(
+                    build_boundary_asset_id(
+                        left_segment_id=edge.left_segment_id,
+                        left_render_version=left.render_version,
+                        right_segment_id=edge.right_segment_id,
+                        right_render_version=right.render_version,
+                        edge_version=edge.edge_version,
+                        boundary_strategy=edge.effective_boundary_strategy or edge.boundary_strategy,
+                    )
+                )
+            if snapshot.composition_manifest_id:
+                asset_ids.add(snapshot.composition_manifest_id)
+            if snapshot.timeline_manifest_id:
+                asset_ids.add(snapshot.timeline_manifest_id)
+        # Pinning is part of the export read transaction.  Do not silently
+        # continue without a pin when the coordinator rejects the request;
+        # otherwise GC could remove an asset while the export is reading it.
+        return self._asset_pinner(asset_ids)
+
     def _create_export_job(
+        self,
+        **kwargs,
+    ) -> ExportJobAcceptedResponse:
+        with self._lifecycle_lock if self._lifecycle_lock is not None else nullcontext():
+            return self._create_export_job_locked(**kwargs)
+
+    def _create_export_job_locked(
         self,
         *,
         export_kind: str,
@@ -172,6 +222,16 @@ class ExportService:
         snapshot = self._repository.get_snapshot_by_document_version(active_session.document_id, document_version)
         if snapshot is None:
             raise EditSessionNotFoundError(f"Document version '{document_version}' not found.")
+        pending_segments = [
+            segment
+            for segment in snapshot.segments
+            if segment.render_status != "ready" or not segment.render_asset_id
+        ]
+        if pending_segments:
+            raise ExportBlockedPendingRenderError(
+                f"存在 {len(pending_segments)} 个待生成段，请先更新音频后再导出。",
+                pending_segment_count=len(pending_segments),
+            )
         if snapshot.timeline_manifest_id is None:
             raise EditSessionNotFoundError("Timeline manifest not found for requested document version.")
 
@@ -240,9 +300,9 @@ class ExportService:
         export_root_dir: Path,
         staging_dir: Path,
     ) -> ExportOutputManifest:
-        export_dir_name = self._build_export_name(job)
+        export_dir_name = self._build_export_name(job, target_dir=export_root_dir, kind="wav", suffix="")
         segment_files: list[str] = []
-        subtitle_file_name = f"{export_dir_name}.srt"
+        subtitle_file_name = f"{self._build_export_name(job, target_dir=export_root_dir, kind='srt', suffix='.srt')}.srt"
         subtitle_payload = self._build_subtitle_export_payload(job=job, snapshot=snapshot, timeline=timeline)
         total_file_count = len(snapshot.segments) + (1 if subtitle_payload is not None else 0) + 1
         for index, segment in enumerate(snapshot.segments, start=1):
@@ -318,7 +378,7 @@ class ExportService:
         export_root_dir: Path,
         staging_dir: Path,
     ) -> ExportOutputManifest:
-        export_name = self._build_export_name(job)
+        export_name = self._build_export_name(job, target_dir=export_root_dir, kind="wav", suffix=".wav")
         blocks = [self._asset_store.load_block_asset(entry.block_asset_id) for entry in timeline.block_entries]
         composition_manifest = self._composition_builder.compose_document(
             document_id=snapshot.document_id,
@@ -339,7 +399,8 @@ class ExportService:
         subtitle_path: Path | None = None
         subtitle_manifest: ExportSubtitleManifest | None = None
         if subtitle_payload is not None:
-            subtitle_path = staging_dir / f"{export_name}.srt"
+            subtitle_name = self._build_export_name(job, target_dir=export_root_dir, kind="srt", suffix=".srt")
+            subtitle_path = staging_dir / f"{subtitle_name}.srt"
             subtitle_path.write_text(subtitle_payload.payload, encoding="utf-8")
             subtitle_manifest = ExportSubtitleManifest(
                 format=subtitle_payload.format,
@@ -393,9 +454,28 @@ class ExportService:
         )
 
     @staticmethod
-    def _build_export_name(job: ExportJobResponse) -> str:
+    def _timestamp_export_name(job: ExportJobResponse) -> str:
         timestamp = job.updated_at.astimezone().strftime("%Y%m%d-%H%M%S-%f")[:-3]
         return f"neo-tts-export-{timestamp}"
+
+    def _build_export_name(
+        self,
+        job: ExportJobResponse,
+        *,
+        target_dir: Path | None = None,
+        kind: str = "wav",
+        suffix: str = ".wav",
+    ) -> str:
+        timestamp_name = self._timestamp_export_name(job)
+        if self._app_preferences is None or target_dir is None:
+            return timestamp_name
+        rule = self._app_preferences.export_rule(kind)
+        return resolve_export_base_name(
+            target_dir=target_dir,
+            rule=rule,
+            timestamp_name=timestamp_name,
+            suffix=suffix,
+        )
 
     def _write_export_manifest(self, export_job_id: str, payload: dict[str, object]) -> Path:
         return self._asset_store.write_formal_json_atomic(

@@ -1,6 +1,7 @@
 export type AppUpdateStatus =
   | "idle"
   | "checking"
+  | "unavailable"
   | "up-to-date"
   | "update-available"
   | "bootstrap-upgrade-required"

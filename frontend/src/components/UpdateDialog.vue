@@ -18,6 +18,10 @@
         当前启动器版本过低，至少需要 {{ state.minBootstrapVersion }} 才能应用此版本更新。
       </p>
 
+      <p v-else-if="state.status === 'unavailable'" class="summary-text">
+        {{ errorSummary }}
+      </p>
+
       <p v-else-if="state.status === 'ready-to-restart'" class="summary-text">
         更新已完成分层 staging，关闭当前应用后即可切换到新版本。
       </p>
@@ -124,6 +128,8 @@ const dialogTitle = computed(() => {
   switch (props.state.status) {
     case "bootstrap-upgrade-required":
       return "需要先升级启动器";
+    case "unavailable":
+      return "在线更新暂不可用";
     case "ready-to-restart":
       return "更新已准备就绪";
     case "downloading":

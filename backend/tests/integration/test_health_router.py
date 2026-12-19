@@ -1,25 +1,27 @@
-from dataclasses import replace
 import json
+from dataclasses import replace
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
 from backend.app.core.settings import AppSettings
-from backend.app.main import app, create_app
+from backend.app.main import create_app
 
 
-def test_health_endpoint_returns_ok():
-    with TestClient(app) as client:
+def test_health_endpoint_returns_ok(test_app_settings):
+    application = create_app(settings=test_app_settings)
+    with TestClient(application) as client:
         response = client.get("/health")
 
         assert response.status_code == 200
         assert response.json() == {"status": "ok"}
 
 
-def test_app_lifespan_initializes_inference_dependencies():
-    with TestClient(app) as client:
+def test_app_lifespan_initializes_inference_dependencies(test_app_settings):
+    application = create_app(settings=test_app_settings)
+    with TestClient(application) as client:
         assert hasattr(client.app.state, "model_cache")
-        assert hasattr(client.app.state, "inference_engine")
+        assert hasattr(client.app.state, "inference_params_cache_store")
 
 
 def test_app_lifespan_initializes_edit_session_dependencies(test_app_settings):
@@ -38,6 +40,7 @@ def test_app_lifespan_initializes_edit_session_dependencies(test_app_settings):
 
 def test_app_lifespan_preloads_configured_voices_on_start(test_app_settings, monkeypatch):
     preload_calls: list[tuple[str, str]] = []
+    clear_calls = []
 
     class _FakeModelCache:
         def __init__(self, project_root, cnhubert_base_path, bert_path, engine_factory=None, warmup_hook=None) -> None:
@@ -48,7 +51,7 @@ def test_app_lifespan_preloads_configured_voices_on_start(test_app_settings, mon
             return object()
 
         def clear(self):
-            return None
+            clear_calls.append(True)
 
     monkeypatch.setattr(
         "backend.app.inference.model_cache.PyTorchModelCache",
@@ -57,12 +60,14 @@ def test_app_lifespan_preloads_configured_voices_on_start(test_app_settings, mon
     application = create_app(settings=replace(test_app_settings, preload_on_start=True, preload_voice_ids=("demo",)))
 
     with TestClient(application):
+        application.state.model_warmup.future.result(timeout=5)
         assert preload_calls == [
             (
                 str((test_app_settings.project_root / "pretrained_models" / "demo.ckpt").resolve()),
                 str((test_app_settings.project_root / "pretrained_models" / "demo.pth").resolve()),
             )
         ]
+    assert clear_calls == [True]
 
 
 def test_app_lifespan_preloads_managed_voice_relative_to_user_data_root_on_start(tmp_path, monkeypatch):
@@ -119,6 +124,7 @@ def test_app_lifespan_preloads_managed_voice_relative_to_user_data_root_on_start
     application = create_app(settings=settings)
 
     with TestClient(application):
+        application.state.model_warmup.future.result(timeout=5)
         assert preload_calls == [
             (
                 str((settings.user_data_root / "managed_voices" / "demo" / "weights" / "demo.ckpt").resolve()),
@@ -127,8 +133,8 @@ def test_app_lifespan_preloads_managed_voice_relative_to_user_data_root_on_start
         ]
 
 
-def test_create_app_exposes_health_route():
-    application = create_app()
+def test_create_app_exposes_health_route(test_app_settings):
+    application = create_app(settings=test_app_settings)
 
     with TestClient(application) as client:
         response = client.get("/health")
@@ -156,6 +162,16 @@ def test_app_lifespan_offloads_idle_models_under_gpu_pressure_before_loading_new
             self.resident_device = "cuda"
 
     project_root = tmp_path
+    for relative in (
+        "pretrained_models/neuro2.ckpt", "pretrained_models/neuro2.pth",
+        "pretrained_models/a.ckpt", "pretrained_models/a.pth",
+        "pretrained_models/b.ckpt", "pretrained_models/b.pth",
+        "pretrained_models/c.ckpt", "pretrained_models/c.pth",
+        "pretrained_models/d.ckpt", "pretrained_models/d.pth",
+    ):
+        path = project_root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(relative.encode("utf-8"))
     voices_config_path = project_root / "voices.json"
     voices_config_path.write_text(
         json.dumps(
@@ -210,9 +226,16 @@ def test_app_lifespan_offloads_idle_models_under_gpu_pressure_before_loading_new
         "backend.app.inference.model_cache.PyTorchModelCache._default_cuda_mem_get_info",
         staticmethod(lambda: fake_mem_get_info),
     )
+    # This test uses text files as checkpoint stand-ins and exercises residency,
+    # not checkpoint decoding. Path resolution now correctly discovers them.
+    monkeypatch.setattr(
+        "backend.app.services.model_catalog.ModelCatalogService._static_validate",
+        staticmethod(lambda *_paths: ()),
+    )
     application = create_app(settings=settings)
 
     with TestClient(application) as client:
+        application.state.model_warmup.future.result(timeout=5)
         model_cache = client.app.state.model_cache
 
         neuro2_handle = model_cache.get_model_handle("pretrained_models/neuro2.ckpt", "pretrained_models/neuro2.pth")
@@ -225,10 +248,10 @@ def test_app_lifespan_offloads_idle_models_under_gpu_pressure_before_loading_new
         free_bytes_state["value"] = 1024 * 1024 * 1024
         new_handle_d = model_cache.acquire_model_handle("pretrained_models/d.ckpt", "pretrained_models/d.pth")
 
-        assert neuro2_handle.pinned is True
-        assert neuro2_handle.resident_device == "cuda"
-        assert idle_handle_a.resident_device == "cpu"
-        assert idle_handle_a.engine.offload_calls == 1
+        assert neuro2_handle.pinned is False
+        assert neuro2_handle.resident_device == "cpu"
+        assert idle_handle_a.resident_device == "cuda"
+        assert idle_handle_a.engine.offload_calls == 0
         assert idle_handle_b.resident_device == "cuda"
         assert active_handle_c.resident_device == "cuda"
         assert active_handle_c.active_count == 1

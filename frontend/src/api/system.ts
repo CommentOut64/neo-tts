@@ -17,6 +17,24 @@ export interface FileSelectResponse {
   path: string | null;
 }
 
+export interface ModelLoadingState {
+  status: "idle" | "loading" | "ready" | "failed" | "stopped";
+  stage: string;
+  model_id: string | null;
+  preferred_model_id: string | null;
+  error: string | null;
+}
+
+export async function getModelLoading(): Promise<ModelLoadingState> {
+  const { data } = await axios.get<ModelLoadingState>("/v1/system/model-loading");
+  return data;
+}
+
+export async function setModelLoading(modelId: string | null): Promise<ModelLoadingState> {
+  const { data } = await axios.put<ModelLoadingState>("/v1/system/model-loading", { preferred_model_id: modelId });
+  return data;
+}
+
 export async function openFolderDialog(
   initialDir?: string,
 ): Promise<string | null> {
@@ -24,6 +42,8 @@ export async function openFolderDialog(
     "/v1/system/dialog/folder",
     {
       params: { initial_dir: initialDir },
+      // 等待用户在系统原生弹窗中选取目录，不应受默认 30s 请求超时中断。
+      timeout: 0,
     },
   );
   return data.path;
@@ -40,6 +60,26 @@ export async function openFileDialog(
         initial_dir: initialDir,
         accept,
       },
+      timeout: 0,
+    },
+  );
+  return data.path;
+}
+
+export async function openSaveFileDialog(options?: {
+  initialDir?: string;
+  suggestedName?: string;
+  accept?: string;
+}): Promise<string | null> {
+  const { data } = await axios.get<FileSelectResponse>(
+    "/v1/system/dialog/save-file",
+    {
+      params: {
+        initial_dir: options?.initialDir,
+        suggested_name: options?.suggestedName,
+        accept: options?.accept ?? ".neo",
+      },
+      timeout: 0,
     },
   );
   return data.path;
@@ -57,6 +97,11 @@ export interface SystemVersionInfo {
 
 export async function getVersion(): Promise<SystemVersionInfo> {
   const { data } = await axios.get<SystemVersionInfo>("/v1/system/version");
+  return data;
+}
+
+export async function openLogsFolder(): Promise<{ ok: boolean; path: string }> {
+  const { data } = await axios.post<{ ok: boolean; path: string }>("/v1/system/open-logs");
   return data;
 }
 

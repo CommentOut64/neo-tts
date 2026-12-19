@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
-from pathlib import Path
 import queue
+from contextlib import nullcontext
+from pathlib import Path
+from typing import Any, Callable, TypeVar
 
 from fastapi import APIRouter, File, Query, Request, UploadFile
 from fastapi.responses import Response, StreamingResponse
@@ -10,8 +13,9 @@ from fastapi.responses import Response, StreamingResponse
 from backend.app.api.reference_audio_upload import (
     validate_reference_audio_filename,
 )
-from backend.app.core.path_resolution import resolve_runtime_path
 from backend.app.core.exceptions import AssetNotFoundError, EditSessionNotFoundError
+from backend.app.core.path_resolution import resolve_runtime_path
+from backend.app.inference.asset_fingerprint import cached_content_sha256
 from backend.app.inference.editable_gateway import (
     CacheBackedEditableInferenceBackend,
     EditableInferenceGateway,
@@ -21,6 +25,8 @@ from backend.app.inference.editable_gateway import (
 from backend.app.repositories.voice_repository import VoiceRepository
 from backend.app.schemas.edit_session import (
     AppendSegmentsRequest,
+    ApplyChangesRequest,
+    ApplyChangesResponse,
     BaselineSnapshotResponse,
     BoundaryAssetResponse,
     CompositionExportRequest,
@@ -30,26 +36,31 @@ from backend.app.schemas.edit_session import (
     CurrentCheckpointResponse,
     EdgeListResponse,
     EditSessionSnapshotResponse,
-    ExportRequest,
+    EditorOperationReceipt,
+    EditorStateResponse,
     ExportJobAcceptedResponse,
     ExportJobResponse,
+    ExportRequest,
     GroupListResponse,
     InitializeEditSessionRequest,
+    MaterializeCheckpointRequest,
+    MaterializeCheckpointResponse,
     MergeSegmentsRequest,
     MoveSegmentRangeRequest,
     PlaybackMapResponse,
     PreviewRequest,
     PreviewResponse,
-    ReorderSegmentsRequest,
     ReferenceAudioUploadResponse,
-    RenderProfilePatchRequest,
-    RenderProfileListResponse,
     RenderJobAcceptedResponse,
     RenderJobResponse,
-    SegmentExportRequest,
+    RenderProfileListResponse,
+    RenderProfilePatchRequest,
+    ReorderSegmentsRequest,
+    ResolveOperationRequest,
     SegmentAssetResponse,
     SegmentBatchRenderProfilePatchRequest,
     SegmentBatchVoiceBindingPatchRequest,
+    SegmentExportRequest,
     SegmentListResponse,
     SplitSegmentRequest,
     StandardizationPreviewRequest,
@@ -61,12 +72,18 @@ from backend.app.schemas.edit_session import (
     VoiceBindingListResponse,
     VoiceBindingPatchRequest,
 )
+from backend.app.schemas.voice import VoiceDefaults
 from backend.app.services.audio_delivery_service import AudioDeliveryService
-from backend.app.services.edit_session_service import EditSessionService
+from backend.app.services.edit_session_service import (
+    EditSessionService,
+    compute_operation_fingerprint,
+)
 from backend.app.services.export_service import ExportService
+from backend.app.services.model_catalog import ModelCatalogService
+from backend.app.services.render_config_resolver import load_workspace_preset_snapshot
+from backend.app.services.voice_binding_identity import VoiceBindingIdentityResolver
 from backend.app.services.render_job_service import RenderJobService
 from backend.app.services.voice_service import VoiceService
-
 
 router = APIRouter(prefix="/v1/edit-session", tags=["edit-session"])
 
@@ -88,6 +105,11 @@ CONFLICT_RESPONSE = {
 GONE_RESPONSE = {
     410: {
         "description": "临时预览资源已过期，需要重新请求 preview。",
+    }
+}
+LOCKED_RESPONSE = {
+    423: {
+        "description": "当前工程处于只读或模型不兼容锁定状态，禁止写操作。",
     }
 }
 
@@ -125,7 +147,8 @@ def _resolve_runtime_model_path(request: Request, raw_path: str) -> str:
 def _build_editable_gateway(
     request: Request,
     *,
-    voice_id: str,
+    voice_id: str | None = None,
+    model_id: str | None = None,
 ) -> EditableInferenceGateway | LazyEditableInferenceGateway | RoutingEditableInferenceGateway:
     existing = getattr(request.app.state, "editable_inference_gateway", None)
     if existing is not None:
@@ -134,21 +157,28 @@ def _build_editable_gateway(
     settings = request.app.state.settings
     model_cache = getattr(request.app.state, "model_cache", None)
     if model_cache is None:
-        from backend.app.inference.model_cache import PyTorchModelCache, build_model_cache_from_settings
+        from backend.app.inference.model_cache import (
+            PyTorchModelCache,
+            build_model_cache_from_settings,
+        )
 
         model_cache = build_model_cache_from_settings(
             settings=settings,
             model_cache_cls=PyTorchModelCache,
         )
         request.app.state.model_cache = model_cache
-    voice_service = _build_voice_service(request)
-    voice = voice_service.get_voice(voice_id)
+    if model_id is not None and model_id != "gpt-sovits-v2":
+        model = _build_model_catalog(request).get_model(model_id)
+        default_cache_key = (model.gpt_path_hint, model.sovits_path_hint)
+    else:
+        voice_service = _build_voice_service(request)
+        voice = voice_service.get_voice(voice_id or "default")
+        default_cache_key = (voice.gpt_path, voice.sovits_path)
     cache: dict[tuple[str, str], EditableInferenceGateway | LazyEditableInferenceGateway] = getattr(
         request.app.state,
         "editable_inference_gateway_cache",
         {},
     )
-    default_cache_key = (voice.gpt_path, voice.sovits_path)
 
     def _build_cached_gateway(gpt_path: str, sovits_path: str) -> LazyEditableInferenceGateway:
         resolved_gpt_path = _resolve_runtime_model_path(request, gpt_path)
@@ -173,29 +203,297 @@ def _build_editable_gateway(
     )
 
 
+def _build_preset_snapshot_resolver(request: Request):
+    asset_store = getattr(request.app.state, "edit_asset_store", None)
+    assets_root = getattr(asset_store, "assets_root", None)
+    if assets_root is None:
+        return None
+    return lambda preset_revision: load_workspace_preset_snapshot(assets_root, preset_revision)
+
+
 def _build_edit_session_service(request: Request) -> EditSessionService:
+    project_service = getattr(request.app.state, "project_session_service", None)
+    repository = request.app.state.edit_session_repository
     return EditSessionService(
-        repository=request.app.state.edit_session_repository,
+        repository=repository,
         asset_store=request.app.state.edit_asset_store,
         runtime=request.app.state.edit_session_runtime,
         voice_service=_build_voice_service(request),
+        capability_provider=lambda: getattr(project_service, "current_capability", {"edit": True}),
+        model_catalog=_build_model_catalog(request),
+        preset_snapshot_resolver=_build_preset_snapshot_resolver(request),
+        project_identity_provider=(
+            project_service.current_identity
+            if project_service is not None and hasattr(project_service, "current_identity")
+            else None
+        ),
+        state_revision_provider=repository.get_state_revision,
     )
 
 
-def _build_render_job_service(request: Request, *, voice_id: str | None = None) -> RenderJobService:
+_TModel = TypeVar("_TModel")
+
+
+def _extract_fenced_headers(request: Request) -> tuple[str | None, int | None]:
+    raw_id = request.headers.get("x-client-request-id")
+    client_request_id = raw_id.strip() if raw_id and raw_id.strip() else None
+    raw_rev = request.headers.get("x-expected-state-revision")
+    expected_rev: int | None = None
+    if raw_rev is not None and raw_rev.strip() != "":
+        try:
+            expected_rev = int(raw_rev.strip())
+        except ValueError as exc:
+            raise ValueError("Invalid X-Expected-State-Revision header.") from exc
+    return client_request_id, expected_rev
+
+
+def _attach_fenced_headers(
+    response: Response,
+    client_request_id: str | None,
+    state_revision: int,
+) -> None:
+    if client_request_id:
+        response.headers["X-Client-Request-Id"] = client_request_id
+    response.headers["X-State-Revision"] = str(state_revision)
+
+
+def _execute_fenced_edit_op(
+    request: Request,
+    response: Response,
+    *,
+    action: str,
+    route: str,
+    target: dict[str, Any] | None,
+    body: Any,
+    response_model: type[_TModel],
+    expected_document_id: str | None = None,
+    expected_document_version: int | None = None,
+    increment_revision_on_accept: bool = False,
+    executor: Callable[[], _TModel],
+) -> _TModel:
+    repository = request.app.state.edit_session_repository
+    runtime = request.app.state.edit_session_runtime
+    client_request_id, expected_rev = _extract_fenced_headers(request)
+
+    if client_request_id is None:
+        result = executor()
+        if increment_revision_on_accept:
+            new_rev = repository.increment_state_revision()
+            _attach_fenced_headers(response, None, new_rev)
+        else:
+            _attach_fenced_headers(response, None, repository.get_state_revision())
+        return result
+
+    fingerprint = compute_operation_fingerprint(
+        method=request.method,
+        route=route,
+        target=target,
+        body=body,
+    )
+    session_service = _build_edit_session_service(request)
+    with runtime.lifecycle_lock:
+        # R4: 将围栏登记、业务提交与操作回执落盘合并至同一可重入 SQLite 事务，
+        # 保证同步提交与回执原子成功或一同回滚，消除“快照已提交但回执未落盘”的崩溃窗口
+        with repository.transaction():
+            existing = session_service.begin_fenced_operation(
+                client_request_id=client_request_id,
+                action=action,
+                fingerprint=fingerprint,
+                expected_state_revision=expected_rev,
+                expected_document_id=expected_document_id,
+                expected_document_version=expected_document_version,
+            )
+            if existing is not None:
+                _attach_fenced_headers(
+                    response,
+                    client_request_id,
+                    existing.result_state_revision
+                    if existing.result_state_revision is not None
+                    else repository.get_state_revision(),
+                )
+                if existing.response_payload is not None:
+                    return response_model.model_validate(existing.response_payload)  # type: ignore[attr-defined]
+                raise ValueError(f"Operation '{client_request_id}' is still in progress ({existing.status}).")
+
+            result = executor()
+
+            now = datetime.now(timezone.utc)
+            dumped = result.model_dump(mode="json")  # type: ignore[attr-defined]
+            job_obj = getattr(result, "job", None)
+            id_mapping = dict(getattr(result, "id_mapping", {}) or {})
+            active_session = repository.get_active_session()
+            final_rev = (
+                repository.increment_state_revision()
+                if increment_revision_on_accept
+                else repository.get_state_revision()
+            )
+            if job_obj is not None:
+                receipt = EditorOperationReceipt(
+                    client_request_id=client_request_id,
+                    action=action,
+                    fingerprint=fingerprint,
+                    expected_state_revision=expected_rev,
+                    expected_document_id=expected_document_id,
+                    expected_document_version=expected_document_version,
+                    status="accepted",
+                    outcome=None,
+                    job_id=job_obj.job_id,
+                    id_mapping=id_mapping,
+                    result_state_revision=final_rev,
+                    result_document_id=getattr(job_obj, "document_id", None)
+                    or (active_session.document_id if active_session else None),
+                    result_document_version=getattr(result, "document_version", None),
+                    committed=False,
+                    response_payload=dumped,
+                    created_at=now,
+                    updated_at=now,
+                )
+            else:
+                receipt = EditorOperationReceipt(
+                    client_request_id=client_request_id,
+                    action=action,
+                    fingerprint=fingerprint,
+                    expected_state_revision=expected_rev,
+                    expected_document_id=expected_document_id,
+                    expected_document_version=expected_document_version,
+                    status="finished",
+                    outcome="applied",
+                    job_id=None,
+                    id_mapping=id_mapping,
+                    result_state_revision=final_rev,
+                    result_document_id=getattr(result, "document_id", None)
+                    or (active_session.document_id if active_session else None),
+                    result_document_version=getattr(result, "document_version", None),
+                    result_snapshot_id=getattr(result, "head_snapshot_id", None)
+                    or (active_session.head_snapshot_id if active_session else None),
+                    committed=True,
+                    response_payload=dumped,
+                    created_at=now,
+                    updated_at=now,
+                )
+            repository.upsert_operation_receipt(receipt)
+
+        _attach_fenced_headers(response, client_request_id, final_rev)
+        return result
+
+
+def _build_model_catalog(request: Request) -> ModelCatalogService:
+    existing = getattr(request.app.state, "model_catalog", None)
+    if existing is not None:
+        return existing
+    settings = request.app.state.settings
+    try:
+        voices = VoiceRepository(config_path=settings.voices_config_path, settings=settings).list_voices()
+    except Exception:
+        voices = []
+    catalog = ModelCatalogService(
+        user_data_root=settings.user_data_root,
+        builtin_voices=voices,
+        resolve_path=lambda value: resolve_runtime_path(
+            value,
+            project_root=settings.project_root,
+            user_data_root=settings.user_data_root,
+            resources_root=settings.resources_root,
+            managed_voices_dir=settings.managed_voices_dir,
+        ),
+        max_preset_audio_bytes=getattr(settings, "max_preset_audio_bytes", 20 * 1024 * 1024),
+    )
+    request.app.state.model_catalog = catalog
+    return catalog
+
+
+def _build_render_job_service(
+    request: Request,
+    *,
+    voice_id: str | None = None,
+    model_id: str | None = None,
+) -> RenderJobService:
     if voice_id is None:
         active_session = request.app.state.edit_session_repository.get_active_session()
         if active_session is None or active_session.initialize_request is None:
             raise EditSessionNotFoundError("Active edit session not found.")
         voice_id = active_session.initialize_request.voice_id
+        if model_id is None:
+            model_id = active_session.initialize_request.model_id
+    elif model_id is None:
+        repo = getattr(request.app.state, "edit_session_repository", None)
+        if repo is not None and hasattr(repo, "get_active_session"):
+            active_session = repo.get_active_session()
+            if active_session is not None and active_session.initialize_request is not None:
+                model_id = active_session.initialize_request.model_id
+    catalog = _build_model_catalog(request)
+    snapshot_resolver = _build_preset_snapshot_resolver(request)
+
+    def freeze_identity(body: InitializeEditSessionRequest) -> InitializeEditSessionRequest:
+        if body.model_id != "gpt-sovits-v2":
+            model, preset = catalog.resolve(
+                model_id=body.model_id,
+                model_revision=body.model_revision,
+                preset_id=body.preset_id,
+                preset_revision=body.preset_revision,
+            )
+            if preset.speaker_reference_audio_sha256:
+                actual_audio_sha = cached_content_sha256(_resolve_runtime_model_path(request, preset.speaker_reference_audio_path))
+                if actual_audio_sha != preset.speaker_reference_audio_sha256:
+                    raise ValueError("Preset reference audio changed; update its catalog preset before generating")
+        else:
+            voice = _build_voice_service(request).get_voice(body.voice_id)
+            model, preset = catalog.resolve(model_id=voice.name, preset_id=f"{voice.name}:default")
+            current_reference = (
+                _resolve_runtime_model_path(request, voice.ref_audio), voice.ref_text, voice.ref_lang,
+            )
+            registered_reference = (
+                _resolve_runtime_model_path(request, preset.speaker_reference_audio_path),
+                preset.speaker_reference_text, preset.speaker_reference_language,
+            )
+            if current_reference != registered_reference or voice.defaults != VoiceDefaults.model_validate(preset.defaults):
+                raise ValueError("Voice defaults changed; update its catalog preset before generating")
+            actual_voice_hashes = (
+                cached_content_sha256(_resolve_runtime_model_path(request, voice.gpt_path)),
+                cached_content_sha256(_resolve_runtime_model_path(request, voice.sovits_path)),
+            )
+            if actual_voice_hashes != (model.gpt_content_sha256, model.sovits_content_sha256):
+                raise ValueError("Voice weights changed; register their current model revision before generating")
+        actual_model_hashes = (
+            cached_content_sha256(_resolve_runtime_model_path(request, model.gpt_path_hint)),
+            cached_content_sha256(_resolve_runtime_model_path(request, model.sovits_path_hint)),
+        )
+        if actual_model_hashes != (model.gpt_content_sha256, model.sovits_content_sha256):
+            raise ValueError("Model weights changed; register their current model revision before generating")
+        identity = {
+            "voice_id": body.voice_id or model.model_id,
+            "model_id": model.model_id,
+            "model_revision": model.model_revision,
+            "preset_id": preset.preset_id,
+            "preset_revision": preset.preset_revision,
+        }
+        if body.reference_source == "preset":
+            # The prepared request may contain the legacy voice's reference. The
+            # catalog preset is authoritative once the model identity is frozen.
+            identity.update(reference_audio_path=preset.speaker_reference_audio_path,
+                            reference_text=preset.speaker_reference_text,
+                            reference_language=preset.speaker_reference_language)
+        return body.model_copy(update=identity)
+    binding_identity_resolver = VoiceBindingIdentityResolver(
+        catalog=catalog,
+        voice_service=_build_edit_session_service(request),
+        resolve_path=lambda path: _resolve_runtime_model_path(request, path),
+        preset_snapshot_resolver=snapshot_resolver,
+    ) if getattr(request.app.state, "editable_inference_gateway", None) is None else None
     return RenderJobService(
         repository=request.app.state.edit_session_repository,
         asset_store=request.app.state.edit_asset_store,
         runtime=request.app.state.edit_session_runtime,
-        inference_runtime=request.app.state.inference_runtime,
         session_service=_build_edit_session_service(request),
-        gateway=_build_editable_gateway(request, voice_id=voice_id),
+        gateway=_build_editable_gateway(request, voice_id=voice_id, model_id=model_id),
         audio_delivery_service=AudioDeliveryService(),
+        asset_pinner=getattr(getattr(request.app.state, "project_session_service", None), "pin_assets", None),
+        capability_provider=lambda: getattr(getattr(request.app.state, "project_session_service", None), "current_capability", {"edit": True}),
+        model_catalog=catalog,
+        initialize_identity_resolver=freeze_identity if getattr(request.app.state, "editable_inference_gateway", None) is None else None,
+        voice_binding_identity_resolver=binding_identity_resolver,
+        stored_voice_binding_validator=binding_identity_resolver.validate_stored if binding_identity_resolver is not None else None,
+        preset_snapshot_resolver=snapshot_resolver,
     )
 
 
@@ -207,10 +505,13 @@ def _build_readonly_render_job_service(request: Request) -> RenderJobService:
         repository=request.app.state.edit_session_repository,
         asset_store=request.app.state.edit_asset_store,
         runtime=request.app.state.edit_session_runtime,
-        inference_runtime=request.app.state.inference_runtime,
         session_service=_build_edit_session_service(request),
         gateway=gateway,
         audio_delivery_service=AudioDeliveryService(),
+        asset_pinner=getattr(getattr(request.app.state, "project_session_service", None), "pin_assets", None),
+        capability_provider=lambda: getattr(getattr(request.app.state, "project_session_service", None), "current_capability", {"edit": True}),
+        model_catalog=_build_model_catalog(request),
+        preset_snapshot_resolver=_build_preset_snapshot_resolver(request),
         run_jobs_in_background=False,
     )
 
@@ -231,14 +532,21 @@ def _stream_audio_asset(
     expires_at=None,
     download: bool = False,
 ) -> Response:
-    return _build_audio_delivery_service().build_streaming_response(
-        request=request,
-        asset_path=asset_path,
-        content_type="audio/wav",
-        etag=etag,
-        expires_at=expires_at,
-        download=download,
+    project_session = getattr(request.app.state, "project_session_service", None)
+    pin_context = (
+        project_session.pin_assets([asset_path.name])
+        if project_session is not None
+        else nullcontext()
     )
+    with pin_context:
+        return _build_audio_delivery_service().build_streaming_response(
+            request=request,
+            asset_path=asset_path,
+            content_type="audio/wav",
+            etag=etag,
+            expires_at=expires_at,
+            download=download,
+        )
 
 
 def _build_formal_audio_descriptor(request: Request, *, asset_id: str, asset_path: Path):
@@ -283,9 +591,10 @@ def _should_close_export_event_stream(event_type: str, payload: dict) -> bool:
 @router.post(
     "/reference-audio",
     response_model=ReferenceAudioUploadResponse,
-    summary="上传临时参考音频",
-    description="上传参考音频文件并返回可用于 edit-session 的临时路径。",
+    summary="上传临时参考音频（已废弃）",
+    description="已废弃：新链路请改用模型下预设创建接口并绑定 `(model_id, preset_id)`。",
     responses=BAD_REQUEST_RESPONSE,
+    deprecated=True,
 )
 async def upload_reference_audio(
     request: Request,
@@ -319,9 +628,24 @@ async def upload_reference_audio(
     ),
     responses={**BAD_REQUEST_RESPONSE, **CONFLICT_RESPONSE},
 )
-def initialize_edit_session(request: Request, body: InitializeEditSessionRequest) -> RenderJobAcceptedResponse:
-    service = _build_render_job_service(request, voice_id=body.voice_id)
-    return service.create_initialize_job(body)
+def initialize_edit_session(
+    request: Request,
+    response: Response,
+    body: InitializeEditSessionRequest,
+) -> RenderJobAcceptedResponse:
+    return _execute_fenced_edit_op(
+        request,
+        response,
+        action="initialize",
+        route="/v1/edit-session/initialize",
+        target=None,
+        body=body.model_dump(mode="json"),
+        response_model=RenderJobAcceptedResponse,
+        increment_revision_on_accept=True,
+        executor=lambda: _build_render_job_service(
+            request, voice_id=body.voice_id, model_id=body.model_id
+        ).create_initialize_job(body),
+    )
 
 
 @router.post(
@@ -333,8 +657,20 @@ def initialize_edit_session(request: Request, body: InitializeEditSessionRequest
     responses={**BAD_REQUEST_RESPONSE, **CONFLICT_RESPONSE},
 )
 def create_render_job(request: Request, body: InitializeEditSessionRequest) -> RenderJobAcceptedResponse:
-    service = _build_render_job_service(request, voice_id=body.voice_id)
+    service = _build_render_job_service(request, voice_id=body.voice_id, model_id=body.model_id)
     return service.create_initialize_job(body)
+
+
+@router.get(
+    "/editor-state",
+    response_model=EditorStateResponse,
+    summary="单次一致性读取编辑区完整状态",
+    description=(
+        "在单次一致快照边界下返回正式资源、时间线、历史、活动作业、checkpoint 及其完整工作快照投影。"
+    ),
+)
+def get_editor_state(request: Request) -> EditorStateResponse:
+    return _build_edit_session_service(request).get_editor_state()
 
 
 @router.get(
@@ -381,6 +717,58 @@ def get_current_checkpoint(request: Request) -> CurrentCheckpointResponse:
 
 
 @router.get(
+    "/operations/{client_request_id}",
+    response_model=EditorOperationReceipt,
+    summary="查询关键写操作回执",
+    description="按客户端请求 ID 查询回执状态与精确结果；不存在返回 404，查询不修改状态且无活动会话也可查。",
+    responses=NOT_FOUND_RESPONSE,
+)
+def get_operation_receipt(client_request_id: str, request: Request) -> EditorOperationReceipt:
+    return _build_edit_session_service(request).get_operation_receipt(client_request_id)
+
+
+@router.post(
+    "/operations/{client_request_id}/resolve",
+    response_model=EditorOperationReceipt,
+    summary="原子封口未登记的关键写请求",
+    description="仅当请求 ID 尚未登记时原子写入 not_applied 封口记录；若已登记则原样返回当前回执。",
+)
+def resolve_operation(
+    client_request_id: str,
+    body: ResolveOperationRequest,
+    request: Request,
+) -> EditorOperationReceipt:
+    return _build_edit_session_service(request).resolve_operation(client_request_id, body)
+
+
+@router.post(
+    "/checkpoints/{checkpoint_id}/materialize",
+    response_model=MaterializeCheckpointResponse,
+    summary="将 checkpoint 物化为可编辑待渲染正式态",
+    description="保留 checkpoint 完整工作快照内容与已完成前缀资产，清除旧 checkpoint 续跑资格并提交新版本正式 head。",
+    responses={**NOT_FOUND_RESPONSE, **CONFLICT_RESPONSE},
+)
+def materialize_checkpoint(
+    checkpoint_id: str,
+    body: MaterializeCheckpointRequest,
+    request: Request,
+    response: Response,
+) -> MaterializeCheckpointResponse:
+    return _execute_fenced_edit_op(
+        request,
+        response,
+        action="materialize_checkpoint",
+        route=f"/v1/edit-session/checkpoints/{checkpoint_id}/materialize",
+        target={"checkpoint_id": checkpoint_id},
+        body=body.model_dump(mode="json"),
+        response_model=MaterializeCheckpointResponse,
+        expected_document_id=body.document_id,
+        expected_document_version=body.base_document_version,
+        executor=lambda: _build_edit_session_service(request).materialize_checkpoint(checkpoint_id, body),
+    )
+
+
+@router.get(
     "/groups",
     response_model=GroupListResponse,
     summary="列出段分组",
@@ -419,9 +807,35 @@ def get_voice_bindings(request: Request) -> VoiceBindingListResponse:
     summary="结束当前编辑会话",
     description="安全结束当前活动 edit-session；若存在 active render job，会先请求取消并等待作业收口，再清空会话记录与本地编辑资产。",
 )
-def delete_session(request: Request) -> Response:
-    _build_edit_session_service(request).delete_session()
-    return Response(status_code=204)
+def delete_session(
+    request: Request,
+    document_id: str | None = Query(default=None),
+    base_document_version: int | None = Query(default=None),
+) -> Response:
+    client_request_id, expected_rev = _extract_fenced_headers(request)
+    fingerprint = (
+        compute_operation_fingerprint(
+            method="DELETE",
+            route="/v1/edit-session",
+            target={
+                "document_id": document_id,
+                "base_document_version": base_document_version,
+            },
+            body=None,
+        )
+        if client_request_id is not None
+        else None
+    )
+    new_rev = _build_edit_session_service(request).delete_session(
+        client_request_id=client_request_id,
+        expected_state_revision=expected_rev,
+        expected_document_id=document_id,
+        expected_document_version=base_document_version,
+        fingerprint=fingerprint,
+    )
+    resp = Response(status_code=204)
+    _attach_fenced_headers(resp, client_request_id, new_rev)
+    return resp
 
 
 @router.post(
@@ -432,8 +846,104 @@ def delete_session(request: Request) -> Response:
     description="创建一个恢复基线作业，将当前 head 回滚到 baseline 的内容并提交为新的 document_version。",
     responses={**NOT_FOUND_RESPONSE, **CONFLICT_RESPONSE},
 )
-def restore_baseline(request: Request) -> RenderJobAcceptedResponse:
-    return _build_render_job_service(request).create_restore_baseline_job()
+def restore_baseline(
+    request: Request,
+    response: Response,
+    document_id: str | None = Query(default=None),
+    base_document_version: int | None = Query(default=None),
+) -> RenderJobAcceptedResponse:
+    return _execute_fenced_edit_op(
+        request,
+        response,
+        action="restore_baseline",
+        route="/v1/edit-session/restore-baseline",
+        target={"document_id": document_id, "base_document_version": base_document_version},
+        body=None,
+        response_model=RenderJobAcceptedResponse,
+        expected_document_id=document_id,
+        expected_document_version=base_document_version,
+        executor=lambda: _build_render_job_service(request).create_restore_baseline_job(),
+    )
+
+
+@router.post(
+    "/apply-changes",
+    response_model=ApplyChangesResponse,
+    summary="原子应用编辑变更",
+    description="将待处理段文本/参数/停顿批量操作原子提交到 edit-session；若包含需要重推理的变更则入队后台作业，仅改停顿或只增删空结果可直接即时提交。",
+    responses={**NOT_FOUND_RESPONSE, **CONFLICT_RESPONSE, **LOCKED_RESPONSE},
+)
+def apply_changes(
+    request: Request,
+    response: Response,
+    body: ApplyChangesRequest,
+) -> ApplyChangesResponse:
+    return _execute_fenced_edit_op(
+        request,
+        response,
+        action="apply_changes",
+        route="/v1/edit-session/apply-changes",
+        target={"document_id": body.document_id},
+        body=body.model_dump(mode="json"),
+        response_model=ApplyChangesResponse,
+        expected_document_id=body.document_id,
+        expected_document_version=body.base_document_version,
+        executor=lambda: _build_render_job_service(request).apply_changes(body),
+    )
+
+
+@router.post(
+    "/undo",
+    response_model=EditSessionSnapshotResponse,
+    summary="撤销上一步编辑快照",
+    description="从快照栈恢复上一历史版本（O(1) 零重推理），若引用音频仍存在则直接还原。",
+    responses={**NOT_FOUND_RESPONSE, **CONFLICT_RESPONSE, **LOCKED_RESPONSE},
+)
+def undo_edit_session(
+    request: Request,
+    response: Response,
+    document_id: str | None = Query(default=None),
+    base_document_version: int | None = Query(default=None),
+) -> EditSessionSnapshotResponse:
+    return _execute_fenced_edit_op(
+        request,
+        response,
+        action="undo",
+        route="/v1/edit-session/undo",
+        target={"document_id": document_id, "base_document_version": base_document_version},
+        body=None,
+        response_model=EditSessionSnapshotResponse,
+        expected_document_id=document_id,
+        expected_document_version=base_document_version,
+        executor=lambda: _build_render_job_service(request).undo(),
+    )
+
+
+@router.post(
+    "/redo",
+    response_model=EditSessionSnapshotResponse,
+    summary="重做下一步编辑快照",
+    description="在快照栈中前进一步恢复历史版本（O(1) 零重推理）。",
+    responses={**NOT_FOUND_RESPONSE, **CONFLICT_RESPONSE, **LOCKED_RESPONSE},
+)
+def redo_edit_session(
+    request: Request,
+    response: Response,
+    document_id: str | None = Query(default=None),
+    base_document_version: int | None = Query(default=None),
+) -> EditSessionSnapshotResponse:
+    return _execute_fenced_edit_op(
+        request,
+        response,
+        action="redo",
+        route="/v1/edit-session/redo",
+        target={"document_id": document_id, "base_document_version": base_document_version},
+        body=None,
+        response_model=EditSessionSnapshotResponse,
+        expected_document_id=document_id,
+        expected_document_version=base_document_version,
+        executor=lambda: _build_render_job_service(request).redo(),
+    )
 
 
 @router.get(
@@ -827,8 +1337,29 @@ def patch_segment(request: Request, segment_id: str, body: UpdateSegmentRequest)
     description="基于当前 head snapshot 已提交的配置，重新渲染指定段。",
     responses={**NOT_FOUND_RESPONSE, **CONFLICT_RESPONSE},
 )
-def rerender_segment(request: Request, segment_id: str) -> RenderJobAcceptedResponse:
-    return _build_render_job_service(request).create_rerender_segment_job(segment_id)
+def rerender_segment(
+    request: Request,
+    response: Response,
+    segment_id: str,
+    document_id: str | None = Query(default=None),
+    base_document_version: int | None = Query(default=None),
+) -> RenderJobAcceptedResponse:
+    return _execute_fenced_edit_op(
+        request,
+        response,
+        action="rerender_segment",
+        route=f"/v1/edit-session/segments/{segment_id}/rerender",
+        target={
+            "segment_id": segment_id,
+            "document_id": document_id,
+            "base_document_version": base_document_version,
+        },
+        body=None,
+        response_model=RenderJobAcceptedResponse,
+        expected_document_id=document_id,
+        expected_document_version=base_document_version,
+        executor=lambda: _build_render_job_service(request).create_rerender_segment_job(segment_id),
+    )
 
 
 @router.post(
@@ -1153,19 +1684,24 @@ def get_render_job(request: Request, job_id: str) -> RenderJobResponse:
 def stream_render_job_events(request: Request, job_id: str) -> StreamingResponse:
     runtime = request.app.state.edit_session_runtime
     repository = request.app.state.edit_session_repository
-    current_job = runtime.get_job(job_id)
-    stored_job = repository.get_render_job(job_id)
+    # 在同一把锁内获取快照并注册订阅者，避免活跃作业在检查与订阅之间完成而丢事件。
+    current_job, subscriber = runtime.subscribe_with_snapshot(job_id)
+    stored_job = repository.get_render_job(job_id) if current_job is None else None
     if current_job is None and stored_job is None:
+        runtime.unsubscribe(job_id, subscriber)
         raise EditSessionNotFoundError(f"Render job '{job_id}' not found.")
 
-    subscriber = runtime.subscribe(job_id)
+    current_payload = current_job.model_dump(mode="json") if current_job is not None else None
+    is_live_job = current_payload is not None and not _is_terminal_job_payload(current_payload)
 
     def event_stream():
         try:
-            if current_job is None and stored_job is not None:
+            if is_live_job and current_payload is not None:
+                yield _encode_sse_event("job_state_changed", current_payload)
+            elif current_job is None and stored_job is not None:
                 payload = stored_job.model_dump(mode="json")
                 yield _encode_sse_event("job_state_changed", payload)
-                if _is_terminal_job_payload(stored_job.model_dump(mode="json")):
+                if _is_terminal_job_payload(payload):
                     return
             while True:
                 try:
@@ -1227,6 +1763,26 @@ def pause_render_job(request: Request, job_id: str) -> RenderJobResponse:
     description="从当前可恢复 checkpoint 创建一个新的 resume 作业，继续完成剩余段的渲染。",
     responses={**NOT_FOUND_RESPONSE, **CONFLICT_RESPONSE},
 )
-def resume_render_job(request: Request, job_id: str) -> RenderJobAcceptedResponse:
-    service = _build_render_job_service(request)
-    return service.create_resume_job(job_id)
+def resume_render_job(
+    request: Request,
+    response: Response,
+    job_id: str,
+    document_id: str | None = Query(default=None),
+    base_document_version: int | None = Query(default=None),
+) -> RenderJobAcceptedResponse:
+    return _execute_fenced_edit_op(
+        request,
+        response,
+        action="resume_render_job",
+        route=f"/v1/edit-session/render-jobs/{job_id}/resume",
+        target={
+            "job_id": job_id,
+            "document_id": document_id,
+            "base_document_version": base_document_version,
+        },
+        body=None,
+        response_model=RenderJobAcceptedResponse,
+        expected_document_id=document_id,
+        expected_document_version=base_document_version,
+        executor=lambda: _build_render_job_service(request).create_resume_job(job_id),
+    )

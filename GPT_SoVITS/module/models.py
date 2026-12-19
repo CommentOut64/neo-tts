@@ -10,7 +10,6 @@ from torch.nn import functional as F
 from GPT_SoVITS.module import commons
 from GPT_SoVITS.module import modules
 from GPT_SoVITS.module import attentions
-from GPT_SoVITS.f5_tts.model import DiT
 from torch.nn import Conv1d, ConvTranspose1d, Conv2d
 from torch.nn.utils import weight_norm, remove_weight_norm, spectral_norm
 from GPT_SoVITS.module.commons import init_weights, get_padding
@@ -211,7 +210,7 @@ class TextEncoder(nn.Module):
 
         self.proj = nn.Conv1d(hidden_channels, out_channels * 2, 1)
 
-    def forward(self, y, y_lengths, text, text_lengths, ge, speed=1, test=None, result_length:int=None, overlap_frames:torch.Tensor=None, padding_length:int=None):
+    def forward(self, y, y_lengths, text, text_lengths, ge, speed=1, test=None, result_length:int=None, overlap_frames:torch.Tensor=None, padding_length:int=None, window_mode:str="suffix"):
         y_mask = torch.unsqueeze(commons.sequence_mask(y_lengths, y.size(2)), 1).to(y.dtype)
 
         y = self.ssl_proj(y * y_mask) * y_mask
@@ -227,25 +226,33 @@ class TextEncoder(nn.Module):
 
         y = self.encoder2(y * y_mask, y_mask)
 
-        if padding_length is not None and padding_length!=0:
-            y = y[:, :, :-padding_length]
-            y_mask = y_mask[:, :, :-padding_length]
+        if window_mode == "prefix":
+            # 边界前缀已在编码阶段利用完整右侧上下文，此处必须从头部截取而非尾部
+            if result_length is not None:
+                y = y[:, :, :result_length]
+                y_mask = y_mask[:, :, :result_length]
+        else:
+            if padding_length is not None and padding_length!=0:
+                y = y[:, :, :-padding_length]
+                y_mask = y_mask[:, :, :-padding_length]
 
-        if result_length is not None:
-            y = y[:, :, -result_length:]
-            y_mask = y_mask[:, :, -result_length:]
+            if result_length is not None:
+                y = y[:, :, -result_length:]
+                y_mask = y_mask[:, :, -result_length:]
 
         if overlap_frames is not None:
-            overlap_len = overlap_frames.shape[-1]
-            # Avoid WINDOW dictionary and dynamic sin generation for ONNX
-            # Create window on the fly using tensor ops tied to current device/dtype
-            t = torch.arange(overlap_len * 2, device=y.device, dtype=y.dtype)
-            window = torch.sin(t * (math.pi / (overlap_len * 2)))
+            overlap_len = min(int(overlap_frames.shape[-1]), int(y.shape[-1]))
+            if overlap_len > 0:
+                # Avoid WINDOW dictionary and dynamic sin generation for ONNX
+                # Create window on the fly using tensor ops tied to current device/dtype
+                t = torch.arange(overlap_len * 2, device=y.device, dtype=y.dtype)
+                window = torch.sin(t * (math.pi / (overlap_len * 2)))
+                overlap_slice = overlap_frames[:, :, -overlap_len:].to(device=y.device, dtype=y.dtype)
 
-            y[:,:,:overlap_len] = (
-                window[:overlap_len].view(1, 1, -1) * y[:,:,:overlap_len]
-                + window[overlap_len:].view(1, 1, -1) * overlap_frames
-            )
+                y[:,:,:overlap_len] = (
+                    window[:overlap_len].view(1, 1, -1) * y[:,:,:overlap_len]
+                    + window[overlap_len:].view(1, 1, -1) * overlap_slice
+                )
             
         y_ = y
         y_mask_ = y_mask
@@ -500,7 +507,6 @@ class Generator(torch.nn.Module):
         return x
 
     def remove_weight_norm(self):
-        print("Removing weight norm...")
         for l in self.ups:
             remove_weight_norm(l)
         for l in self.resblocks:
@@ -1040,30 +1046,43 @@ class SynthesizerTrn(nn.Module):
         return o
 
     @torch.no_grad()
-    def decode_with_trace(self, codes, text, refer, noise_scale=0.5, speed=1, sv_emb=None):
-        def get_ge(refer, sv_emb):
-            ge = None
-            if refer is not None:
-                refer_len = torch.tensor(refer.size(2), device=refer.device).unsqueeze(0)
-                refer_mask = torch.unsqueeze(commons.sequence_mask(refer_len, refer.size(2)), 1).to(refer.dtype)
-                if self.version == "v1":
-                    ge = self.ref_enc(refer * refer_mask, refer_mask)
-                else:
-                    ge = self.ref_enc(refer[:, :704] * refer_mask, refer_mask)
-                if self.is_v2pro:
-                    sv_emb = self.sv_emb(sv_emb)
-                    ge += sv_emb.unsqueeze(-1)
-                    ge = self.prelu(ge)
+    def compute_reference_ge(self, refer, sv_emb=None):
+        """S4-B1.3: 计算参考音频的 conditioning 向量 (ge, ge_enc)，供缓存复用。"""
+        def _single_ge(_refer, _sv_emb):
+            if _refer is None:
+                return None
+            refer_len = torch.tensor(_refer.size(2), device=_refer.device).unsqueeze(0)
+            refer_mask = torch.unsqueeze(commons.sequence_mask(refer_len, _refer.size(2)), 1).to(_refer.dtype)
+            if self.version == "v1":
+                ge = self.ref_enc(_refer * refer_mask, refer_mask)
+            else:
+                ge = self.ref_enc(_refer[:, :704] * refer_mask, refer_mask)
+            if self.is_v2pro:
+                _sv_emb = self.sv_emb(_sv_emb)
+                ge = ge + _sv_emb.unsqueeze(-1)
+                ge = self.prelu(ge)
             return ge
 
         if type(refer) == list:
-            ges = []
-            for idx, _refer in enumerate(refer):
-                ge = get_ge(_refer, sv_emb[idx] if self.is_v2pro else None)
-                ges.append(ge)
+            ges = [
+                _single_ge(_refer, sv_emb[idx] if self.is_v2pro else None)
+                for idx, _refer in enumerate(refer)
+            ]
             ge = torch.stack(ges, 0).mean(0)
         else:
-            ge = get_ge(refer, sv_emb)
+            ge = _single_ge(refer, sv_emb)
+        ge_enc = self.ge_to512(ge.transpose(2, 1)).transpose(2, 1) if self.is_v2pro else ge
+        return ge, ge_enc
+
+    @torch.no_grad()
+    def decode_with_trace(self, codes, text, refer, noise_scale=0.5, speed=1, sv_emb=None, *, precomputed_ge=None, precomputed_ge_enc=None):
+        if precomputed_ge is not None:
+            ge = precomputed_ge
+            ge_enc = precomputed_ge_enc if precomputed_ge_enc is not None else (
+                self.ge_to512(ge.transpose(2, 1)).transpose(2, 1) if self.is_v2pro else ge
+            )
+        else:
+            ge, ge_enc = self.compute_reference_ge(refer, sv_emb)
 
         y_lengths = (torch.tensor(codes.shape[2], device=codes.device) * 2).reshape(1)
         text_lengths = torch.tensor(text.shape[-1], device=text.device).reshape(1)
@@ -1076,7 +1095,7 @@ class SynthesizerTrn(nn.Module):
             y_lengths,
             text,
             text_lengths,
-            self.ge_to512(ge.transpose(2, 1)).transpose(2, 1) if self.is_v2pro else ge,
+            ge_enc,
             speed,
         )
         z_p = m_p + torch.randn_like(m_p) * torch.exp(logs_p) * noise_scale
@@ -1085,36 +1104,21 @@ class SynthesizerTrn(nn.Module):
         trace = {
             "encoder_shape": list(y_.shape),
             "encoder_mask_shape": list(y_mask_.shape),
+            "post_speed_frame_count": int(y_mask.shape[-1]),
             "decoder_shape": list(o.shape),
         }
         return o, trace, y_
 
 
     @torch.no_grad()
-    def decode_streaming(self, codes, text, refer, noise_scale=0.5, speed=1, sv_emb=None, result_length:int=None, overlap_frames:torch.Tensor=None, padding_length:int=None):
-        def get_ge(refer, sv_emb):
-            ge = None
-            if refer is not None:
-                refer_lengths = torch.LongTensor([refer.size(2)]).to(refer.device)
-                refer_mask = torch.unsqueeze(commons.sequence_mask(refer_lengths, refer.size(2)), 1).to(refer.dtype)
-                if self.version == "v1":
-                    ge = self.ref_enc(refer * refer_mask, refer_mask)
-                else:
-                    ge = self.ref_enc(refer[:, :704] * refer_mask, refer_mask)
-                if self.is_v2pro:
-                    sv_emb = self.sv_emb(sv_emb)  # B*20480->B*512
-                    ge += sv_emb.unsqueeze(-1)
-                    ge = self.prelu(ge)
-            return ge
-
-        if type(refer) == list:
-            ges = []
-            for idx, _refer in enumerate(refer):
-                ge = get_ge(_refer, sv_emb[idx] if self.is_v2pro else None)
-                ges.append(ge)
-            ge = torch.stack(ges, 0).mean(0)
+    def decode_streaming(self, codes, text, refer, noise_scale=0.5, speed=1, sv_emb=None, result_length:int=None, overlap_frames:torch.Tensor=None, padding_length:int=None, *, precomputed_ge=None, precomputed_ge_enc=None, window_mode:str="suffix"):
+        if precomputed_ge is not None:
+            ge = precomputed_ge
+            ge_enc = precomputed_ge_enc if precomputed_ge_enc is not None else (
+                self.ge_to512(ge.transpose(2, 1)).transpose(2, 1) if self.is_v2pro else ge
+            )
         else:
-            ge = get_ge(refer, sv_emb)
+            ge, ge_enc = self.compute_reference_ge(refer, sv_emb)
 
         # Calculate lengths dynamically from input shapes for ONNX support
         # Using tensor operations instead of Python scalars to avoid constant-folding
@@ -1127,16 +1131,21 @@ class SynthesizerTrn(nn.Module):
             quantized = F.interpolate(quantized, scale_factor=2.0, mode="nearest")
             # quantized has already been expanded onto the decoder frame axis, so
             # boundary window arguments must remain in that same frame unit.
+        enc_kwargs = {
+            "result_length": result_length,
+            "overlap_frames": overlap_frames,
+            "padding_length": padding_length,
+        }
+        if window_mode != "suffix":
+            enc_kwargs["window_mode"] = window_mode
         x, m_p, logs_p, y_mask, y_, y_mask_ = self.enc_p(
             quantized,
             y_lengths,
             text,
             text_lengths,
-            self.ge_to512(ge.transpose(2, 1)).transpose(2, 1) if self.is_v2pro else ge,
+            ge_enc,
             speed,
-            result_length=result_length, 
-            overlap_frames=overlap_frames, 
-            padding_length=padding_length
+            **enc_kwargs,
             )
         z_p = m_p + torch.randn_like(m_p) * torch.exp(logs_p) * noise_scale
 
@@ -1159,12 +1168,16 @@ class SynthesizerTrn(nn.Module):
         noise_scale=0.5,
         speed=1,
         sv_emb=None,
+        precomputed_ge=None,
+        precomputed_ge_enc=None,
     ):
         overlap_tensor = left_overlap_frames
         if overlap_tensor.dim() == 1:
             overlap_tensor = overlap_tensor.view(1, 1, -1)
         elif overlap_tensor.dim() == 2:
             overlap_tensor = overlap_tensor.unsqueeze(0)
+        if boundary_overlap_frame_count is not None and int(boundary_overlap_frame_count) > 0:
+            overlap_tensor = overlap_tensor[:, :, -int(boundary_overlap_frame_count):]
 
         o, y_, y_mask_ = self.decode_streaming(
             codes,
@@ -1176,10 +1189,15 @@ class SynthesizerTrn(nn.Module):
             result_length=boundary_result_frame_count,
             overlap_frames=overlap_tensor,
             padding_length=boundary_padding_frame_count,
+            precomputed_ge=precomputed_ge,
+            precomputed_ge_enc=precomputed_ge_enc,
+            window_mode="prefix",
         )
         trace = {
             "encoder_shape": list(y_.shape),
             "encoder_mask_shape": list(y_mask_.shape),
+            "window_mode": "prefix",
+            "actual_overlap_frame_count": int(overlap_tensor.shape[-1]),
             "requested_overlap_frame_count": int(boundary_overlap_frame_count),
             "requested_padding_frame_count": int(boundary_padding_frame_count),
             "requested_result_frame_count": int(boundary_result_frame_count),
@@ -1338,6 +1356,8 @@ class SynthesizerTrnV3(nn.Module):
         **kwargs,
     ):
         super().__init__()
+        from GPT_SoVITS.f5_tts.model.backbones.dit import DiT
+
         self.spec_channels = spec_channels
         self.inter_channels = inter_channels
         self.hidden_channels = hidden_channels
@@ -1485,6 +1505,8 @@ class SynthesizerTrnV3b(nn.Module):
         **kwargs,
     ):
         super().__init__()
+        from GPT_SoVITS.f5_tts.model.backbones.dit import DiT
+
         self.spec_channels = spec_channels
         self.inter_channels = inter_channels
         self.hidden_channels = hidden_channels

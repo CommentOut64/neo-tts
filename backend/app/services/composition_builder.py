@@ -31,46 +31,16 @@ class CompositionBuilder:
         *,
         block_id: str | None = None,
         block_asset_id: str | None = None,
+        trailing_edge: EditableEdge | None = None,
+        has_leading_pause: bool = False,
+        has_leading_boundary: bool = False,
     ) -> BlockCompositionAssetPayload:
         if not segments:
             raise ValueError("compose_block requires at least one segment asset.")
 
         logical_block_id = block_id or f"block-{uuid4().hex}"
-        if len(segments) == 1:
-            only_segment = segments[0]
-            audio = self._full_segment_audio(only_segment)
-            segment_entries = [
-                SegmentCompositionEntry(
-                    segment_id=only_segment.segment_id,
-                    audio_sample_span=(0, int(audio.size)),
-                    render_asset_id=only_segment.render_asset_id,
-                )
-            ]
-            marker_entries = [
-                BlockMarkerEntry(marker_type="block_start", sample=0, related_id=logical_block_id),
-                BlockMarkerEntry(marker_type="segment_start", sample=0, related_id=only_segment.segment_id),
-                BlockMarkerEntry(marker_type="segment_end", sample=int(audio.size), related_id=only_segment.segment_id),
-                BlockMarkerEntry(marker_type="block_end", sample=int(audio.size), related_id=logical_block_id),
-            ]
-            return BlockCompositionAssetPayload(
-                block_id=logical_block_id,
-                block_asset_id=block_asset_id
-                or self._build_block_asset_id(
-                    block_id=logical_block_id,
-                    segments=segment_entries,
-                    edges=[],
-                    sample_rate=self._sample_rate,
-                ),
-                segment_ids=[only_segment.segment_id],
-                sample_rate=self._sample_rate,
-                audio=audio,
-                audio_sample_count=int(audio.size),
-                segment_entries=segment_entries,
-                edge_entries=[],
-                marker_entries=marker_entries,
-            )
-
         boundary_map = {(boundary.left_segment_id, boundary.right_segment_id): boundary for boundary in boundaries}
+        edge_by_pair = {(edge.left_segment_id, edge.right_segment_id): edge for edge in edges}
         audio_parts: list[np.ndarray] = []
         segment_entries: list[SegmentCompositionEntry] = []
         edge_entries: list[EdgeCompositionEntry] = []
@@ -78,81 +48,108 @@ class CompositionBuilder:
             BlockMarkerEntry(marker_type="block_start", sample=0, related_id=logical_block_id)
         ]
         cursor = 0
+        segment_count = len(segments)
 
-        first = segments[0]
-        first_owned_audio = np.concatenate([first.left_margin_audio, first.core_audio]).astype(np.float32, copy=False)
-        audio_parts.append(first_owned_audio)
-        cursor = int(first_owned_audio.size)
-        marker_entries.append(BlockMarkerEntry(marker_type="segment_start", sample=0, related_id=first.segment_id))
-        segment_entries.append(
-            SegmentCompositionEntry(
-                segment_id=first.segment_id,
-                audio_sample_span=(0, cursor),
-                render_asset_id=first.render_asset_id,
+        for index, segment in enumerate(segments):
+            prev_edge = (
+                edge_by_pair.get((segments[index - 1].segment_id, segment.segment_id))
+                if index > 0
+                else None
             )
-        )
-        marker_entries.append(BlockMarkerEntry(marker_type="segment_end", sample=cursor, related_id=first.segment_id))
+            next_edge = (
+                edge_by_pair.get((segment.segment_id, segments[index + 1].segment_id))
+                if index < segment_count - 1
+                else trailing_edge
+            )
 
-        for index, edge in enumerate(edges):
-            right_segment = segments[index + 1]
-            boundary = boundary_map.get((edge.left_segment_id, edge.right_segment_id))
-            boundary_audio = boundary.boundary_audio if boundary is not None else None
-            pause_audio = self._pause_audio(edge.pause_duration_seconds)
-            owned_audio = right_segment.core_audio
-            if index == len(edges) - 1:
-                owned_audio = np.concatenate([owned_audio, right_segment.right_margin_audio]).astype(
-                    np.float32,
-                    copy=False,
+            next_is_paused = next_edge is not None and next_edge.pause_duration_seconds > 0
+            next_boundary = (
+                boundary_map.get((next_edge.left_segment_id, next_edge.right_segment_id))
+                if (next_edge is not None and not next_is_paused)
+                else None
+            )
+            has_next_boundary = next_boundary is not None and next_boundary.boundary_audio.size > 0
+
+            keep_left_margin = (index == 0 and not has_leading_boundary) or (
+                prev_edge is not None and prev_edge.pause_duration_seconds > 0
+            )
+            keep_right_margin = (index == segment_count - 1 and not has_next_boundary) or next_is_paused
+            fade_in = (index == 0 and has_leading_pause) or (
+                prev_edge is not None and prev_edge.pause_duration_seconds > 0
+            )
+            fade_out = next_is_paused
+
+            owned_parts: list[np.ndarray] = []
+            if keep_left_margin and segment.left_margin_audio.size > 0:
+                owned_parts.append(segment.left_margin_audio)
+            if segment.core_audio.size > 0:
+                owned_parts.append(segment.core_audio)
+            if keep_right_margin and segment.right_margin_audio.size > 0:
+                owned_parts.append(segment.right_margin_audio)
+            owned_audio = (
+                np.concatenate(owned_parts).astype(np.float32, copy=False)
+                if owned_parts
+                else np.zeros(0, dtype=np.float32)
+            )
+            owned_audio = self._apply_edge_micro_fade(owned_audio, fade_in=fade_in, fade_out=fade_out)
+
+            seg_start = cursor
+            if owned_audio.size > 0:
+                audio_parts.append(owned_audio)
+                cursor += int(owned_audio.size)
+            seg_end = cursor
+
+            marker_entries.append(
+                BlockMarkerEntry(marker_type="segment_start", sample=seg_start, related_id=segment.segment_id)
+            )
+            segment_entries.append(
+                SegmentCompositionEntry(
+                    segment_id=segment.segment_id,
+                    audio_sample_span=(seg_start, seg_end),
+                    render_asset_id=segment.render_asset_id,
                 )
+            )
+            marker_entries.append(
+                BlockMarkerEntry(marker_type="segment_end", sample=seg_end, related_id=segment.segment_id)
+            )
+
+            if next_edge is None:
+                continue
+
+            boundary_audio = next_boundary.boundary_audio if next_boundary is not None else None
+            pause_audio = self._pause_audio(next_edge.pause_duration_seconds)
 
             boundary_start = cursor
-            boundary_end = boundary_start + (0 if boundary_audio is None else int(boundary_audio.size))
-            pause_start = boundary_end
-            pause_end = pause_start + int(pause_audio.size)
-            start = pause_end
-            end = start + int(owned_audio.size)
-
             if boundary_audio is not None and boundary_audio.size > 0:
                 audio_parts.append(boundary_audio.astype(np.float32, copy=False))
                 cursor += int(boundary_audio.size)
+            boundary_end = cursor
+
+            pause_start = cursor
             if pause_audio.size > 0:
                 audio_parts.append(pause_audio)
                 cursor += int(pause_audio.size)
+            pause_end = cursor
 
-            audio_parts.append(owned_audio.astype(np.float32, copy=False))
-            cursor += int(owned_audio.size)
             edge_entries.append(
                 EdgeCompositionEntry(
-                    edge_id=edge.edge_id,
-                    left_segment_id=edge.left_segment_id,
-                    right_segment_id=edge.right_segment_id,
-                    boundary_strategy=edge.boundary_strategy,
-                    effective_boundary_strategy=edge.effective_boundary_strategy or edge.boundary_strategy,
-                    pause_duration_seconds=edge.pause_duration_seconds,
+                    edge_id=next_edge.edge_id,
+                    left_segment_id=next_edge.left_segment_id,
+                    right_segment_id=next_edge.right_segment_id,
+                    boundary_strategy=next_edge.boundary_strategy,
+                    effective_boundary_strategy=next_edge.effective_boundary_strategy or next_edge.boundary_strategy,
+                    pause_duration_seconds=next_edge.pause_duration_seconds,
                     boundary_sample_span=(boundary_start, boundary_end),
                     pause_sample_span=(pause_start, pause_end),
                 )
             )
             if pause_end > pause_start:
                 marker_entries.append(
-                    BlockMarkerEntry(marker_type="edge_gap_start", sample=pause_start, related_id=edge.edge_id)
+                    BlockMarkerEntry(marker_type="edge_gap_start", sample=pause_start, related_id=next_edge.edge_id)
                 )
                 marker_entries.append(
-                    BlockMarkerEntry(marker_type="edge_gap_end", sample=pause_end, related_id=edge.edge_id)
+                    BlockMarkerEntry(marker_type="edge_gap_end", sample=pause_end, related_id=next_edge.edge_id)
                 )
-            marker_entries.append(
-                BlockMarkerEntry(marker_type="segment_start", sample=start, related_id=right_segment.segment_id)
-            )
-            segment_entries.append(
-                SegmentCompositionEntry(
-                    segment_id=right_segment.segment_id,
-                    audio_sample_span=(start, end),
-                    render_asset_id=right_segment.render_asset_id,
-                )
-            )
-            marker_entries.append(
-                BlockMarkerEntry(marker_type="segment_end", sample=end, related_id=right_segment.segment_id)
-            )
 
         audio = np.concatenate(audio_parts) if audio_parts else np.zeros(0, dtype=np.float32)
         marker_entries.append(
@@ -259,6 +256,28 @@ class CompositionBuilder:
             np.float32,
             copy=False,
         )
+
+    def _apply_edge_micro_fade(
+        self,
+        audio: np.ndarray,
+        *,
+        fade_in: bool,
+        fade_out: bool,
+    ) -> np.ndarray:
+        fade_samples = int(self._sample_rate * 0.005)
+        if fade_samples < 2 or audio.size < 4 or (not fade_in and not fade_out):
+            return audio
+        n = min(fade_samples, int(audio.size) // 4)
+        if n < 2:
+            return audio
+        faded = audio.astype(np.float32, copy=True)
+        t = np.linspace(0.0, 1.0, n, endpoint=True, dtype=np.float32)
+        ramp = 0.5 * (1.0 - np.cos(np.pi * t))
+        if fade_in:
+            faded[:n] *= ramp
+        if fade_out:
+            faded[-n:] *= ramp[::-1]
+        return faded
 
     def _pause_audio(self, pause_duration_seconds: float) -> np.ndarray:
         if pause_duration_seconds <= 0:

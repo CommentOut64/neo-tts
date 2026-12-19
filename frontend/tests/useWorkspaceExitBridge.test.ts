@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
   runtimeStateMock,
-  inferenceRuntimeMock,
   parameterPanelMock,
   editSessionApiMock,
   systemApiMock,
@@ -14,44 +13,6 @@ const {
   return {
     runtimeStateMock: {
       currentRenderJob: ref(null),
-    },
-    inferenceRuntimeMock: {
-      progress: ref({
-        task_id: null,
-        status: "idle",
-        progress: 0,
-        message: "",
-        cancel_requested: false,
-        current_segment: null,
-        total_segments: null,
-        result_id: null,
-        updated_at: "1970-01-01T00:00:00.000Z",
-      }),
-      requestForcePause: vi.fn().mockResolvedValue({
-        accepted: true,
-        state: {
-          task_id: "task-1",
-          status: "cancelled",
-          progress: 1,
-          message: "cancelled",
-          cancel_requested: false,
-          current_segment: null,
-          total_segments: null,
-          result_id: null,
-          updated_at: "2026-04-11T10:00:00.000Z",
-        },
-      }),
-      refreshProgress: vi.fn().mockResolvedValue({
-        task_id: "task-1",
-        status: "cancelled",
-        progress: 1,
-        message: "cancelled",
-        cancel_requested: false,
-        current_segment: null,
-        total_segments: null,
-        result_id: null,
-        updated_at: "2026-04-11T10:00:00.000Z",
-      }),
     },
     parameterPanelMock: {
       hasDirty: ref(false),
@@ -81,10 +42,6 @@ const {
 
 vi.mock("@/composables/useRuntimeState", () => ({
   useRuntimeState: () => runtimeStateMock,
-}));
-
-vi.mock("@/composables/useInferenceRuntime", () => ({
-  useInferenceRuntime: () => inferenceRuntimeMock,
 }));
 
 vi.mock("@/composables/useParameterPanel", () => ({
@@ -140,7 +97,7 @@ describe("useWorkspaceExitBridge", () => {
     expect(() => useWorkspaceExitBridge().clearDraft()).not.toThrow();
   });
 
-  it("退出编排器在 save_and_exit 时调用 flushDraft", async () => {
+  it("退出编排器在 save_and_exit 时调用 flushDraft 与 saveProjectBeforeExit 且不提交参数", async () => {
     const sequence: string[] = [];
     const { registerWorkspaceExitHandlers } = await import(
       "../src/composables/useWorkspaceExitBridge"
@@ -152,6 +109,11 @@ describe("useWorkspaceExitBridge", () => {
       },
       clearDraft: () => {
         sequence.push("clear-draft");
+      },
+      hasDirtyProject: () => true,
+      saveProjectBeforeExit: async () => {
+        sequence.push("save-project-before-exit");
+        return true;
       },
     });
     parameterPanelMock.hasDirty.value = true;
@@ -173,9 +135,10 @@ describe("useWorkspaceExitBridge", () => {
 
     expect(sequence).toEqual([
       "flush-draft",
-      "submit-parameter-draft",
+      "save-project-before-exit",
       "prepare-exit",
     ]);
+    expect(parameterPanelMock.submitDraft).not.toHaveBeenCalled();
     unregister();
   });
 

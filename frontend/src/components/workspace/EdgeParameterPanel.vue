@@ -33,6 +33,8 @@ const isBoundaryStrategyLocked = computed(
         tooltip="控制两段之间的静音时长"
         hint="滑杆支持 0 到 2 秒；超过 2 秒请在右侧输入框中输入，最大 10 秒。"
         :is-dirty="panel.dirtyFields.value.has('edge.pause_duration_seconds')"
+        @gesture-start="panel.beginParameterGesture('调整段间停顿')"
+        @gesture-end="panel.commitParameterGesture()"
         @update:model-value="panel.updateEdgeField('pause_duration_seconds', $event)"
       />
 

@@ -19,7 +19,7 @@ function handleChoose(choice: EndSessionChoice) {
 
 const hasPendingChanges = computed(() => props.mode !== "confirm_plain");
 const dialogTitle = computed(() =>
-  hasPendingChanges.value ? "这些修改还没重推理到音频" : "结束当前会话？",
+  hasPendingChanges.value ? "这些修改还没重新生成到音频" : "结束当前工作区？",
 );
 </script>
 
@@ -36,15 +36,15 @@ const dialogTitle = computed(() =>
   >
     <div class="space-y-3 py-2 text-sm text-foreground/80">
       <p v-if="mode === 'confirm_with_text_options'">
-        现在结束会话，这些修改不会进入当前音频。你可以继续编辑、保留文字并结束会话，或撤销这些修改后结束会话。
+        现在结束工作区，这些修改不会进入当前音频。你可以继续编辑、保留文字并结束工作区，或撤销这些修改后结束工作区。
       </p>
       <p v-else-if="mode === 'confirm_apply_reorder'">
-        当前有未应用的顺序调整。你可以继续编辑、应用调整后结束会话，或放弃调整后结束会话。
+        当前有未应用的顺序调整。你可以继续编辑、应用调整后结束工作区，或放弃调整后结束工作区。
       </p>
       <p v-else-if="mode === 'confirm_discard_only'">
-        现在结束会话，这些修改不会进入当前音频。你可以继续编辑，或直接结束当前会话。
+        现在结束工作区，这些修改不会进入当前音频。你可以继续编辑，或直接结束当前工作区。
       </p>
-      <p v-else>当前没有待重推理修改。结束当前会话后，将回到首次生成前。</p>
+      <p v-else>当前没有待重新生成的修改。结束当前工作区后，将回到首次生成前。</p>
     </div>
 
     <template #footer>
@@ -73,7 +73,7 @@ const dialogTitle = computed(() =>
         >
           {{ mode === "confirm_apply_reorder"
             ? "应用更新并结束"
-            : mode === "confirm_with_text_options" ? "保留文字" : "结束当前会话" }}
+            : mode === "confirm_with_text_options" ? "保留文字" : "结束当前工作区" }}
         </el-button>
       </div>
     </template>

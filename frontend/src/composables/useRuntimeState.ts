@@ -9,6 +9,8 @@ import type {
   ProgressiveSegment,
   SegmentsInitializedPayload,
   SegmentCompletedPayload,
+  CheckpointState,
+  RuntimeErrorPayload,
 } from "@/types/editSession";
 import {
   subscribeRenderJobEvents,
@@ -31,6 +33,9 @@ const sseConnectionState = ref<SseConnectionState>("disconnected");
 const progressiveSegments = ref<ProgressiveSegment[]>([]);
 const isInitialRendering = ref<boolean>(false);
 const lockedSegmentIds = ref<Set<string>>(new Set());
+const recoverableCheckpoint = ref<CheckpointState | null>(null);
+const isResumingCheckpoint = ref(false);
+const lastRuntimeError = ref<RuntimeErrorPayload | null>(null);
 
 let unsubscribeSse: (() => void) | null = null;
 let pollingIntervalId: ReturnType<typeof setInterval> | null = null;
@@ -198,9 +203,16 @@ function buildTrackedJobSnapshot(
 
 function mergeTrackedJobSnapshot(job: TrackedRenderJob): TrackedRenderJob {
   const previousJob = currentRenderJob.value;
+  const previousSeq = Number(previousJob?.progress_seq ?? -1);
+  const incomingSeq = Number(job.progress_seq ?? previousSeq + 1);
+  // SSE 可能重连/乱序；只接受更新的权威快照。
+  if (previousJob && incomingSeq < previousSeq) {
+    return previousJob;
+  }
   return {
     ...(previousJob ?? {}),
     ...job,
+    stages: job.stages ?? previousJob?.stages,
     progress: Math.max(previousJob?.progress ?? 0, job.progress ?? 0),
     message: job.message || previousJob?.message || "",
   };
@@ -293,10 +305,59 @@ export function useRuntimeState() {
 
   const canMutate = computed(() => {
     return (
-      currentRenderJob.value === null ||
-      isTerminalRenderStatus(currentRenderJob.value.status)
+      !isResumingCheckpoint.value &&
+      (currentRenderJob.value === null ||
+      isTerminalRenderStatus(currentRenderJob.value.status))
     );
   });
+
+  function installRecoverableCheckpoint(checkpoint: CheckpointState | null) {
+    recoverableCheckpoint.value = checkpoint &&
+      ["paused", "resumable"].includes(checkpoint.status) &&
+      checkpoint.remaining_segment_ids.length > 0
+      ? { ...checkpoint }
+      : null;
+  }
+
+  function clearPausedCheckpointState() {
+    pausedJobContext = null;
+    recoverableCheckpoint.value = null;
+    if (
+      currentRenderJob.value &&
+      (currentRenderJob.value.status === "paused" ||
+        currentRenderJob.value.status === "cancelled_partial")
+    ) {
+      currentRenderJob.value = null;
+      trackedJobId = null;
+    }
+  }
+
+  function resetSessionRuntime() {
+    unsubscribeSse?.();
+    unsubscribeSse = null;
+    if (pollingIntervalId) clearInterval(pollingIntervalId);
+    pollingIntervalId = null;
+    clearRenderJobReconnectTimer();
+    clearRenderJobHealthCheckInterval();
+    trackedJobEpoch += 1;
+    trackedJobId = null;
+    trackedJobOptions = {};
+    finishPromise = null;
+    emittedCommittedSignature = null;
+    pausedJobContext = null;
+    currentRenderJob.value = null;
+    recoverableCheckpoint.value = null;
+    lastRuntimeError.value = null;
+    progressiveSegments.value = [];
+    lockedSegmentIds.value = new Set();
+    isInitialRendering.value = false;
+    isResumingCheckpoint.value = false;
+    sseConnectionState.value = "disconnected";
+    clearExportTracking();
+    resolveTerminalStatus?.("cancelled_partial");
+    resolveTerminalStatus = null;
+    terminalStatusPromise = null;
+  }
 
   function trackJob(job: TrackedRenderJob, options: TrackJobOptions = {}) {
     if (!job.job_id) {
@@ -316,6 +377,8 @@ export function useRuntimeState() {
     trackedJobId = job.job_id;
     trackedJobOptions = options;
     pausedJobContext = null;
+    recoverableCheckpoint.value = null;
+    lastRuntimeError.value = job.runtime_error ?? null;
     emittedCommittedSignature = null;
     currentRenderJob.value = buildTrackedJobSnapshot(job, options);
     lastRenderJobSseActivityAt = 0;
@@ -363,6 +426,7 @@ export function useRuntimeState() {
     sseConnectionState.value = "disconnected";
     unsubscribeSse = subscribeRenderJobEvents(jobId, {
       onOpen: () => {
+        if (trackedJobId !== jobId || trackedJobEpoch !== jobEpoch) return;
         clearRenderJobReconnectTimer();
         renderJobReconnectAttempt = 0;
         sseConnectionState.value = "connected";
@@ -373,12 +437,17 @@ export function useRuntimeState() {
         });
       },
       onEvent: (type: RenderJobEventType, payload: any) => {
+        if (trackedJobId !== jobId || trackedJobEpoch !== jobEpoch) return;
         markRenderJobSseActivity();
         emitRenderJobEvent(type, payload, jobId);
         if (type === "job_state_changed") {
-          currentRenderJob.value = mergeTrackedJobSnapshot(
-            payload as RenderJob,
-          );
+          const snapshotJob = payload as RenderJobResponse;
+          const mergedJob = mergeTrackedJobSnapshot(snapshotJob);
+          currentRenderJob.value = mergedJob;
+          // 仅使用被序列号校验接受后的快照错误，避免乱序/陈旧快照覆盖最新错误。
+          if (mergedJob.runtime_error) {
+            lastRuntimeError.value = mergedJob.runtime_error;
+          }
           const committedPayload = extractCommittedRenderJobPayload(
             payload as Partial<RenderJobCommitMetadataShape>,
           );
@@ -467,9 +536,56 @@ export function useRuntimeState() {
             currentRenderJob.value?.job_id ?? jobId,
             "cancelled_partial",
           );
+        } else if (type === "runtime_error") {
+          const runtimeErr = payload as RuntimeErrorPayload;
+          if (runtimeErr && typeof runtimeErr === "object" && typeof runtimeErr.code === "string") {
+            lastRuntimeError.value = runtimeErr;
+            if (currentRenderJob.value) {
+              currentRenderJob.value = {
+                ...currentRenderJob.value,
+                error_code: runtimeErr.code,
+                runtime_error: runtimeErr,
+                message: runtimeErr.message || currentRenderJob.value.message,
+              };
+            }
+          }
+        } else if (type === "job_failed") {
+          const failedPayload = payload as {
+            job_id?: string;
+            error_code?: string;
+            message?: string;
+            runtime_error?: RuntimeErrorPayload | null;
+          };
+          const runtimeErr =
+            failedPayload?.runtime_error ?? lastRuntimeError.value ?? null;
+          if (runtimeErr) {
+            lastRuntimeError.value = runtimeErr;
+          }
+          if (currentRenderJob.value) {
+            currentRenderJob.value = {
+              ...currentRenderJob.value,
+              status: "failed",
+              error_code:
+                failedPayload?.error_code ??
+                runtimeErr?.code ??
+                currentRenderJob.value.error_code ??
+                null,
+              runtime_error: runtimeErr ?? currentRenderJob.value.runtime_error ?? null,
+              message:
+                failedPayload?.message ??
+                runtimeErr?.message ??
+                currentRenderJob.value.message,
+            };
+          }
+          resolveTerminalStatus?.("failed");
+          void finishTrackedJob(
+            currentRenderJob.value?.job_id ?? jobId,
+            "failed",
+          );
         }
       },
       onError: (err: any) => {
+        if (trackedJobId !== jobId || trackedJobEpoch !== jobEpoch) return;
         console.warn("[useRuntimeState] render job SSE disconnected, scheduling reconnect", {
           jobId,
           error: err,
@@ -535,6 +651,7 @@ export function useRuntimeState() {
   scheduleRenderJobReconnectFromLifecycle = scheduleRenderJobReconnect;
 
   function startPolling(jobId: string) {
+    const pollingEpoch = trackedJobEpoch;
     if (pollingIntervalId) {
       clearInterval(pollingIntervalId);
     }
@@ -542,7 +659,12 @@ export function useRuntimeState() {
     pollingIntervalId = setInterval(async () => {
       try {
         const job = await getRenderJob(jobId);
-        currentRenderJob.value = mergeTrackedJobSnapshot(job);
+        if (trackedJobId !== jobId || trackedJobEpoch !== pollingEpoch) return;
+        const mergedJob = mergeTrackedJobSnapshot(job);
+        currentRenderJob.value = mergedJob;
+        if (mergedJob.runtime_error) {
+          lastRuntimeError.value = mergedJob.runtime_error;
+        }
         emitRenderJobEvent("job_state_changed", job, jobId);
         const committedPayload = extractCommittedRenderJobPayload(
           job as Partial<RenderJobCommitMetadataShape>,
@@ -572,8 +694,14 @@ export function useRuntimeState() {
       return null;
     }
 
+    const reconcileEpoch = trackedJobEpoch;
     const job = await getRenderJob(jobId);
-    currentRenderJob.value = mergeTrackedJobSnapshot(job);
+    if (trackedJobId !== jobId || trackedJobEpoch !== reconcileEpoch) return null;
+    const mergedJob = mergeTrackedJobSnapshot(job);
+    currentRenderJob.value = mergedJob;
+    if (mergedJob.runtime_error) {
+      lastRuntimeError.value = mergedJob.runtime_error;
+    }
     emitRenderJobEvent("job_state_changed", job, jobId);
 
     const committedPayload = extractCommittedRenderJobPayload(
@@ -643,7 +771,8 @@ export function useRuntimeState() {
         }
 
         const keepPausedContext = settledStatus === "paused";
-        if (isTerminalRenderStatus(settledStatus)) {
+        const keepFailureSnapshot = settledStatus === "failed";
+        if (isTerminalRenderStatus(settledStatus) && !keepFailureSnapshot) {
           currentRenderJob.value = null;
         }
         if (!keepPausedContext) {
@@ -687,21 +816,33 @@ export function useRuntimeState() {
   }
 
   async function resumeJob() {
+    if (isResumingCheckpoint.value) return;
     const pausedContext = pausedJobContext;
-    const pausedJobId = pausedContext?.jobId ?? currentRenderJob.value?.job_id;
+    const checkpoint = recoverableCheckpoint.value;
+    const pausedJobId = pausedContext?.jobId ?? checkpoint?.job_id ?? currentRenderJob.value?.job_id;
     if (!pausedJobId) {
       throw new Error("当前没有可恢复的推理任务");
     }
 
-    const nextJob = await resumeRenderJob(pausedJobId);
-    trackJob(nextJob, {
+    isResumingCheckpoint.value = true;
+    const resumeEpoch = trackedJobEpoch;
+    try {
+      const nextJob = await resumeRenderJob(pausedJobId);
+      if (trackedJobEpoch !== resumeEpoch) return;
+      isResumingCheckpoint.value = false;
+      trackJob(nextJob, {
       ...(pausedContext?.options ?? {}),
       preservedProgressiveSegments: pausedContext
         ? [...progressiveSegments.value]
         : undefined,
       preservedProgress: pausedContext?.currentJob.progress,
       preservedMessage: pausedContext?.currentJob.message,
-    });
+      });
+    } finally {
+      if (trackedJobEpoch === resumeEpoch) {
+        isResumingCheckpoint.value = false;
+      }
+    }
   }
 
   function clearExportTracking() {
@@ -802,6 +943,20 @@ export function useRuntimeState() {
     progressiveSegments,
     isInitialRendering,
     lockedSegmentIds,
+    recoverableCheckpoint,
+    isResumingCheckpoint,
+    installRecoverableCheckpoint,
+    clearPausedCheckpointState,
+    resetSessionRuntime,
+    dismissFailedJob: () => {
+      if (currentRenderJob.value?.status === "failed") {
+        currentRenderJob.value = null;
+      }
+    },
+    lastRuntimeError,
+    clearRuntimeError: () => {
+      lastRuntimeError.value = null;
+    },
     canMutate,
     trackJob,
     trackExportJob,

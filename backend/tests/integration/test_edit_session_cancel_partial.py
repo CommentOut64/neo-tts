@@ -20,9 +20,8 @@ def _wait_until(predicate, *, timeout: float = 5.0) -> None:
 def test_edit_session_cancel_returns_partial_head_and_keeps_timeline_playable(test_app_settings):
     gate = threading.Event()
     app = create_app(settings=test_app_settings)
-    app.state.editable_inference_gateway = EditableInferenceGateway(
-        FakeEditableInferenceBackend(gate=gate, wait_timeout=None)
-    )
+    backend = FakeEditableInferenceBackend(gate=gate, wait_timeout=None)
+    app.state.editable_inference_gateway = EditableInferenceGateway(backend)
     with TestClient(app) as client:
         initialize = client.post(
             "/v1/edit-session/initialize",
@@ -33,6 +32,7 @@ def test_edit_session_cancel_returns_partial_head_and_keeps_timeline_playable(te
         )
         assert initialize.status_code == 202
         job_id = initialize.json()["job"]["job_id"]
+        assert backend.render_started.wait(timeout=5)
 
         cancel_response = client.post(f"/v1/edit-session/render-jobs/{job_id}/cancel")
         assert cancel_response.status_code == 200
@@ -53,6 +53,7 @@ def test_edit_session_cancel_returns_partial_head_and_keeps_timeline_playable(te
         checkpoint_payload = checkpoint.json()["checkpoint"]
         assert checkpoint_payload["status"] == "cancelled_partial"
         assert checkpoint_payload["resume_token"] is None
+        assert not (app.state.edit_asset_store._staging_root / job_id).exists()  # noqa: SLF001
 
         timeline = client.get("/v1/edit-session/timeline")
         assert timeline.status_code == 200
@@ -79,6 +80,7 @@ def test_edit_session_edit_job_cancel_returns_partial_head_and_keeps_timeline_pl
 
         gate = threading.Event()
         fake_backend.gate = gate
+        fake_backend.render_started.clear()
         fake_backend.wait_timeout = None
 
         append_response = client.post(
@@ -90,6 +92,7 @@ def test_edit_session_edit_job_cancel_returns_partial_head_and_keeps_timeline_pl
         )
         assert append_response.status_code == 202
         edit_job_id = append_response.json()["job"]["job_id"]
+        assert fake_backend.render_started.wait(timeout=5)
 
         cancel_response = client.post(f"/v1/edit-session/render-jobs/{edit_job_id}/cancel")
         assert cancel_response.status_code == 200
@@ -112,6 +115,7 @@ def test_edit_session_edit_job_cancel_returns_partial_head_and_keeps_timeline_pl
         assert checkpoint_payload["status"] == "cancelled_partial"
         assert checkpoint_payload["resume_token"] is None
         assert len(checkpoint_payload["remaining_segment_ids"]) == 1
+        assert not (app.state.edit_asset_store._staging_root / edit_job_id).exists()  # noqa: SLF001
 
         timeline = client.get("/v1/edit-session/timeline")
         assert timeline.status_code == 200

@@ -3,6 +3,16 @@
   "manifestId": "base.v1",
   "entries": [
     {
+      "source": "pretrained_models/g2pw/G2PWModel",
+      "destination": "pretrained_models/g2pw/G2PWModel",
+      "category": "builtin-support-model",
+      "layerPackage": "pretrained-models",
+      "kind": "directory",
+      "required": true,
+      "overwritePolicy": "replace",
+      "profileTags": []
+    },
+    {
       "source": "backend/__init__.py",
       "destination": "backend/__init__.py",
       "category": "backend",

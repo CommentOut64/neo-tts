@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 from uuid import uuid4
 
 from backend.app.core.exceptions import EditSessionNotFoundError
@@ -22,6 +23,9 @@ class GroupMutationResult:
 
 
 class SegmentGroupService:
+    def __init__(self, *, binding_identity_resolver: Callable[[VoiceBinding, VoiceBindingPatchRequest], VoiceBindingPatchRequest] | None = None) -> None:
+        self._binding_identity_resolver = binding_identity_resolver
+
     def ensure_group(
         self,
         *,
@@ -197,8 +201,8 @@ class SegmentGroupService:
             next_profile,
         )
 
-    @staticmethod
     def create_voice_binding(
+        self,
         *,
         snapshot: DocumentSnapshot,
         scope: str,
@@ -206,6 +210,8 @@ class SegmentGroupService:
         base_binding_id: str | None,
     ) -> tuple[DocumentSnapshot, VoiceBinding]:
         base = SegmentGroupService._get_voice_binding(snapshot=snapshot, voice_binding_id=base_binding_id)
+        if self._binding_identity_resolver is not None:
+            patch = self._binding_identity_resolver(base, patch)
         next_binding = base.model_copy(
             update={
                 "voice_binding_id": f"binding-{scope}-{uuid4().hex}",
@@ -215,6 +221,10 @@ class SegmentGroupService:
                 "sovits_path": patch.sovits_path if patch.sovits_path is not None else base.sovits_path,
                 "gpt_path": patch.gpt_path if patch.gpt_path is not None else base.gpt_path,
                 "speaker_meta": patch.speaker_meta if patch.speaker_meta is not None else dict(base.speaker_meta),
+                "model_id": patch.model_id if patch.model_id is not None else base.model_id,
+                "model_revision": patch.model_revision if patch.model_revision is not None else base.model_revision,
+                "preset_id": patch.preset_id if patch.preset_id is not None else base.preset_id,
+                "preset_revision": patch.preset_revision if patch.preset_revision is not None else base.preset_revision,
             }
         )
         return (

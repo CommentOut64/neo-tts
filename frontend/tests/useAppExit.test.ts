@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
   runtimeStateMock,
-  inferenceRuntimeMock,
   parameterPanelMock,
   workspaceExitBridgeMock,
   editSessionApiMock,
@@ -12,43 +11,9 @@ const {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { ref } = require("vue");
 
-  const activeInferenceState = {
-    task_id: "task-1",
-    status: "cancelling",
-    progress: 0.3,
-    message: "cancelling",
-    cancel_requested: true,
-    current_segment: 1,
-    total_segments: 3,
-    result_id: null,
-    updated_at: "2026-04-11T10:00:00.000Z",
-  };
-
   return {
     runtimeStateMock: {
       currentRenderJob: ref(null),
-    },
-    inferenceRuntimeMock: {
-      progress: ref({
-        task_id: null,
-        status: "idle",
-        progress: 0,
-        message: "",
-        cancel_requested: false,
-        current_segment: null,
-        total_segments: null,
-        result_id: null,
-        updated_at: "1970-01-01T00:00:00.000Z",
-      }),
-      requestForcePause: vi.fn().mockResolvedValue({
-        accepted: true,
-        state: activeInferenceState,
-      }),
-      refreshProgress: vi.fn().mockResolvedValue({
-        ...activeInferenceState,
-        status: "cancelled",
-        message: "cancelled",
-      }),
     },
     parameterPanelMock: {
       hasDirty: ref(false),
@@ -59,6 +24,9 @@ const {
       hasPendingTextChanges: vi.fn(() => false),
       flushDraft: vi.fn(),
       clearDraft: vi.fn(),
+      hasDirtyProject: vi.fn(() => false),
+      saveProjectBeforeExit: vi.fn().mockResolvedValue(true),
+      discardProjectBeforeExit: vi.fn(),
     },
     editSessionApiMock: {
       pauseRenderJob: vi.fn().mockResolvedValue(undefined),
@@ -83,10 +51,6 @@ const {
 
 vi.mock("@/composables/useRuntimeState", () => ({
   useRuntimeState: () => runtimeStateMock,
-}));
-
-vi.mock("@/composables/useInferenceRuntime", () => ({
-  useInferenceRuntime: () => inferenceRuntimeMock,
 }));
 
 vi.mock("@/composables/useParameterPanel", () => ({
@@ -120,19 +84,10 @@ describe("useAppExit", () => {
     vi.clearAllMocks();
     Reflect.deleteProperty(globalThis, "window");
     runtimeStateMock.currentRenderJob.value = null;
-    inferenceRuntimeMock.progress.value = {
-      task_id: null,
-      status: "idle",
-      progress: 0,
-      message: "",
-      cancel_requested: false,
-      current_segment: null,
-      total_segments: null,
-      result_id: null,
-      updated_at: "1970-01-01T00:00:00.000Z",
-    };
     parameterPanelMock.hasDirty.value = false;
     workspaceExitBridgeMock.hasPendingTextChanges.mockReturnValue(false);
+    workspaceExitBridgeMock.hasDirtyProject.mockReturnValue(false);
+    workspaceExitBridgeMock.saveProjectBeforeExit.mockResolvedValue(true);
     editSessionApiMock.waitForRenderJobTerminal.mockResolvedValue("paused");
     systemApiMock.prepareExit.mockResolvedValue({
       status: "prepared",
@@ -188,9 +143,10 @@ describe("useAppExit", () => {
     expect(systemApiMock.prepareExit).not.toHaveBeenCalled();
   });
 
-  it("选择保存修改并退出时会先暂停任务，再保存文本，再提交参数，再调 prepare-exit", async () => {
+  it("选择保存修改并退出时会先暂停任务，再保存文本草稿并触发项目保存，且不调用 submitDraft", async () => {
     const sequence: string[] = [];
     workspaceExitBridgeMock.hasPendingTextChanges.mockReturnValue(true);
+    workspaceExitBridgeMock.hasDirtyProject.mockReturnValue(true);
     parameterPanelMock.hasDirty.value = true;
     runtimeStateMock.currentRenderJob.value = {
       job_id: "job-1",
@@ -207,6 +163,10 @@ describe("useAppExit", () => {
     });
     workspaceExitBridgeMock.flushDraft.mockImplementation(() => {
       sequence.push("flush-draft");
+    });
+    workspaceExitBridgeMock.saveProjectBeforeExit.mockImplementation(async () => {
+      sequence.push("save-project-before-exit");
+      return true;
     });
     parameterPanelMock.submitDraft.mockImplementation(async () => {
       sequence.push("submit-parameter-draft");
@@ -230,9 +190,10 @@ describe("useAppExit", () => {
       "pause-render-job",
       "wait-render-job",
       "flush-draft",
-      "submit-parameter-draft",
+      "save-project-before-exit",
       "prepare-exit",
     ]);
+    expect(parameterPanelMock.submitDraft).not.toHaveBeenCalled();
     expect(parameterPanelMock.discardDraft).not.toHaveBeenCalled();
     expect(workspaceExitBridgeMock.clearDraft).not.toHaveBeenCalled();
   });

@@ -1,17 +1,13 @@
 import { computed, ref } from 'vue'
 import {
   deleteSession,
-  getGroups,
-  getRenderProfiles,
+  getEditorState,
   getSnapshot,
-  getTimeline,
-  getVoiceBindings,
   initializeSession,
-  listEdges,
-  listSegments,
 } from '@/api/editSession'
 import type {
   EditSessionSnapshot,
+  EditorStateResponse,
   TimelineManifest,
   RenderJobSummary,
   InitializeRequest,
@@ -21,13 +17,15 @@ import type {
   SegmentGroup,
   RenderProfile,
   VoiceBinding,
+  CheckpointState,
+  CheckpointWorkingSnapshotProjection,
+  PlaybackCoverage,
 } from '@/types/editSession'
 import { useRuntimeState } from './useRuntimeState'
 import { extractStatusCode } from '@/api/requestSupport'
 import { useTimeline } from "./useTimeline";
 import { useInputDraft, type InputDraftSource } from './useInputDraft'
 import { useWorkspaceDraftPersistence } from './useWorkspaceDraftPersistence'
-import { useWorkspaceLightEdit } from './useWorkspaceLightEdit'
 import { buildSessionHeadText } from '@/components/workspace/sessionHandoff'
 export type SessionStatus = 'empty' | 'initializing' | 'ready' | 'failed'
 export type EndSessionInputSource = InputDraftSource | 'manual'
@@ -102,22 +100,20 @@ const voiceBindings = ref<VoiceBinding[]>([])
 const sessionResourcesLoaded = ref(false)
 const formalStateStatus = ref<FormalStateStatus>('idle')
 const formalStateEpoch = ref(0)
-
-interface FormalSessionBundle {
-  snapshot: EditSessionSnapshot
-  timeline: TimelineManifest | null
-  segments: EditableSegment[]
-  edges: EditableEdge[]
-  groups: SegmentGroup[]
-  renderProfiles: RenderProfile[]
-  voiceBindings: VoiceBinding[]
-}
+const stateRevision = ref<number>(0)
+const editorProjectId = ref<string | null>(null)
+const editorWorkspaceId = ref<string | null>(null)
+const currentCheckpoint = ref<CheckpointState | null>(null)
+const checkpointWorkingSnapshot = ref<CheckpointWorkingSnapshotProjection | null>(null)
+const playbackCoverage = ref<PlaybackCoverage>('none')
+// Project open and initial route hydration can overlap.  A stale snapshot
+// response must never replace the session installed by the newer project.
+let discoverSessionEpoch = 0
 
 export function useEditSession() {
   const runtimeState = useRuntimeState()
   const inputDraft = useInputDraft()
   const workspaceDraftPersistence = useWorkspaceDraftPersistence()
-  const lightEdit = useWorkspaceLightEdit()
 
   function getSnapshotHeadText(data: EditSessionSnapshot | null): string | null {
     if (!data || data.segments.length === 0) {
@@ -164,6 +160,9 @@ export function useEditSession() {
   }
 
   function resetSessionState() {
+    discoverSessionEpoch += 1
+    formalStateEpoch.value += 1
+    runtimeState.resetSessionRuntime()
     const { setTimeline } = useTimeline()
     sessionStatus.value = 'empty'
     snapshot.value = null
@@ -182,7 +181,9 @@ export function useEditSession() {
     sessionResourcesLoaded.value = false
     formalStateStatus.value = 'idle'
     sourceDraftRevision.value = null
-    lightEdit.clearAll()
+    currentCheckpoint.value = null
+    checkpointWorkingSnapshot.value = null
+    playbackCoverage.value = 'none'
   }
 
   function clearFormalResources() {
@@ -198,6 +199,9 @@ export function useEditSession() {
     voiceBindings.value = []
     sessionResourcesLoaded.value = false
     sourceDraftRevision.value = null
+    currentCheckpoint.value = null
+    checkpointWorkingSnapshot.value = null
+    playbackCoverage.value = 'none'
   }
 
   function applySnapshotMeta(data: EditSessionSnapshot) {
@@ -215,101 +219,76 @@ export function useEditSession() {
     }
   }
 
-  function applyFormalSessionBundle(bundle: FormalSessionBundle) {
+  function applyEditorStateBundle(state: EditorStateResponse) {
     const { setTimeline } = useTimeline()
+    const validCheckpoint =
+      state.checkpoint && state.checkpoint.document_id === state.document_id
+        ? state.checkpoint
+        : null
 
-    applySnapshotMeta(bundle.snapshot)
-    timeline.value = bundle.timeline
-    setTimeline(bundle.timeline)
-    segments.value = bundle.segments
+    stateRevision.value = state.state_revision
+    editorProjectId.value = state.project_id
+    editorWorkspaceId.value = state.workspace_id
+    applySnapshotMeta(state.snapshot)
+    timeline.value = state.timeline
+    setTimeline(state.timeline)
+    segments.value = state.segments
     segmentsLoaded.value = true
-    edges.value = bundle.edges
+    edges.value = state.edges
     edgesLoaded.value = true
-    groups.value = bundle.groups
-    renderProfiles.value = bundle.renderProfiles
-    voiceBindings.value = bundle.voiceBindings
+    groups.value = state.groups
+    renderProfiles.value = state.render_profiles
+    voiceBindings.value = state.voice_bindings
     sessionResourcesLoaded.value = true
-  }
-
-  async function loadAllSegmentsPage() {
-    const allSegments: EditableSegment[] = []
-    let cursor: number | null = null
-
-    while (true) {
-      const page = await listSegments(1000, cursor)
-      allSegments.push(...page.items)
-      if (page.next_cursor === null) {
-        break
-      }
-      cursor = page.next_cursor
-    }
-
-    return allSegments
-  }
-
-  async function loadAllEdgesPage() {
-    const allEdges: EditableEdge[] = []
-    let cursor: number | null = null
-
-    while (true) {
-      const page = await listEdges(1000, cursor)
-      allEdges.push(...page.items)
-      if (page.next_cursor === null) {
-        break
-      }
-      cursor = page.next_cursor
-    }
-
-    return allEdges
-  }
-
-  async function loadFormalSessionBundle(snapshotData: EditSessionSnapshot): Promise<FormalSessionBundle> {
-    const [
-      timelineData,
-      allSegments,
-      allEdges,
-      groupResponse,
-      profileResponse,
-      bindingResponse,
-    ] = await Promise.all([
-      getTimeline(),
-      loadAllSegmentsPage(),
-      loadAllEdgesPage(),
-      getGroups(),
-      getRenderProfiles(),
-      getVoiceBindings(),
-    ])
-
-    return {
-      snapshot: snapshotData,
-      timeline: timelineData,
-      segments: allSegments,
-      edges: allEdges,
-      groups: groupResponse.items,
-      renderProfiles: profileResponse.items,
-      voiceBindings: bindingResponse.items,
-    }
+    currentCheckpoint.value = validCheckpoint
+    checkpointWorkingSnapshot.value = validCheckpoint ? state.checkpoint_working_snapshot : null
+    playbackCoverage.value = state.playback_coverage
+    runtimeState.installRecoverableCheckpoint(validCheckpoint)
   }
 
   async function discoverSession() {
+    const requestEpoch = ++discoverSessionEpoch
+    formalStateEpoch.value += 1
     try {
-      const data = await getSnapshot()
-      applySnapshotMeta(data)
-      
-      if (data.session_status === 'initializing' && activeJob.value) {
+      const state = await getEditorState()
+      if (requestEpoch !== discoverSessionEpoch) {
+        return
+      }
+      stateRevision.value = state.state_revision
+      editorProjectId.value = state.project_id
+      editorWorkspaceId.value = state.workspace_id
+      const data = state.snapshot
+      if (snapshot.value?.document_id && snapshot.value.document_id !== data.document_id) {
+        runtimeState.resetSessionRuntime()
+      }
+
+      if (state.session_status === 'initializing' && data.active_job) {
+        applySnapshotMeta(data)
         formalStateStatus.value = 'idle'
         clearFormalResources()
-        runtimeState.trackJob(activeJob.value, { initialRendering: true })
-      } else if (data.session_status === 'ready') {
-        await refreshFormalSessionState({ snapshotData: data })
-      } else {
-        formalStateStatus.value = 'idle'
-        clearFormalResources()
-        if (data.session_status === 'empty') {
-          lastInitParams.value = null
+        runtimeState.trackJob(data.active_job, { initialRendering: true })
+      } else if (state.session_status === 'ready') {
+        if (
+          data.active_job &&
+          !['completed', 'failed', 'paused', 'cancelled_partial'].includes(data.active_job.status) &&
+          runtimeState.currentRenderJob.value?.job_id !== data.active_job.job_id
+        ) {
+          runtimeState.trackJob(data.active_job)
         }
+        applyEditorStateBundle(state)
+        syncDraftRevisionFromSnapshot(state.snapshot)
+        formalStateStatus.value = 'ready'
+      } else if (state.session_status === 'empty') {
+        resetSessionState()
+      } else {
+        applySnapshotMeta(data)
+        formalStateStatus.value = 'idle'
+        clearFormalResources()
       }
     } catch (err) {
+      if (requestEpoch !== discoverSessionEpoch) {
+        return
+      }
       if (extractStatusCode(err) === 404) {
         resetSessionState()
       } else {
@@ -340,49 +319,36 @@ export function useEditSession() {
       return
     }
 
-    if (sessionStatus.value !== 'ready') {
-      if (sessionStatus.value === 'empty') {
-        resetSessionState()
-      } else {
-        formalStateStatus.value = 'idle'
-        clearFormalResources()
-      }
+    if (sessionStatus.value === 'empty') {
+      resetSessionState()
+    } else {
+      formalStateStatus.value = 'idle'
+      clearFormalResources()
     }
   }
 
   async function refreshTimeline() {
-    const { setTimeline } = useTimeline();
-    const data = await getTimeline()
-    timeline.value = data
-    setTimeline(data);
-    console.info('[workspace] timeline refreshed', {
-      timelineManifestId: data.timeline_manifest_id,
-      documentId: data.document_id,
-      documentVersion: data.document_version,
-      sampleRate: data.sample_rate,
-      playableSampleSpan: data.playable_sample_span,
-      blockCount: data.block_entries.length,
-      segmentCount: data.segment_entries.length,
-      firstBlockAudioUrl: data.block_entries[0]?.audio_url ?? null,
-    })
-    await Promise.all([loadAllSegments(), loadAllEdges(), refreshSessionResources()])
+    await refreshFormalSessionState()
   }
 
-  async function refreshFormalSessionState(options?: { snapshotData?: EditSessionSnapshot }) {
+  async function refreshFormalSessionState() {
     const requestEpoch = formalStateEpoch.value + 1
     formalStateEpoch.value = requestEpoch
     formalStateStatus.value = 'refreshing'
 
     try {
-      const snapshotData = options?.snapshotData ?? await getSnapshot()
-      const nextStatus = snapshotData.session_status || 'empty'
+      const state = await getEditorState()
+      if (requestEpoch !== formalStateEpoch.value) {
+        return buildCurrentFormalSessionResult()
+      }
+
+      const nextStatus = state.session_status || 'empty'
+      stateRevision.value = state.state_revision
+      editorProjectId.value = state.project_id
+      editorWorkspaceId.value = state.workspace_id
 
       if (nextStatus !== 'ready') {
-        if (requestEpoch !== formalStateEpoch.value) {
-          return buildCurrentFormalSessionResult()
-        }
-
-        applySnapshotMeta(snapshotData)
+        applySnapshotMeta(state.snapshot)
         if (nextStatus === 'empty') {
           resetSessionState()
         } else {
@@ -392,13 +358,8 @@ export function useEditSession() {
         return buildCurrentFormalSessionResult()
       }
 
-      const bundle = await loadFormalSessionBundle(snapshotData)
-      if (requestEpoch !== formalStateEpoch.value) {
-        return buildCurrentFormalSessionResult()
-      }
-
-      applyFormalSessionBundle(bundle)
-      syncDraftRevisionFromSnapshot(bundle.snapshot)
+      applyEditorStateBundle(state)
+      syncDraftRevisionFromSnapshot(state.snapshot)
       formalStateStatus.value = 'ready'
       return buildCurrentFormalSessionResult()
     } catch (error) {
@@ -409,80 +370,12 @@ export function useEditSession() {
     }
   }
 
-  async function loadAllSegments() {
-    if (sessionStatus.value !== 'ready') {
-      segments.value = []
-      segmentsLoaded.value = false
-      return
-    }
-
-    const allSegments: EditableSegment[] = []
-    let cursor: number | null = null
-
-    while (true) {
-      const page = await listSegments(1000, cursor)
-      allSegments.push(...page.items)
-      if (page.next_cursor === null) {
-        break
-      }
-      cursor = page.next_cursor
-    }
-
-    segments.value = allSegments
-    segmentsLoaded.value = true
-  }
-
-  async function loadAllEdges() {
-    if (sessionStatus.value !== 'ready') {
-      edges.value = []
-      edgesLoaded.value = false
-      return
-    }
-
-    const allEdges: EditableEdge[] = []
-    let cursor: number | null = null
-
-    while (true) {
-      const page = await listEdges(1000, cursor)
-      allEdges.push(...page.items)
-      if (page.next_cursor === null) {
-        break
-      }
-      cursor = page.next_cursor
-    }
-
-    edges.value = allEdges
-    edgesLoaded.value = true
-  }
-
-  async function refreshSessionResources() {
-    if (sessionStatus.value !== 'ready') {
-      groups.value = []
-      renderProfiles.value = []
-      voiceBindings.value = []
-      sessionResourcesLoaded.value = false
-      return
-    }
-
-    const [groupResponse, profileResponse, bindingResponse] = await Promise.all([
-      getGroups(),
-      getRenderProfiles(),
-      getVoiceBindings(),
-    ])
-
-    groups.value = groupResponse.items
-    renderProfiles.value = profileResponse.items
-    voiceBindings.value = bindingResponse.items
-    sessionResourcesLoaded.value = true
-  }
-
   async function clearSession() {
     const documentIdToClear = snapshot.value?.document_id ?? segments.value[0]?.document_id ?? null
+    await deleteSession()
     if (documentIdToClear) {
       workspaceDraftPersistence.clearSnapshot(documentIdToClear)
     }
-
-    await deleteSession()
     resetSessionState()
   }
 
@@ -509,6 +402,32 @@ export function useEditSession() {
     inputDraft.setText(target.nextInputText)
   }
 
+  function syncFromEditorState(state: EditorStateResponse) {
+    stateRevision.value = state.state_revision
+    editorProjectId.value = state.project_id
+    editorWorkspaceId.value = state.workspace_id
+    const nextStatus = state.session_status || 'empty'
+    if (nextStatus === 'ready') {
+      applyEditorStateBundle(state)
+      formalStateStatus.value = 'ready'
+      return
+    }
+    if (nextStatus === 'empty') {
+      const { setTimeline } = useTimeline()
+      sessionStatus.value = 'empty'
+      snapshot.value = null
+      documentVersion.value = null
+      activeJob.value = null
+      clearFormalResources()
+      setTimeline(null)
+      formalStateStatus.value = 'idle'
+      return
+    }
+    applySnapshotMeta(state.snapshot)
+    clearFormalResources()
+    formalStateStatus.value = 'idle'
+  }
+
   return {
     sessionStatus,
     snapshot,
@@ -531,18 +450,23 @@ export function useEditSession() {
     formalStateStatus,
     isFormalStateRefreshing: computed(() => formalStateStatus.value === 'refreshing'),
     formalStateEpoch,
+    stateRevision,
+    editorProjectId,
+    editorWorkspaceId,
+    currentCheckpoint,
+    checkpointWorkingSnapshot,
+    playbackCoverage,
 
     discoverSession,
     initialize,
     refreshSnapshot,
     refreshTimeline,
     refreshFormalSessionState,
-    loadAllSegments,
-    loadAllEdges,
-    refreshSessionResources,
+    syncFromEditorState,
     backfillInputDraftFromAppliedText,
     rememberSessionInitialText,
     endSession,
     clearSession,
+    resetSessionState,
   }
 }

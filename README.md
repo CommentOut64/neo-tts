@@ -1,163 +1,164 @@
 # Neo TTS
 
-> **基于 GPT-SoVITS 的段级可编辑语音合成工作站**
+> 基于 GPT-SoVITS 的段级可编辑语音合成工作站
 
-传统的长文本语音合成工具往往以“整篇一次性生成”为主要运行模式，一旦需要修改其中的某句拼音或参数，往往需要对整篇内容重新推理，耗时且难以微调。Neo TTS 围绕这一痛点重新设计了底层架构：将长文本拆分为独立管理的语音段，每段可进行独立推理、编辑和局部重绘，并通过底层的边界融合算法保持段间声学特征的自然衔接，最终高效组装为完整的音频导出。
+**长篇配音生成后，改一句话，无需重新生成整篇音频。**
 
-<a href="https://www.bilibili.com/video/BV13Pd6BMEWh"><img src="https://img.shields.io/static/v1?label=%20&message=%E6%BC%94%E7%A4%BA%E8%A7%86%E9%A2%91&color=F37697&style=flat&logo=bilibili&logoColor=white&logoWidth=20" height="36"></a>
+Neo TTS 将原稿中的每一段文字与对应的音频关联起来。试听时，你可以直接在正文中改词、增删句子，或单独调整某一段的音色、语速和前后停顿。
+
+点击「重新生成」后，Neo TTS 会自动判断哪些语音段受到影响，只重新生成这些段落，保留其余音频原有的声音和语气。系统还会处理新旧音频之间的衔接，无需手动剪辑和拼接。
+
+<a href="https://www.bilibili.com/video/BV13Pd6BMEWh"><img src="https://img.shields.io/static/v1?label=%20&message=%E6%BC%94%E7%A4%BA%E8%A7%86%E9%A2%91&color=F37697&style=flat&logo=bilibili&logoColor=white&logoWidth=20" height="36" alt="演示视频"></a>
+
+![Version](https://img.shields.io/badge/version-v0.2.5-2563EB)
 ![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)
 ![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
 ![Vue](https://img.shields.io/badge/Vue-3.5+-4FC08D?logo=vue.js&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)
 ![GPT-SoVITS](https://img.shields.io/badge/GPT--SoVITS-v2%20%2F%20v2Pro%20%2F%20v2ProPlus-8A2BE2)
 
-
 <p align="center">
-  <img src="assets/main1.png" width="100%" />
+  <img src="assets/main1.png" width="100%" alt="Neo TTS 工作区" />
 </p>
 
 ## 核心功能
 
-- **段级编辑**：支持对语音段的插入、追加、修改、删除、交换位置和区间重排
-- **局部重推理**：系统自动计算受影响的最小集合，只重做必要部分，不整篇重跑
-- **段间衔接控制**：相邻段之间的停顿时长可逐条调节，支持 Latent Overlap 边界融合
-- **完整的参数覆盖**：语速、top_k、top_p、temperature、noise_scale 均为段级精度
-- **灵活的音色切换**：同一篇文档内可混合多种音色
-- **简洁美观的编辑器**：基于 Tiptap 构建，支持行内编辑和双视图切换
-- **完善的模型管理**：支持上传并储存自定义权重模型
+### 工程与编辑
+
+- **工程管理**：从启动台新建、打开或继续最近的工程，支持保存为 `.neo` 文件和从检查点恢复工作区。
+- **段级编辑**：直接修改正文，插入、删除或重排语音段，支持撤销本地编辑。
+- **局部重新生成**：集中修改多处文本和参数，再一次生成受影响的部分。工作区会标出待重新生成的段落。
+- **播放与导出**：按正文定位试听，跟随播放进度高亮当前段，导出音频时可同时生成 SRT 字幕。
+
+### 音色与合成
+
+- **模型库与预设**：导入 GPT 和 SoVITS 权重，为同一模型保存多组参考音频、参考文本和生成参数。
+- **多音色混合**：先为整个工程选择默认模型和预设，再为角色对白单独指定音色或调整语速、采样参数。
+- **段间衔接**：逐处调整停顿时长，支持零停顿。相邻段模型兼容时可使用 Latent Overlap 改善衔接。
+- **多语言处理**：支持中文、日文、英文及混合文本。
+- **推理加速**：支持后台预加载模型、复用参考音频特征，并在适用的设备和配置下使用半精度推理与静态 KV 缓存。
+- **偏好设置**：在设置中心调整启动加载行为、工程目录与命名、文本切分规则和导出文件名。
 
 ## 系统要求
 
-### 使用整合包
+| 使用方式 | 环境要求 |
+| --- | --- |
+| Windows 整合包 | Windows 10 / 11，使用包内运行环境，无需另装 Python 或 Node.js |
+| 源码运行 | Python 3.11、[uv](https://docs.astral.sh/uv/)、Node.js（建议 22 LTS）和 npm |
+| GPU 加速 | NVIDIA 显卡及兼容的驱动；源码默认安装 PyTorch 2.7.1 的 CUDA 12.8 版本 |
 
-- **操作系统**：Windows 10 / 11
-- **GPU**：NVIDIA GPU（至少 4GB 显存）
-
-### 本地开发部署
-
-在上述基础要求之上，还需要：
-
-- **Python**：3.11（项目通过 [uv](https://docs.astral.sh/uv/) 管理依赖）
-- **PyTorch**：后端依赖当前绑定 CUDA 12.8 wheel 源，Windows 驱动版本至少需满足 CUDA 12.x 运行时兼容线 `528.33`
-- **Node.js**：18+
-- **包管理**：uv（后端）、npm（前端）
+没有可用的 NVIDIA 显卡时，可切换为 CPU 推理。CPU 推理通常较慢，建议先用短文本试音。
 
 ## 快速开始
 
-### 整合包
+### 启动整合包
 
-**开箱即用**
+将整合包完整解压到可写目录，保留包内目录结构，双击 `NeoTTS.exe`。首次使用时，如果模型库中已有可用模型和预设，可以直接新建工程。
 
-### 本地开发部署
+### 导入自己的音色
 
-#### 1. 安装依赖
+1. 打开「模型库」，点击「导入模型」。
+2. 选择配套的 GPT 权重（`.ckpt`）和 SoVITS 权重（`.pth`）。
+3. 选择参考音频，填写与录音一致的参考文本并确认语言。导入后，应用会为模型创建默认预设。
+
+同一套权重可以搭配不同的参考录音。例如，为同一个角色分别建立平静和激动两组预设，编辑对白时切换预设即可，无需重复导入权重。
+
+### 从文本到音频
+
+1. **准备工程**：新建工程，在「文本输入」页粘贴或导入稿件。已有工程可从最近工程列表或 `.neo` 文件打开。
+2. **检查切分**：选择文本语言，对照切分预览检查句子边界。选择默认模型和预设，按需调整全局参数。
+3. **首次生成**：点击「开始生成」，应用会进入工作区并启动生成。可在工作区查看各阶段进度。
+4. **试听与修改**：点击正文定位试听，修改读错的句子，或选中语音段调整音色、语速和段间停顿。提交修改后，点击「重新生成」。
+5. **保存与导出**：保存 `.neo` 工程以便继续编辑。确认没有未提交的修改或待生成的语音段后，打开「导出」，选择输出目录，按需勾选「导出 SRT 字幕」。
+
+>**保存工程与导出音频是两件事。** 工程记录编辑状态、模型绑定和预设快照。迁移到另一台电脑时，请同时保留对应的模型权重和参考素材。如果打开工程时提示资源缺失或进入只读状态，请先恢复所需资源，或按提示重新指定模型。
+
+## 本地开发部署
+
+以下命令在 Windows PowerShell 中执行，起始目录为仓库根目录。这里只启动后端和 Web 前端，无需构建 Electron 桌面应用。
+
+### 1. 安装依赖
 
 ```powershell
-# 后端
 uv sync --group dev
-
-# 前端
-Set-Location frontend
-npm install
-Set-Location ..
+npm ci --prefix frontend
 ```
 
-#### 2. 准备模型与音色配置
+### 2. 准备推理资源
 
-编辑 [config/voices.json](config/voices.json)，最小结构如下：
+源码模式默认从仓库根目录下的 `pretrained_models` 读取公共资源。请按以下结构放置模型文件，模型目录内保留原有的配置、词表及权重。
 
-```json
-{
-  "voice_id": {
-    "gpt_path": "pretrained_models/GPT_weights/model.ckpt",
-    "sovits_path": "pretrained_models/SoVITS_weights/model.pth",
-    "ref_audio": "pretrained_models/reference.wav",
-    "ref_text": "参考音频对应文本",
-    "ref_lang": "zh",
-    "description": "音色描述",
-    "defaults": {
-      "speed": 1.0,
-      "top_k": 15,
-      "top_p": 1.0,
-      "temperature": 1.0,
-      "pause_length": 0.3
-    }
-  }
-}
+```text
+pretrained_models/
+├── chinese-hubert-base/
+├── chinese-roberta-wwm-ext-large/
+├── fast_langdetect/
+│   └── lid.176.bin
+├── sv/
+│   └── pretrained_eres2netv2w24s4ep4.ckpt
+└── g2pw/
+    └── G2PWModel/
 ```
 
-- 手动维护的静态音色由 `config/voices.json` 管理
-- 上传到管理页的托管音色会写入 `storage/managed_voices/`
+`fast_langdetect` 用于语言检测，`sv` 提供说话人特征模型。G2PW 不可用时，中文注音可回退到 pypinyin。公共资源与音色权重分开管理，启动后再通过[模型库导入音色](#导入自己的音色)。
 
-#### 3. 启动
+### 3. 启动服务
+
+选择以下一种方式运行，不要同时启动多个入口。
 
 ```powershell
-# launcher 主入口（推荐）
-Set-Location launcher
-go run ./cmd/launcher --runtime-mode dev --frontend-mode web
-
-# 兼容入口
-Set-Location ..
+# 默认设备配置
 .\start_dev.bat
 
-# 或分别启动
-uv run python -m backend.app.cli --port 18600
-Set-Location frontend
-$env:VITE_BACKEND_ORIGIN="http://127.0.0.1:18600"
-npm run dev
+# 或强制使用 CPU 和 float32
+.\start.bat
 ```
 
-补充说明：
+如需通过 Go 启动器管理开发服务，请安装 Go 1.25.7 或更高版本，在仓库根目录执行：
 
-- 当前配置优先级是：CLI > 进程环境变量 > `config/launch.json` > 默认值
-- 推荐把项目级启动配置写到 `config/launch.json`
-- `start_dev.bat` 只保留为源码联调兼容入口，不包含单实例、旧进程清理与守护逻辑
-- Go launcher 现在只接受 `dev/web`；`product/electron` 必须由 `desktop` 下的 Electron main 作为正式入口
-- `backend.mode=external` 时，launcher 只探活外部后端，不接管也不清理它
-- `dev/web` 下由 Go launcher 持有 owner 生命周期；产品态由 Electron main 持有 owner 生命周期
-- `runtime-state.json` 与 `exit-request.json` 若存在，也只作为调试快照，不再作为关键控制真相
+```powershell
+Set-Location launcher
+go run ./cmd/launcher --runtime-mode dev --frontend-mode web
+```
 
-#### 4. 打开页面
+启动器的项目配置可参考 [config/launch.json.example](config/launch.json.example)，本地配置保存为 `config/launch.json`。
 
-- 前端开发地址：`http://localhost:5175`
-- 后端接口文档：`http://127.0.0.1:18600/docs`
+### 4. 访问页面
+
+- Web 前端：<http://localhost:5175>
+- 后端 API 文档：<http://127.0.0.1:18600/docs>
 
 ## 技术架构
 
-![](./assets/pic1.png)
+![Neo TTS 技术架构示意图](assets/pic2.jpeg)
 
-Neo TTS 当前围绕一条主链路组织：**输入稿 -> 编辑会话 -> 段级推理 -> Block 时间线 -> 播放 / 导出**。前端负责输入、编辑、播放和管理入口；后端负责正式会话状态、异步渲染作业、资产与时间线；推理层负责调用 GPT-SoVITS 生成段音频并处理段间衔接。
+### 工作流程
 
-### 主流程
+工程启动台（`/projects`）负责新建和打开工程。文本输入页（`/text-input`）展示后端返回的切分预览，模型库（`/models`）提供可选的音色与预设。开始生成后，工作区（`/workspace`）负责编辑、试听和导出。
 
-1. 用户在 `/text-input` 准备文本，前端通过后端标准化 preview 得到权威切分预览，再进入 `/workspace`。
-2. Workspace 初始化或修改 edit-session；每次会改变正式音频的操作都会创建 render job。
-3. render job 完成后提交新的 `DocumentSnapshot` 和 `TimelineManifest`。前端播放、导出和后续编辑都以这两个正式结果为准，而不是以本地草稿为准。
+### 局部重新生成如何工作
 
-### 核心设计
+1. **记录编辑**：工作区用语音段表示正文，用相邻段之间的边记录停顿和衔接策略。编辑器先在本地记录修改，支持撤销，再将一组变更一起提交。
+2. **确定影响范围**：后端对比文档快照，检查文本、模型、参考音频、参数和相邻关系。修改一句话时，除了这句话本身，还可能需要重算相邻边界。
+3. **生成语音**：独立的 GSV Runtime 预处理文本，复用已加载的模型与参考特征，完成语义生成和音频解码。后端按阶段向前端推送作业进度。
+4. **组装时间线**：后端将新生成的音频与可复用的片段组装成音频块（Block），计算每段在时间线上的起止采样点。播放定位、正文高亮和字幕导出共用这份时间信息。
 
-- **段与边建模**：长文本被拆成 `Segment`，相邻段之间由 `Edge` 描述停顿和边界策略。这样文本、音频、停顿和重排都可以按段管理。
-- **局部重推理**：后端对比前后快照，只找出受影响的段、边和 block。未变化的音频资产继续复用，避免整篇重跑。
-- **Block + Timeline**：系统把多个段组装为 block，再生成统一的 sample 级时间线。播放器、正文高亮、跳转和导出都消费同一份时间线，避免前后端各自推算位置。
-- **推理与边界增强**：推理运行时基于 PyTorch 版 GPT-SoVITS，并按模型组合缓存引擎。相邻段模型兼容时使用 Latent Overlap 改善衔接；不兼容时回退到普通音频拼接，保证结果可用。
-- **配置覆盖**：生成参数和音色绑定按会话、组、段逐层覆盖。渲染前统一解析最终配置，使同一篇文档可以混用不同参数和音色。
-- **前端工作区**：当前主入口是 `/text-input`、`/workspace` 和 `/voices`。前端通过 snapshot、timeline、render/export job 和 SSE 进度流同步正式状态。
-
+工程保存模型身份和预设快照，使已生成内容可以追溯到当时的配置。重新打开工程时，应用会检查资源是否仍然可用，避免直接用同名但内容不同的权重继续生成。
 
 ## 技术栈
 
 | 层 | 技术 |
-|---|---|
-| 后端 | Python 3.11、FastAPI、Pydantic、Uvicorn |
-| 前端 | TypeScript、Vue 3、Vite、Tiptap、Element Plus、Nuxt UI |
-| 推理 | GPT-SoVITS（PyTorch）、CNHubert、BERT / transformers |
-| 多语言 | pypinyin、opencc、pyopenjtalk、g2p_en、g2pk2、ToJyutping |
+| --- | --- |
+| 桌面应用与启动器 | Electron、Go |
+| 前端 | TypeScript、Vue 3、Vite、Element Plus、Nuxt UI |
+| 后端 | Python 3.11、FastAPI、Pydantic、Uvicorn、SSE |
+| 语音推理 | GPT-SoVITS、PyTorch、CNHubert、BERT |
+| 语言处理 | fast_langdetect、G2PW（PyTorch）、pypinyin、pyopenjtalk、g2p_en |
 
 ## 开源协议
 
-本项目使用 [Apache-2.0 license](LICENSE)。
-版权署名见根目录 [NOTICE](NOTICE)：`Copyright 2026 CommentOut64`。
+本项目采用 [Apache-2.0](LICENSE) 协议。版权署名见 [NOTICE](NOTICE)：`Copyright 2026 CommentOut64`。
 
 ## 致谢
 
-- [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS)：本项目的核心语音推理能力基于该开源项目构建，感谢其团队与社区的持续贡献。
+Neo TTS 的语音合成能力基于 [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS)。感谢项目作者和社区贡献者。

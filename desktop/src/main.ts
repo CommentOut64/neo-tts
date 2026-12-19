@@ -11,6 +11,8 @@ import {
 	APP_REQUEST_EXIT_CHANNEL,
 	APP_RESTART_AND_APPLY_UPDATE_CHANNEL,
 	APP_START_UPDATE_DOWNLOAD_CHANNEL,
+	APP_PROJECT_OPEN_DIALOG_CHANNEL,
+	APP_PROJECT_SAVE_DIALOG_CHANNEL,
 } from "./ipc/channels";
 import { buildElectronRuntimeInfo } from "./ipc/runtimeInfo";
 import { createCompositeRuntimeLogger, createFileRuntimeLogger, createNoopRuntimeLogger, type RuntimeLogger } from "./logging/runtimeLogger";
@@ -20,6 +22,7 @@ import {
 	type BootstrapControlClient,
 	type ConnectBootstrapControlFromEnvironmentOptions,
 } from "./update/bootstrapClient";
+import { buildStartupSplashUrl } from "./window/startupSplash";
 
 export interface ElectronAppLike {
 	requestSingleInstanceLock(): boolean;
@@ -34,6 +37,8 @@ export interface MainWindowLike {
 	loadFile(filePath: string): Promise<void> | void;
 	loadURL(url: string): Promise<void> | void;
 	show(): void;
+	hide?(): void;
+	on?(event: string, listener: (...args: unknown[]) => void): void;
 	close?(): void;
 	destroy?(): void;
 	isDestroyed?(): boolean;
@@ -73,9 +78,29 @@ export interface RunMainOptions {
 	) => Promise<BootstrapControlClient | null>;
 }
 
+const shutdownPrepareExitTimeoutMs = 2_500;
+
+function hideMainWindow(mainWindow: MainWindowLike | undefined, logger: RuntimeLogger) {
+	try {
+		if (!mainWindow || mainWindow.isDestroyed?.()) {
+			return;
+		}
+		mainWindow.hide?.();
+	} catch (error) {
+		logger.error(
+			`main window hide failed during shutdown: ${
+				error instanceof Error ? error.message : String(error)
+			}`,
+		);
+	}
+}
+
 function closeMainWindow(mainWindow: MainWindowLike | undefined, logger: RuntimeLogger) {
 	try {
-		mainWindow?.close?.();
+		if (!mainWindow || mainWindow.isDestroyed?.()) {
+			return;
+		}
+		mainWindow.close?.();
 	} catch (error) {
 		logger.error(
 			`main window close failed during shutdown: ${
@@ -314,8 +339,57 @@ export async function runMain(options: RunMainOptions): Promise<void> {
 			options.app.quit();
 		}, 1_500);
 	};
+	let activeBackend: BackendOwner | null = null;
+	let shutdownPromise: Promise<void> | null = null;
+	const shutdownAppAndBackend = (
+		reason: string,
+		optionsArg?: { skipQuit?: boolean },
+	): Promise<void> => {
+		if (shutdownPromise) {
+			return shutdownPromise;
+		}
+		shuttingDown = true;
+		shutdownPromise = (async () => {
+			if (activeBackend) {
+				let prepareTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+				try {
+					await Promise.race([
+						activeBackend.prepareForExit(),
+						new Promise<void>((_, reject) => {
+							prepareTimer = globalThis.setTimeout(() => {
+								reject(new Error(`prepare-exit timed out after ${String(shutdownPrepareExitTimeoutMs)}ms`));
+							}, shutdownPrepareExitTimeoutMs);
+						}),
+					]);
+				} catch (error) {
+					logger.error(
+						`backend prepare-exit failed during ${reason}, continuing shutdown: ${
+							error instanceof Error ? error.message : String(error)
+						}`,
+					);
+				} finally {
+					if (prepareTimer !== null) {
+						globalThis.clearTimeout(prepareTimer);
+					}
+				}
+				try {
+					await activeBackend.stop();
+				} catch (error) {
+					logger.error(
+						`backend stop failed during ${reason}: ${
+							error instanceof Error ? error.message : String(error)
+						}`,
+					);
+				}
+			}
+			if (!optionsArg?.skipQuit) {
+				requestAppShutdown();
+			}
+		})();
+		return shutdownPromise;
+	};
 	options.app.on("second-instance", () => {
-		if (!mainWindow) {
+		if (shuttingDown || !mainWindow || mainWindow.isDestroyed?.()) {
 			return;
 		}
 		if (mainWindow.isMinimized()) {
@@ -363,25 +437,100 @@ export async function runMain(options: RunMainOptions): Promise<void> {
 		}
 	}
 
+	const backendOptions = buildDefaultBackendOptions(productPaths ?? options.projectRoot);
+	const appVersion = resolveAppVersion(options.app);
+	backendOptions.environment = {
+		...(backendOptions.environment ?? process.env),
+		NEO_TTS_APP_VERSION: appVersion,
+		NEO_TTS_DISPLAY_VERSION: normalizeDisplayVersion(appVersion),
+	};
+	backendOptions.onLogLine = (stream, line) => {
+		logger.info(`[backend:${stream}] ${line}`);
+	};
+	backendOptions.onMonitorSample = (sample) => {
+		logger.info(`[backend:monitor] ${formatBackendMonitorSample(sample)}`);
+	};
+
+	// 必须在加载任何窗口页面（含启动过渡页）之前注册同步 IPC，否则 preload.ts 的 sendSync 会与 loadURL 死锁 30 秒！
+	const distributionKind = productPaths?.distributionKind ?? options.distributionKind ?? "installed";
+	let runtimeInfo = buildElectronRuntimeInfo({
+		distributionKind,
+		backendOrigin: `http://${backendOptions.host ?? "127.0.0.1"}:${String(backendOptions.port ?? 18600)}`,
+	});
+	options.ipcMain.on(APP_GET_RUNTIME_INFO_CHANNEL, (event) => {
+		event.returnValue = runtimeInfo;
+	});
+
+	// 先秒开启动过渡窗口，并与后端拉起并发执行，避免冷启动期间长时间无界面响应。
+	mainWindow = options.createMainWindow();
+	mainWindow.on?.("close", (event: unknown) => {
+		if (shuttingDown) {
+			return;
+		}
+		if (event && typeof event === "object" && "preventDefault" in event) {
+			const cancelable = event as { preventDefault?: () => void };
+			if (typeof cancelable.preventDefault === "function") {
+				cancelable.preventDefault();
+			}
+		}
+		// 首次点击关闭按钮立即隐藏窗口提供即时响应，同时后台快速完成退出与释放锁，避免重复点击
+		hideMainWindow(mainWindow, logger);
+		void shutdownAppAndBackend("window-close");
+	});
+	mainWindow.on?.("closed", () => {
+		mainWindow = undefined;
+	});
+	logger.info("main window created");
+	// 同步发起启动页加载但不阻塞后端启动，确保启动页渲染与后端拉起并发执行
+	let splashLoadPromise: Promise<void>;
+	try {
+		splashLoadPromise = Promise.resolve(mainWindow.loadURL(buildStartupSplashUrl())).catch((error) => {
+			logger.warn(
+				`startup splash load failed, continuing backend startup: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+			);
+		});
+	} catch (error) {
+		logger.warn(
+			`startup splash load failed, continuing backend startup: ${
+				error instanceof Error ? error.message : String(error)
+			}`,
+		);
+		splashLoadPromise = Promise.resolve();
+	}
+	if (!shuttingDown && mainWindow && !mainWindow.isDestroyed?.()) {
+		mainWindow.show();
+		logger.info("startup splash shown while backend boots");
+	}
+
 	let backend: BackendOwner;
 	try {
-		const backendOptions = buildDefaultBackendOptions(productPaths ?? options.projectRoot);
-		const appVersion = resolveAppVersion(options.app);
-		backendOptions.environment = {
-			...(backendOptions.environment ?? process.env),
-			NEO_TTS_APP_VERSION: appVersion,
-			NEO_TTS_DISPLAY_VERSION: normalizeDisplayVersion(appVersion),
-		};
-		backendOptions.onLogLine = (stream, line) => {
-			logger.info(`[backend:${stream}] ${line}`);
-		};
-		backendOptions.onMonitorSample = (sample) => {
-			logger.info(`[backend:monitor] ${formatBackendMonitorSample(sample)}`);
-		};
 		logger.info("starting backend process");
 		backend = await options.startBackend(backendOptions);
+		if (shuttingDown) {
+			logger.info("shutdown requested while backend was starting, stopping backend immediately");
+			try {
+				await backend.stop();
+			} catch (stopError) {
+				logger.error(
+					`backend stop failed after early shutdown: ${
+						stopError instanceof Error ? stopError.message : String(stopError)
+					}`,
+				);
+			}
+			return;
+		}
+		activeBackend = backend;
+		runtimeInfo = buildElectronRuntimeInfo({
+			distributionKind,
+			backendOrigin: backend.origin,
+		});
 		logger.info(`backend ready origin=${backend.origin}`);
 	} catch (error) {
+		if (shuttingDown) {
+			return;
+		}
 		logger.error(`backend startup failed: ${error instanceof Error ? error.message : String(error)}`);
 		await reportBootstrapSessionFailed(
 			bootstrapClient,
@@ -393,16 +542,11 @@ export async function runMain(options: RunMainOptions): Promise<void> {
 			reason: "startup-failed",
 			error: error instanceof Error ? error : new Error(String(error)),
 		});
+		closeMainWindow(mainWindow, logger);
 		options.app.quit();
 		return;
 	}
-	const runtimeInfo = buildElectronRuntimeInfo({
-		distributionKind: productPaths?.distributionKind ?? options.distributionKind ?? "installed",
-		backendOrigin: backend.origin,
-	});
-	options.ipcMain.on(APP_GET_RUNTIME_INFO_CHANNEL, (event) => {
-		event.returnValue = runtimeInfo;
-	});
+	await splashLoadPromise;
 	options.ipcMain.handle(APP_CHECK_UPDATE_CHANNEL, async (_event, request) => {
 		return await requireBootstrapControlClient(bootstrapClient).checkForUpdate(
 			(request ?? { channel: "stable", automatic: false }) as Parameters<
@@ -421,60 +565,60 @@ export async function runMain(options: RunMainOptions): Promise<void> {
 			(request ?? {}) as Parameters<BootstrapControlClient["restartAndApplyUpdate"]>[0],
 		);
 		await reportBootstrapSessionRestartForUpdate(client, logger);
-		if (!shuttingDown) {
-			shuttingDown = true;
-			try {
-				await backend.prepareForExit();
-			} catch (error) {
-				logger.error(
-					`backend prepare-exit failed, continuing shutdown: ${
-						error instanceof Error ? error.message : String(error)
-					}`,
-				);
-			}
-			try {
-				await backend.stop();
-			} catch (error) {
-				logger.error(
-					`backend stop failed during shutdown: ${
-						error instanceof Error ? error.message : String(error)
-					}`,
-				);
-			}
-			requestAppShutdown();
-		}
+		await shutdownAppAndBackend("restart-for-update");
 		return response;
 	});
 	options.ipcMain.handle(APP_REQUEST_EXIT_CHANNEL, async () => {
+		await shutdownAppAndBackend("renderer-request-exit");
+	});
+	options.app.on("before-quit", (event: unknown) => {
 		if (shuttingDown) {
 			return;
 		}
-		shuttingDown = true;
-		try {
-			await backend.prepareForExit();
-		} catch (error) {
-			logger.error(
-				`backend prepare-exit failed, continuing shutdown: ${
-					error instanceof Error ? error.message : String(error)
-				}`,
-			);
+		if (event && typeof event === "object" && "preventDefault" in event) {
+			const cancelable = event as { preventDefault?: () => void };
+			if (typeof cancelable.preventDefault === "function") {
+				cancelable.preventDefault();
+			}
 		}
-		try {
-			await backend.stop();
-		} catch (error) {
-			logger.error(
-				`backend stop failed during shutdown: ${
-					error instanceof Error ? error.message : String(error)
-				}`,
-			);
+		void shutdownAppAndBackend("app-before-quit");
+	});
+	options.app.on("window-all-closed", () => {
+		if (shuttingDown) {
+			return;
 		}
-		requestAppShutdown();
+		void shutdownAppAndBackend("window-all-closed");
 	});
 	options.ipcMain.handle(APP_OPEN_EXTERNAL_URL_CHANNEL, async (_event, url) => {
 		if (typeof url !== "string" || url.length === 0) {
 			return;
 		}
 		await Promise.resolve(options.openExternalUrl?.(url));
+	});
+	options.ipcMain.handle(APP_PROJECT_OPEN_DIALOG_CHANNEL, async (_event, request) => {
+		const { dialog } = require("electron") as typeof import("electron");
+		const input = request && typeof request === "object" ? request as { initialDir?: unknown } : {};
+		const result = await dialog.showOpenDialog({
+			properties: ["openFile"],
+			defaultPath: typeof input.initialDir === "string" ? input.initialDir : undefined,
+			filters: [{ name: "Neo project", extensions: ["neo"] }],
+		});
+		return result.canceled ? null : result.filePaths[0] ?? null;
+	});
+	options.ipcMain.handle(APP_PROJECT_SAVE_DIALOG_CHANNEL, async (_event, request) => {
+		const { dialog } = require("electron") as typeof import("electron");
+		const input = request && typeof request === "object" ? request as { initialDir?: unknown; suggestedName?: unknown } : {};
+		const initialDir = typeof input.initialDir === "string" && input.initialDir.length > 0 ? input.initialDir : undefined;
+		const suggestedName = typeof input.suggestedName === "string" && input.suggestedName.length > 0 ? input.suggestedName : undefined;
+		const defaultPath = initialDir && suggestedName
+			? path.join(initialDir, suggestedName)
+			: suggestedName ?? initialDir;
+		const result = await dialog.showSaveDialog({
+			title: "保存 .neo 工程",
+			defaultPath,
+			filters: [{ name: "NeoTTS 工程文件", extensions: ["neo"] }],
+		});
+		return result.canceled ? null : result.filePath ?? null;
 	});
 	void backend.exited.then((error) => {
 		if (shuttingDown) {
@@ -503,10 +647,9 @@ export async function runMain(options: RunMainOptions): Promise<void> {
 		}
 	}
 
-	mainWindow = options.createMainWindow();
-	logger.info("main window created");
-	mainWindow.show();
-	logger.info("main window shown after backend ready");
+	if (shuttingDown || !mainWindow || mainWindow.isDestroyed?.()) {
+		return;
+	}
 	if (productPaths) {
 		// 生产模式：后端托管前端静态资源，loadURL 避免 file:// 跨域
 		logger.info(`loading renderer via backend origin ${backend.origin}`);

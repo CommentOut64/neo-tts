@@ -6,8 +6,6 @@ from typing import List, Optional
 import torch
 from torch import nn
 from torch.nn import functional as F
-from torchmetrics.classification import MulticlassAccuracy
-from tqdm import tqdm
 
 from GPT_SoVITS.AR.models.utils import (
     dpo_loss,
@@ -32,6 +30,27 @@ default_config = {
     "phoneme_vocab_size": 512,
     "EOS": 1024,
 }
+
+
+class _TopKAccuracy(nn.Module):
+    """Small inference-safe replacement for the training-only torchmetrics metric."""
+
+    def __init__(self, top_k: int, ignore_index: int) -> None:
+        super().__init__()
+        self.top_k = top_k
+        self.ignore_index = ignore_index
+
+    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        if logits.ndim != target.ndim + 1:
+            raise ValueError("logits/target dimensions do not match")
+        if logits.shape[1] == target.shape[1] and logits.shape[-1] != target.shape[-1]:
+            logits = logits.transpose(1, 2)
+        predictions = logits.topk(min(self.top_k, logits.shape[-1]), dim=-1).indices
+        matches = predictions.eq(target.unsqueeze(-1))
+        valid = target.ne(self.ignore_index)
+        if not torch.any(valid):
+            return logits.new_zeros(())
+        return matches.any(dim=-1).logical_and(valid).float().sum() / valid.float().sum()
 
 
 # @torch.jit.script ## 使用的话首次推理会非常慢，而且推理速度不稳定
@@ -244,6 +263,93 @@ class T2SBlock:
         )
         return x, k_cache, v_cache
 
+    def process_prompt_static_kv(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor,
+        k_buf: torch.Tensor,
+        v_buf: torch.Tensor,
+        prompt_len: int,
+    ) -> torch.Tensor:
+        """S4-B1.1: Prefill 阶段直接写入预分配 BHSD 静态 KV 缓冲 [B, H, max_len, D]。"""
+        qkv = F.linear(x, self.qkv_w, self.qkv_b)
+        batch_size = qkv.shape[0]
+        q = qkv[:, :, : self.hidden_dim].view(batch_size, prompt_len, self.num_heads, self.head_dim).transpose(1, 2)
+        k = qkv[:, :, self.hidden_dim : self.hidden_dim * 2].view(batch_size, prompt_len, self.num_heads, self.head_dim).transpose(1, 2)
+        v = qkv[:, :, self.hidden_dim * 2 :].view(batch_size, prompt_len, self.num_heads, self.head_dim).transpose(1, 2)
+
+        k_buf[:, :, :prompt_len, :].copy_(k)
+        v_buf[:, :, :prompt_len, :].copy_(v)
+
+        attn = F.scaled_dot_product_attention(q, k, v, ~attn_mask)
+        attn = attn.transpose(1, 2).reshape(batch_size, prompt_len, self.hidden_dim)
+        attn = F.linear(attn, self.out_w, self.out_b)
+
+        x = x + attn
+        x = F.layer_norm(x, [self.hidden_dim], self.norm_w1, self.norm_b1, self.norm_eps1)
+        x = x + self.mlp.forward(x)
+        x = F.layer_norm(x, [self.hidden_dim], self.norm_w2, self.norm_b2, self.norm_eps2)
+        return x
+
+    def decode_next_token_static_kv(
+        self,
+        x: torch.Tensor,
+        k_buf: torch.Tensor,
+        v_buf: torch.Tensor,
+        cur_pos: int,
+    ) -> torch.Tensor:
+        """S4-B1.1: 单步 Decode 原地写入静态 BHSD KV 缓冲，并通过 narrow 传入无 mask SDPA。"""
+        qkv = F.linear(x, self.qkv_w, self.qkv_b)
+        batch_size = qkv.shape[0]
+        q = qkv[:, :, : self.hidden_dim].view(batch_size, 1, self.num_heads, self.head_dim).transpose(1, 2)
+        k = qkv[:, :, self.hidden_dim : self.hidden_dim * 2].view(batch_size, 1, self.num_heads, self.head_dim).transpose(1, 2)
+        v = qkv[:, :, self.hidden_dim * 2 :].view(batch_size, 1, self.num_heads, self.head_dim).transpose(1, 2)
+
+        k_buf[:, :, cur_pos : cur_pos + 1, :].copy_(k)
+        v_buf[:, :, cur_pos : cur_pos + 1, :].copy_(v)
+
+        cur_len = cur_pos + 1
+        k_att = k_buf.narrow(2, 0, cur_len)
+        v_att = v_buf.narrow(2, 0, cur_len)
+
+        attn = F.scaled_dot_product_attention(q, k_att, v_att)
+        attn = attn.transpose(1, 2).reshape(batch_size, 1, self.hidden_dim)
+        attn = F.linear(attn, self.out_w, self.out_b)
+
+        x = x + attn
+        x = F.layer_norm(x, [self.hidden_dim], self.norm_w1, self.norm_b1, self.norm_eps1)
+        x = x + self.mlp.forward(x)
+        x = F.layer_norm(x, [self.hidden_dim], self.norm_w2, self.norm_b2, self.norm_eps2)
+        return x
+
+    def decode_next_token_cuda_graph(
+        self,
+        x: torch.Tensor,
+        k_buf: torch.Tensor,
+        v_buf: torch.Tensor,
+        pos_tensor: torch.Tensor,
+        valid_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """S4-B2: CUDA Graph 友好的静态地址单步 Decode（无 Python 动态 slice，零 CPU-GPU 同步）。"""
+        qkv = F.linear(x, self.qkv_w, self.qkv_b)
+        batch_size = qkv.shape[0]
+        q = qkv[:, :, : self.hidden_dim].view(batch_size, 1, self.num_heads, self.head_dim).transpose(1, 2)
+        k = qkv[:, :, self.hidden_dim : self.hidden_dim * 2].view(batch_size, 1, self.num_heads, self.head_dim).transpose(1, 2)
+        v = qkv[:, :, self.hidden_dim * 2 :].view(batch_size, 1, self.num_heads, self.head_dim).transpose(1, 2)
+
+        k_buf.index_copy_(2, pos_tensor, k)
+        v_buf.index_copy_(2, pos_tensor, v)
+
+        attn = F.scaled_dot_product_attention(q, k_buf, v_buf, attn_mask=valid_mask)
+        attn = attn.transpose(1, 2).reshape(batch_size, 1, self.hidden_dim)
+        attn = F.linear(attn, self.out_w, self.out_b)
+
+        x = x + attn
+        x = F.layer_norm(x, [self.hidden_dim], self.norm_w1, self.norm_b1, self.norm_eps1)
+        x = x + self.mlp.forward(x)
+        x = F.layer_norm(x, [self.hidden_dim], self.norm_w2, self.norm_b2, self.norm_eps2)
+        return x
+
 
 class T2STransformer(nn.Module):
     def __init__(self, num_blocks: int, blocks: List[T2SBlock]):
@@ -281,6 +387,41 @@ class T2STransformer(nn.Module):
                 x, k_cache[i], v_cache[i], attn_mask, torch_sdpa, idx
             )
         return x, k_cache, v_cache
+
+    def process_prompt_static_kv(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor,
+        k_cache: List[torch.Tensor],
+        v_cache: List[torch.Tensor],
+        prompt_len: int,
+    ) -> torch.Tensor:
+        for i in range(self.num_blocks):
+            x = self.blocks[i].process_prompt_static_kv(x, attn_mask, k_cache[i], v_cache[i], prompt_len)
+        return x
+
+    def decode_next_token_static_kv(
+        self,
+        x: torch.Tensor,
+        k_cache: List[torch.Tensor],
+        v_cache: List[torch.Tensor],
+        cur_pos: int,
+    ) -> torch.Tensor:
+        for i in range(self.num_blocks):
+            x = self.blocks[i].decode_next_token_static_kv(x, k_cache[i], v_cache[i], cur_pos)
+        return x
+
+    def decode_next_token_cuda_graph(
+        self,
+        x: torch.Tensor,
+        k_cache: List[torch.Tensor],
+        v_cache: List[torch.Tensor],
+        pos_tensor: torch.Tensor,
+        valid_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        for i in range(self.num_blocks):
+            x = self.blocks[i].decode_next_token_cuda_graph(x, k_cache[i], v_cache[i], pos_tensor, valid_mask)
+        return x
 
 
 class Text2SemanticDecoder(nn.Module):
@@ -339,16 +480,13 @@ class Text2SemanticDecoder(nn.Module):
         self.ar_predict_layer = nn.Linear(self.model_dim, self.vocab_size, bias=False)
         self.loss_fct = nn.CrossEntropyLoss(reduction="sum")
 
-        self.ar_accuracy_metric = MulticlassAccuracy(
-            self.vocab_size,
-            top_k=top_k,
-            average="micro",
-            multidim_average="global",
-            ignore_index=self.EOS,
-        )
+        self.ar_accuracy_metric = _TopKAccuracy(top_k=top_k, ignore_index=self.EOS)
 
+        self.rebuild_inference_blocks()
+
+    def rebuild_inference_blocks(self) -> None:
+        """同步推理块对 self.h.layers 参数对象的绑定，防止 .to()/dtype 迁移后持有过期引用。"""
         blocks = []
-
         for i in range(self.num_layers):
             layer = self.h.layers[i]
             t2smlp = T2SMLP(
@@ -357,7 +495,6 @@ class Text2SemanticDecoder(nn.Module):
                 layer.linear2.weight,
                 layer.linear2.bias,
             )
-
             block = T2SBlock(
                 self.num_head,
                 self.model_dim,
@@ -373,10 +510,14 @@ class Text2SemanticDecoder(nn.Module):
                 layer.norm2.bias,
                 layer.norm2.eps,
             )
-
             blocks.append(block)
-
         self.t2s_transformer = T2STransformer(self.num_layers, blocks)
+
+    def _apply(self, fn):
+        result = super()._apply(fn)
+        if hasattr(self, "h"):
+            self.rebuild_inference_blocks()
+        return result
 
     def make_input_data(self, x, x_lens, y, y_lens, bert_feature):
         x = self.ar_text_embedding(x)
@@ -556,7 +697,7 @@ class Text2SemanticDecoder(nn.Module):
         x_len = x.shape[1]
         x_attn_mask = torch.zeros((x_len, x_len), dtype=torch.bool)
         stop = False
-        for _ in tqdm(range(1500)):
+        for _ in range(1500):
             y_emb = self.ar_audio_embedding(y)
             y_pos = self.ar_audio_position(y_emb)
             # x 和逐渐增长的 y 一起输入给模型
@@ -582,17 +723,13 @@ class Text2SemanticDecoder(nn.Module):
             samples = topk_sampling(logits, top_k=top_k, top_p=1.0, temperature=temperature)
 
             if early_stop_num != -1 and (y.shape[1] - prefix_len) > early_stop_num:
-                print("use early stop num:", early_stop_num)
                 stop = True
 
             if torch.argmax(logits, dim=-1)[0] == self.EOS or samples[0, 0] == self.EOS:
-                # print(torch.argmax(logits, dim=-1)[0] == self.EOS, samples[0, 0] == self.EOS)
                 stop = True
             if stop:
                 if prompts.shape[1] == y.shape[1]:
                     y = torch.concat([y, torch.zeros_like(samples)], dim=1)
-                    print("bad zero prediction")
-                print(f"T2S Decoding EOS [{prefix_len} -> {y.shape[1]}]")
                 break
             # 本次生成的 semantic_ids 和之前的 y 构成新的 y
             # print(samples.shape)#[1,1]#第一个1是bs
@@ -620,7 +757,6 @@ class Text2SemanticDecoder(nn.Module):
         **kwargs,
     ):
         if prompts is None:
-            print("Warning: Prompt free is not supported batch_infer! switch to naive_infer")
             return self.infer_panel_naive_batched(
                 x,
                 x_lens,
@@ -724,7 +860,7 @@ class Text2SemanticDecoder(nn.Module):
         y_list = [None] * y.shape[0]
         batch_idx_map = list(range(y.shape[0]))
         idx_list = [None] * y.shape[0]
-        for idx in tqdm(range(1500)):
+        for idx in range(1500):
             if idx == 0:
                 xy_dec, k_cache, v_cache = self.t2s_transformer.process_prompt(xy_pos, attn_mask, None)
             else:
@@ -749,9 +885,9 @@ class Text2SemanticDecoder(nn.Module):
             if (self.EOS in samples[:, 0]) or (self.EOS in tokens):  ###如果生成到EOS，则停止
                 l1 = samples[:, 0] == self.EOS
                 l2 = tokens == self.EOS
-                l = l1.logical_or(l2)
-                removed_idx_of_batch_for_y = torch.where(l == True)[0].tolist()
-                reserved_idx_of_batch_for_y = torch.where(l == False)[0]
+                done = l1.logical_or(l2)
+                removed_idx_of_batch_for_y = torch.where(done)[0].tolist()
+                reserved_idx_of_batch_for_y = torch.where(~done)[0]
                 # batch_indexs = torch.tensor(batch_idx_map, device=y.device)[removed_idx_of_batch_for_y]
                 for i in removed_idx_of_batch_for_y:
                     batch_index = batch_idx_map[i]
@@ -771,7 +907,6 @@ class Text2SemanticDecoder(nn.Module):
                         v_cache[i] = torch.index_select(v_cache[i], dim=0, index=reserved_idx_of_batch_for_y)
 
             if (early_stop_num != -1 and (y.shape[1] - prefix_len) > early_stop_num) or idx == 1499:
-                print("use early stop num:", early_stop_num)
                 stop = True
                 for i, batch_index in enumerate(batch_idx_map):
                     batch_index = batch_idx_map[i]
@@ -784,8 +919,6 @@ class Text2SemanticDecoder(nn.Module):
             if stop:
                 if y.shape[1] == 0:
                     y = torch.concat([y, torch.zeros_like(samples)], dim=1)
-                    print("bad zero prediction")
-                print(f"T2S Decoding EOS [{prefix_len} -> {y.shape[1]}]")
                 break
 
             ####################### update next step ###################################
@@ -912,7 +1045,7 @@ class Text2SemanticDecoder(nn.Module):
 
         token_counter = 0
         curr_ptr = prefix_len
-        for idx in tqdm(range(1500)):
+        for idx in range(1500):
             token_counter+=1
             if xy_attn_mask is not None:
                 xy_dec, k_cache, v_cache = self.t2s_transformer.process_prompt(xy_pos, xy_attn_mask, None)
@@ -933,7 +1066,6 @@ class Text2SemanticDecoder(nn.Module):
             y = torch.concat([y, samples], dim=1)
 
             if early_stop_num != -1 and (y.shape[1] - prefix_len) > early_stop_num:
-                print("use early stop num:", early_stop_num)
                 stop = True
 
             if torch.argmax(logits, dim=-1)[0] == self.EOS or samples[0, 0] == self.EOS:
@@ -947,8 +1079,6 @@ class Text2SemanticDecoder(nn.Module):
             if stop:
                 if y.shape[1] == 0:
                     y = torch.concat([y, torch.zeros_like(samples)], dim=1)
-                    print("bad zero prediction")
-                # print(f"T2S Decoding EOS [{prefix_len} -> {y.shape[1]}]")
                 if streaming_mode:
                     yield y[:, curr_ptr:] if curr_ptr<y.shape[1] else None, True
                 break
@@ -961,7 +1091,6 @@ class Text2SemanticDecoder(nn.Module):
                 argmax_idx = score.argmax()
 
                 if score[argmax_idx]>=0 and argmax_idx+1>=chunk_length: 
-                    print(f"\n\ncurr_ptr:{curr_ptr}")
                     yield y[:, curr_ptr:], False
                     token_counter -= argmax_idx+1
                     curr_ptr += argmax_idx+1

@@ -19,7 +19,6 @@ const LANGUAGE_LABELS: Record<InputTextLanguage, string> = {
   zh: "中文",
   en: "英文",
   ja: "日文",
-  ko: "韩文",
 };
 
 const LANGUAGE_ACTION_LABELS: Record<InputTextLanguage, string> = {
@@ -27,7 +26,6 @@ const LANGUAGE_ACTION_LABELS: Record<InputTextLanguage, string> = {
   zh: "统一按中文处理",
   en: "统一按英文处理",
   ja: "统一按日文处理",
-  ko: "统一按韩文设置处理",
 };
 
 const LANGUAGE_DESCRIPTIONS: Record<InputTextLanguage, string> = {
@@ -35,7 +33,6 @@ const LANGUAGE_DESCRIPTIONS: Record<InputTextLanguage, string> = {
   zh: "句末标点、标准化和正式推理都以中文规则为主。",
   en: "句末标点、标准化和正式推理都以英文规则为主。",
   ja: "句末标点、标准化和正式推理都以日文规则为主。",
-  ko: "当前文档会记录为韩文；标准化暂不提供韩文专门规则，正式推理将按当前韩文设置提交。",
 };
 
 function buildLanguageOption(value: InputTextLanguage): TextLanguageResolutionOption {

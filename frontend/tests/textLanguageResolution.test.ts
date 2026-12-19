@@ -11,10 +11,12 @@ describe("text language resolution dialog model", () => {
     expect(model.nextOption.description).toContain("按段识别 zh / ja / en");
   });
 
-  it("会为韩文保留限制说明，避免误导为完全支持", () => {
-    const model = buildTextLanguageResolutionDialogModel("auto", "ko");
+  it("会为显式中文或日文生成对应说明文案，且不包含韩文选项", () => {
+    const zhModel = buildTextLanguageResolutionDialogModel("auto", "zh");
+    expect(zhModel.nextOption.actionLabel).toBe("统一按中文处理");
 
-    expect(model.nextOption.actionLabel).toBe("统一按韩文设置处理");
-    expect(model.nextOption.description).toContain("标准化暂不提供韩文专门规则");
+    const jaModel = buildTextLanguageResolutionDialogModel("zh", "ja");
+    expect(jaModel.nextOption.actionLabel).toBe("统一按日文处理");
+    expect(jaModel.nextOption.description).toContain("以日文规则为主");
   });
 });

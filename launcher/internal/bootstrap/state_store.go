@@ -29,13 +29,16 @@ type CurrentState struct {
 }
 
 type PendingSwitchState struct {
-	SchemaVersion    int                     `json:"schemaVersion"`
-	DistributionKind string                  `json:"distributionKind,omitempty"`
-	Channel          string                  `json:"channel,omitempty"`
-	ReleaseID        string                  `json:"releaseId,omitempty"`
-	Packages         map[string]PackageState `json:"packages,omitempty"`
-	Paths            RuntimePaths            `json:"paths,omitempty"`
-	CreatedAt        time.Time               `json:"createdAt"`
+	SchemaVersion      int                     `json:"schemaVersion"`
+	DistributionKind   string                  `json:"distributionKind,omitempty"`
+	Channel            string                  `json:"channel,omitempty"`
+	ReleaseID          string                  `json:"releaseId,omitempty"`
+	UpdateID           string                  `json:"updateId,omitempty"`
+	OfflineArchivePath string                  `json:"offlineArchivePath,omitempty"`
+	CommitConfirmed    bool                    `json:"commitConfirmed,omitempty"`
+	Packages           map[string]PackageState `json:"packages,omitempty"`
+	Paths              RuntimePaths            `json:"paths,omitempty"`
+	CreatedAt          time.Time               `json:"createdAt"`
 }
 
 type FailedReleaseState struct {
@@ -47,26 +50,34 @@ type FailedReleaseState struct {
 }
 
 type StageSessionState struct {
-	SchemaVersion          int               `json:"schemaVersion"`
-	ReleaseID              string            `json:"releaseId"`
-	ManifestSha256         string            `json:"manifestSha256"`
-	TargetPackages         []string          `json:"targetPackages,omitempty"`
-	CompletedPackages      []string          `json:"completedPackages,omitempty"`
-	PackageVersions        map[string]string `json:"packageVersions,omitempty"`
-	NotesURL               string            `json:"notesUrl,omitempty"`
-	EstimatedDownloadBytes int64             `json:"estimatedDownloadBytes,omitempty"`
-	Status                 string            `json:"status"`
-	CreatedAt              time.Time         `json:"createdAt"`
-	UpdatedAt              time.Time         `json:"updatedAt"`
+	SchemaVersion          int                 `json:"schemaVersion"`
+	ReleaseID              string              `json:"releaseId"`
+	UpdateID               string              `json:"updateId,omitempty"`
+	TargetReleaseID        string              `json:"targetReleaseId,omitempty"`
+	UpdateKind             string              `json:"updateKind,omitempty"`
+	Requirements           map[string][]string `json:"requirements,omitempty"`
+	OfflineArchivePath     string              `json:"offlineArchivePath,omitempty"`
+	ManifestSha256         string              `json:"manifestSha256"`
+	TargetPackages         []string            `json:"targetPackages,omitempty"`
+	CompletedPackages      []string            `json:"completedPackages,omitempty"`
+	PackageVersions        map[string]string   `json:"packageVersions,omitempty"`
+	NotesURL               string              `json:"notesUrl,omitempty"`
+	EstimatedDownloadBytes int64               `json:"estimatedDownloadBytes,omitempty"`
+	Status                 string              `json:"status"`
+	CreatedAt              time.Time           `json:"createdAt"`
+	UpdatedAt              time.Time           `json:"updatedAt"`
 }
 
 type PackageIntegrityState struct {
-	SHA256 string `json:"sha256"`
+	SHA256 string            `json:"sha256"`
+	Files  map[string]string `json:"files,omitempty"`
 }
 
 const (
 	StageSessionStatusPartial        = "partial"
 	StageSessionStatusStagedComplete = "staged-complete"
+	StageSessionStatusApplied        = "applied"
+	StageSessionStatusFailed         = "failed"
 )
 
 type StateStore struct {
@@ -83,6 +94,14 @@ func (store StateStore) LoadCurrent() (CurrentState, error) {
 
 func (store StateStore) SaveCurrent(state CurrentState) (string, error) {
 	return writeJSONAtomic(store.currentPath(), state)
+}
+
+func (store StateStore) LoadPrevious() (CurrentState, error) {
+	return loadJSON[CurrentState](filepath.Join(store.rootDir, "state", "previous.json"))
+}
+
+func (store StateStore) SavePrevious(state CurrentState) (string, error) {
+	return writeJSONAtomic(filepath.Join(store.rootDir, "state", "previous.json"), state)
 }
 
 func (store StateStore) LoadLastKnownGood() (CurrentState, error) {

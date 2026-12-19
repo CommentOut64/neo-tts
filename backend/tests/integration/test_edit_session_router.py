@@ -33,12 +33,12 @@ from backend.app.schemas.edit_session import (
 )
 from backend.app.services.edit_asset_store import EditAssetStore
 from backend.app.services import render_job_service as render_job_service_module
-from backend.app.text.segment_standardizer import build_segment_display_text
 
 
 class FakeEditableInferenceBackend:
     def __init__(self, gate: threading.Event | None = None, *, wait_timeout: float | None = 2.0) -> None:
         self.gate = gate
+        self.render_started = threading.Event()
         self.wait_timeout = wait_timeout
         self.segment_calls: list[tuple[str, str]] = []
         self.boundary_calls: list[tuple[str, str, str]] = []
@@ -48,6 +48,7 @@ class FakeEditableInferenceBackend:
         resolved_context: ResolvedRenderContext,
         *,
         progress_callback=None,
+        should_cancel=None,
     ) -> ReferenceContext:
         del progress_callback
         return ReferenceContext(
@@ -64,7 +65,8 @@ class FakeEditableInferenceBackend:
             inference_config={"margin_frame_count": 0, "speed": resolved_context.speed},
         )
 
-    def render_segment_base(self, segment, context, *, progress_callback=None) -> SegmentRenderAssetPayload:
+    def render_segment_base(self, segment, context, *, progress_callback=None, should_cancel=None) -> SegmentRenderAssetPayload:
+        self.render_started.set()
         del progress_callback
         if self.gate is not None:
             if self.wait_timeout is None:
@@ -91,7 +93,7 @@ class FakeEditableInferenceBackend:
             trace=None,
         )
 
-    def render_boundary_asset(self, left_asset, right_asset, edge, context) -> BoundaryAssetPayload:
+    def render_boundary_asset(self, left_asset, right_asset, edge, context, *, should_cancel=None) -> BoundaryAssetPayload:
         del context
         self.boundary_calls.append((edge.left_segment_id, edge.right_segment_id, edge.boundary_strategy))
         return BoundaryAssetPayload(
@@ -143,13 +145,7 @@ def _export_composition_for_current_snapshot(client: TestClient, *, target_dir: 
 
 
 def _segment_display_text(segment_payload: dict) -> str:
-    return build_segment_display_text(
-        stem=segment_payload["stem"],
-        text_language=segment_payload["text_language"],
-        terminal_raw=segment_payload.get("terminal_raw", ""),
-        terminal_closer_suffix=segment_payload.get("terminal_closer_suffix", ""),
-        terminal_source=segment_payload.get("terminal_source", "synthetic"),
-    )
+    return str(segment_payload.get("text", segment_payload.get("display_text", "")))
 
 
 def _seed_ready_session(app, *, segment_count: int) -> tuple[str, str]:
@@ -267,6 +263,80 @@ def test_edit_session_initialize_snapshot_delete_and_conflict(test_app_settings)
         assert job_id
 
 
+def test_initialize_route_single_segment_commits_render_asset_and_changed_block_metadata(test_app_settings):
+    gate = threading.Event()
+    app = create_app(settings=test_app_settings)
+    app.state.editable_inference_gateway = EditableInferenceGateway(FakeEditableInferenceBackend(gate=gate))
+    with TestClient(app) as client:
+        initialize = client.post(
+            "/v1/edit-session/initialize",
+            json={
+                "raw_text": "第一句。",
+                "voice_id": "demo",
+            },
+        )
+        assert initialize.status_code == 202
+        job_id = initialize.json()["job"]["job_id"]
+
+        gate.set()
+        _wait_until(lambda: client.get("/v1/edit-session/snapshot").json()["session_status"] == "ready")
+
+        snapshot = client.get("/v1/edit-session/snapshot")
+        assert snapshot.status_code == 200
+        snapshot_payload = snapshot.json()
+        assert len(snapshot_payload["segments"]) == 1
+        assert snapshot_payload["segments"][0]["render_asset_id"] is not None
+
+        timeline = client.get("/v1/edit-session/timeline")
+        assert timeline.status_code == 200
+        timeline_payload = timeline.json()
+        assert len(timeline_payload["segment_entries"]) == 1
+        assert len(timeline_payload["block_entries"]) == 1
+
+        job = client.get(f"/v1/edit-session/render-jobs/{job_id}")
+        assert job.status_code == 200
+        job_payload = job.json()
+        assert job_payload["changed_block_asset_ids"] == [timeline_payload["block_entries"][0]["block_asset_id"]]
+
+
+def test_preview_route_returns_expiring_segment_edge_and_block_assets_after_initialize(test_app_settings):
+    gate = threading.Event()
+    app = create_app(settings=test_app_settings)
+    app.state.editable_inference_gateway = EditableInferenceGateway(FakeEditableInferenceBackend(gate=gate))
+    with TestClient(app) as client:
+        initialize = client.post(
+            "/v1/edit-session/initialize",
+            json={
+                "raw_text": "第一句。第二句。",
+                "voice_id": "demo",
+            },
+        )
+        assert initialize.status_code == 202
+
+        gate.set()
+        _wait_until(lambda: client.get("/v1/edit-session/snapshot").json()["session_status"] == "ready")
+
+        snapshot = client.get("/v1/edit-session/snapshot").json()
+        timeline = client.get("/v1/edit-session/timeline").json()
+        segment_id = snapshot["segments"][0]["segment_id"]
+        edge_id = snapshot["edges"][0]["edge_id"]
+        block_id = timeline["block_entries"][0]["block_asset_id"]
+
+        segment_preview = client.get("/v1/edit-session/preview", params={"segment_id": segment_id})
+        edge_preview = client.get("/v1/edit-session/preview", params={"edge_id": edge_id})
+        block_preview = client.get("/v1/edit-session/preview", params={"block_id": block_id})
+
+        assert segment_preview.status_code == 200
+        assert edge_preview.status_code == 200
+        assert block_preview.status_code == 200
+        assert segment_preview.json()["preview_kind"] == "segment"
+        assert edge_preview.json()["preview_kind"] == "edge"
+        assert block_preview.json()["preview_kind"] == "block"
+        assert segment_preview.json()["audio_delivery"]["expires_at"] is not None
+        assert edge_preview.json()["audio_delivery"]["expires_at"] is not None
+        assert block_preview.json()["audio_delivery"]["expires_at"] is not None
+
+
 def test_delete_session_waits_for_active_job_to_cancel_before_clearing(test_app_settings):
     gate = threading.Event()
     app = create_app(settings=test_app_settings)
@@ -365,16 +435,31 @@ def test_upload_reference_audio_rejects_unsupported_extension(test_app_settings)
         )
 
     assert response.status_code == 400
-    assert response.json() == {
-        "detail": "ref_audio_file must use one of: .flac, .mp3, .wav."
-    }
+    payload = response.json()
+    assert payload["detail"] == "ref_audio_file must use one of: .flac, .mp3, .wav."
+    assert payload["error"]["code"] == "HTTP_400"
+    assert payload["error"]["domain"] == "http"
+    assert payload["error"]["http_status"] == 400
 
 
 def test_initialize_route_does_not_construct_real_backend_before_accepted_response(test_app_settings, monkeypatch):
-    constructed: list[tuple[str, str, str, str]] = []
-    runtime_module = importlib.import_module("backend.app.inference.pytorch_optimized")
+    from backend.app.services.model_catalog import ModelCatalogService
 
-    def fake_runtime(gpt_path: str, sovits_path: str, cnhubert_path: str, bert_path: str):
+    # Keep real identity freezing and lazy gateway construction active. Only
+    # static checkpoint structure validation is outside this route test's scope.
+    config_path = test_app_settings.voices_config_path
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    for field, contents in (("gpt_path", b"gpt weights"), ("sovits_path", b"sovits weights")):
+        weight = test_app_settings.project_root / config["demo"][field]
+        weight.parent.mkdir(parents=True, exist_ok=True)
+        weight.write_bytes(contents)
+        config["demo"][field] = str(weight)
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setattr(ModelCatalogService, "_static_validate", staticmethod(lambda *_: ()))
+    constructed: list[tuple[str, str, str, str]] = []
+    runtime_module = importlib.import_module("backend.app.inference.gsv_runtime_adapter")
+
+    def fake_runtime(gpt_path: str, sovits_path: str, resources_root: str, *, cnhubert_path: str, bert_path: str, **kwargs):
         constructed.append((gpt_path, sovits_path, cnhubert_path, bert_path))
         return FakeEditableInferenceBackend()
 
@@ -385,7 +470,7 @@ def test_initialize_route_does_not_construct_real_backend_before_accepted_respon
         def start(self) -> None:
             return None
 
-    monkeypatch.setattr(runtime_module, "GPTSoVITSOptimizedInference", fake_runtime)
+    monkeypatch.setattr(runtime_module, "GSVRuntimeEngineAdapter", fake_runtime)
     monkeypatch.setattr(
         render_job_service_module,
         "threading",
@@ -723,14 +808,7 @@ def test_edit_session_segment_edge_preview_and_restore_baseline(test_app_setting
 
         patch_segment = client.patch(
             f"/v1/edit-session/segments/{segment_id}",
-            json={
-                "text_patch": {
-                    "stem": "第一句已修改",
-                    "terminal_raw": "。",
-                    "terminal_closer_suffix": "",
-                    "terminal_source": "original",
-                }
-            },
+            json={"text": "第一句已修改。"},
         )
         assert patch_segment.status_code == 202
         _wait_until(lambda: client.get("/v1/edit-session/snapshot").json()["document_version"] == 2)
@@ -757,6 +835,12 @@ def test_edit_session_segment_edge_preview_and_restore_baseline(test_app_setting
         assert len(backend.segment_calls) == 3
         assert len(backend.boundary_calls) == 2
 
+        segment_preview = client.get("/v1/edit-session/preview", params={"segment_id": segment_id})
+        assert segment_preview.status_code == 200
+        assert segment_preview.json()["preview_kind"] == "segment"
+        assert segment_preview.json()["audio_delivery"]["audio_url"].endswith("/audio")
+        assert segment_preview.json()["audio_delivery"]["expires_at"] is not None
+
         patch_strategy = client.patch(
             f"/v1/edit-session/edges/{edge_id}",
             json={"boundary_strategy": "crossfade_only"},
@@ -773,11 +857,6 @@ def test_edit_session_segment_edge_preview_and_restore_baseline(test_app_setting
         assert list_edges.status_code == 200
         assert list_edges.json()["items"][0]["pause_duration_seconds"] == 0.8
 
-        preview = client.get("/v1/edit-session/preview", params={"segment_id": segment_id})
-        assert preview.status_code == 200
-        assert preview.json()["preview_kind"] == "segment"
-        assert preview.json()["audio_delivery"]["audio_url"].endswith("/audio")
-
         restore = client.post("/v1/edit-session/restore-baseline")
         assert restore.status_code == 202
         _wait_until(lambda: client.get("/v1/edit-session/snapshot").json()["document_version"] == 5)
@@ -787,7 +866,7 @@ def test_edit_session_segment_edge_preview_and_restore_baseline(test_app_setting
         assert restored_snapshot["edges"][0]["pause_duration_seconds"] == 0.3
 
 
-def test_standardization_preview_route_returns_capsules_and_language_summary(test_app_settings):
+def test_standardization_preview_route_returns_text_and_language_summary(test_app_settings):
     app = create_app(settings=test_app_settings)
 
     with TestClient(app) as client:
@@ -805,16 +884,13 @@ def test_standardization_preview_route_returns_capsules_and_language_summary(tes
         assert payload["analysis_stage"] == "complete"
         assert payload["total_segments"] == 3
         assert payload["next_cursor"] == 2
-        assert payload["resolved_document_language"] == "zh"
+        assert payload["resolved_document_language"] == "mixed"
         assert payload["language_detection_source"] == "auto"
-        assert payload["segments"][0]["stem"] == "第一句"
-        assert payload["segments"][0]["display_text"] == "第一句？！"
-        assert payload["segments"][0]["terminal_raw"] == "？！"
+        assert payload["segments"][0]["text"] == "第一句？！"
         assert payload["segments"][0]["detected_language"] == "zh"
-        assert payload["segments"][1]["stem"] == "Second sentence"
-        assert payload["segments"][1]["display_text"] == "Second sentence!"
+        assert payload["segments"][1]["text"] == "Second sentence!"
         assert payload["segments"][1]["detected_language"] == "en"
-        assert payload["segments"][1]["inference_exclusion_reason"] == "other_language_segment"
+        assert payload["segments"][1]["inference_exclusion_reason"] == "none"
         assert "canonical_text" not in payload["segments"][0]
 
 

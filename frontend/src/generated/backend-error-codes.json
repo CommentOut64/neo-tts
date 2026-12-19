@@ -1,0 +1,813 @@
+{
+  "errors": [
+    {
+      "action": "select_model",
+      "code": "MODEL_DEGRADED",
+      "domain": "catalog",
+      "http_status": 422,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "select_model",
+      "code": "MODEL_INCOMPATIBLE",
+      "domain": "catalog",
+      "http_status": 422,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "install_resource",
+      "code": "MODEL_MISSING",
+      "domain": "catalog",
+      "http_status": 424,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "select_model",
+      "code": "MODEL_NOT_FOUND",
+      "domain": "catalog",
+      "http_status": 404,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "refresh_state",
+      "code": "MODEL_REVISION_MISMATCH",
+      "domain": "catalog",
+      "http_status": 400,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "choose_name",
+      "code": "PRESET_ALREADY_EXISTS",
+      "domain": "catalog",
+      "http_status": 409,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "fix_request",
+      "code": "PRESET_AUDIO_INVALID",
+      "domain": "catalog",
+      "http_status": 422,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "select_reference",
+      "code": "PRESET_AUDIO_MISSING",
+      "domain": "catalog",
+      "http_status": 404,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "fix_request",
+      "code": "PRESET_DEFAULT_PROTECTED",
+      "domain": "catalog",
+      "http_status": 409,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "fix_request",
+      "code": "PRESET_INVALID_TRIPLET",
+      "domain": "catalog",
+      "http_status": 422,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "fix_request",
+      "code": "PRESET_MODEL_MISMATCH",
+      "domain": "catalog",
+      "http_status": 400,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "select_reference",
+      "code": "PRESET_NOT_FOUND",
+      "domain": "catalog",
+      "http_status": 404,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "refresh_state",
+      "code": "PRESET_REVISION_MISMATCH",
+      "domain": "catalog",
+      "http_status": 400,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "wait_or_cancel_job",
+      "code": "ACTIVE_RENDER_JOB_CONFLICT",
+      "domain": "edit_session",
+      "http_status": 409,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "refresh_state",
+      "code": "ASSET_EXPIRED",
+      "domain": "edit_session",
+      "http_status": 410,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "refresh_state",
+      "code": "ASSET_NOT_FOUND",
+      "domain": "edit_session",
+      "http_status": 404,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "refresh_state",
+      "code": "CHECKPOINT_CONFLICT",
+      "domain": "edit_session",
+      "http_status": 409,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "refresh_state",
+      "code": "DOCUMENT_TARGET_CONFLICT",
+      "domain": "edit_session",
+      "http_status": 409,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "fix_request",
+      "code": "INVALID_RANGE",
+      "domain": "edit_session",
+      "http_status": 416,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "refresh_state",
+      "code": "JOB_NOT_FOUND",
+      "domain": "edit_session",
+      "http_status": 404,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "refresh_state",
+      "code": "REQUEST_ID_CONFLICT",
+      "domain": "edit_session",
+      "http_status": 409,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "refresh_state",
+      "code": "SESSION_NOT_FOUND",
+      "domain": "edit_session",
+      "http_status": 404,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "refresh_state",
+      "code": "STATE_REVISION_CONFLICT",
+      "domain": "edit_session",
+      "http_status": 409,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "update_audio",
+      "code": "EXPORT_BLOCKED_PENDING_RENDER",
+      "domain": "export",
+      "http_status": 409,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "retry",
+      "code": "EXPORT_FAILED",
+      "domain": "export",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "view_logs",
+      "code": "HTTP_ERROR",
+      "domain": "http",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "wait_or_cancel_job",
+      "code": "ACTIVE_JOB_CONFLICT",
+      "domain": "project",
+      "http_status": 409,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "retry_or_discard_draft",
+      "code": "DRAFT_FLUSH_FAILED",
+      "domain": "project",
+      "http_status": 422,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "choose_directory",
+      "code": "LIBRARY_DIR_INVALID",
+      "domain": "project",
+      "http_status": 400,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "choose_directory",
+      "code": "LIBRARY_DIR_NOT_FOUND",
+      "domain": "project",
+      "http_status": 404,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "repair_project",
+      "code": "NEO_CLOSURE_BROKEN",
+      "domain": "project",
+      "http_status": 422,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "repair_project",
+      "code": "NEO_CORRUPT",
+      "domain": "project",
+      "http_status": 422,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "repair_project",
+      "code": "NEO_HASH_MISMATCH",
+      "domain": "project",
+      "http_status": 422,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "choose_path",
+      "code": "NEO_NOT_FOUND",
+      "domain": "project",
+      "http_status": 404,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "repair_project",
+      "code": "NEO_SCHEMA_INVALID",
+      "domain": "project",
+      "http_status": 422,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "view_logs",
+      "code": "NEO_STORAGE_ERROR",
+      "domain": "project",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "retry",
+      "code": "NEO_TARGET_BUSY",
+      "domain": "project",
+      "http_status": 409,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "repair_project",
+      "code": "NEO_UNSUPPORTED_VERSION",
+      "domain": "project",
+      "http_status": 422,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "retry",
+      "code": "NEO_WRITE_BUSY",
+      "domain": "project",
+      "http_status": 409,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "fix_request",
+      "code": "PROJECT_INVALID_NAME",
+      "domain": "project",
+      "http_status": 400,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "fix_request",
+      "code": "PROJECT_INVALID_REQUEST",
+      "domain": "project",
+      "http_status": 400,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "save_first",
+      "code": "PROJECT_NOT_SAVED",
+      "domain": "project",
+      "http_status": 400,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "choose_name",
+      "code": "PROJECT_RENAME_CONFLICT",
+      "domain": "project",
+      "http_status": 409,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "view_logs",
+      "code": "PROJECT_REQUEST_FAILED",
+      "domain": "project",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "refresh_state",
+      "code": "PROJECT_TARGET_CHANGED",
+      "domain": "project",
+      "http_status": 409,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "save_as_or_resolve_model",
+      "code": "READ_ONLY_DEGRADED",
+      "domain": "project",
+      "http_status": 423,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "refresh_recent",
+      "code": "RECENT_ITEM_NOT_FOUND",
+      "domain": "project",
+      "http_status": 404,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "retry",
+      "code": "STALE_CAPTURE",
+      "domain": "project",
+      "http_status": 409,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "retry_or_check_disk",
+      "code": "WORKSPACE_CREATE_FAILED",
+      "domain": "project",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "ACOUSTIC_FAILED",
+      "domain": "runtime",
+      "http_status": 503,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "ACOUSTIC_OUTPUT_INVALID",
+      "domain": "runtime",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "BOUNDARY_CONTEXT_INCOMPATIBLE",
+      "domain": "runtime",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "BOUNDARY_CONTEXT_MISSING",
+      "domain": "runtime",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "BOUNDARY_RENDER_FAILED",
+      "domain": "runtime",
+      "http_status": 503,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "retry",
+      "code": "CANCELLED",
+      "domain": "runtime",
+      "http_status": 409,
+      "retryable": false,
+      "severity": "info"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "CHECKPOINT_CORRUPTED",
+      "domain": "runtime",
+      "http_status": 424,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "CHECKPOINT_KEY_MISSING",
+      "domain": "runtime",
+      "http_status": 424,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "CHECKPOINT_SHAPE_MISMATCH",
+      "domain": "runtime",
+      "http_status": 424,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "retry_cpu",
+      "code": "CUDA_OOM",
+      "domain": "runtime",
+      "http_status": 503,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "DEVICE_TRANSFER_FAILED",
+      "domain": "runtime",
+      "http_status": 503,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "retry_cpu",
+      "code": "DEVICE_UNAVAILABLE",
+      "domain": "runtime",
+      "http_status": 503,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "EMPTY_AUDIO",
+      "domain": "runtime",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "INVALID_SAMPLE_RATE",
+      "domain": "runtime",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "install_resource",
+      "code": "LANGUAGE_RESOURCE_MISSING",
+      "domain": "runtime",
+      "http_status": 424,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "LEASE_EXPIRED",
+      "domain": "runtime",
+      "http_status": 409,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "use_auto",
+      "code": "MIXED_LANGUAGE_REQUIRES_AUTO",
+      "domain": "runtime",
+      "http_status": 422,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "MODEL_HASH_MISMATCH",
+      "domain": "runtime",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "select_model",
+      "code": "MODEL_INCOMPATIBLE",
+      "domain": "runtime",
+      "http_status": 424,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "MODEL_LOAD_FAILED",
+      "domain": "runtime",
+      "http_status": 503,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "select_model",
+      "code": "MODEL_NOT_FOUND",
+      "domain": "runtime",
+      "http_status": 424,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "NAN_OR_INF_OUTPUT",
+      "domain": "runtime",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "ORT_PROVIDER_FAILED",
+      "domain": "runtime",
+      "http_status": 503,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "select_reference",
+      "code": "REFERENCE_DECODE_FAILED",
+      "domain": "runtime",
+      "http_status": 422,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "REFERENCE_FEATURE_FAILED",
+      "domain": "runtime",
+      "http_status": 503,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "REFERENCE_INVALID",
+      "domain": "runtime",
+      "http_status": 422,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "refresh_reference",
+      "code": "REFERENCE_STALE",
+      "domain": "runtime",
+      "http_status": 409,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "RESOURCE_INVALID",
+      "domain": "runtime",
+      "http_status": 424,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "install_resource",
+      "code": "RESOURCE_MISSING",
+      "domain": "runtime",
+      "http_status": 424,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "RESOURCE_VERSION_UNSUPPORTED",
+      "domain": "runtime",
+      "http_status": 424,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "RUNTIME_CLOSED",
+      "domain": "runtime",
+      "http_status": 409,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "SEMANTIC_FAILED",
+      "domain": "runtime",
+      "http_status": 503,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "SEMANTIC_INPUT_INVALID",
+      "domain": "runtime",
+      "http_status": 422,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "SEMANTIC_OUTPUT_INVALID",
+      "domain": "runtime",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "refresh_request",
+      "code": "STALE_REQUEST",
+      "domain": "runtime",
+      "http_status": 409,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "TEXT_EMPTY",
+      "domain": "runtime",
+      "http_status": 422,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "TEXT_FRONTEND_FAILED",
+      "domain": "runtime",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "inspect_logs",
+      "code": "UNEXPECTED_RUNTIME_ERROR",
+      "domain": "runtime",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "wait_or_cancel_job",
+      "code": "CACHE_CLEAR_BUSY",
+      "domain": "system",
+      "http_status": 409,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "view_logs",
+      "code": "CACHE_CLEAR_FAILED",
+      "domain": "system",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "view_logs",
+      "code": "DIALOG_FAILED",
+      "domain": "system",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "view_logs",
+      "code": "LOG_DIR_UNAVAILABLE",
+      "domain": "system",
+      "http_status": 404,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "fix_request",
+      "code": "MODEL_LOADING_CONFIG_FAILED",
+      "domain": "system",
+      "http_status": 400,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "retry",
+      "code": "RUNTIME_NOT_INITIALIZED",
+      "domain": "system",
+      "http_status": 503,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "wait_or_cancel_job",
+      "code": "RUNTIME_SETTINGS_BUSY",
+      "domain": "system",
+      "http_status": 409,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "fix_request",
+      "code": "SETTINGS_INVALID",
+      "domain": "system",
+      "http_status": 400,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "view_logs",
+      "code": "SETTINGS_WRITE_FAILED",
+      "domain": "system",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "view_logs",
+      "code": "UNEXPECTED_APP_ERROR",
+      "domain": "system",
+      "http_status": 500,
+      "retryable": false,
+      "severity": "error"
+    },
+    {
+      "action": "retry",
+      "code": "UPDATE_CHECK_FAILED",
+      "domain": "system",
+      "http_status": 502,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "retry",
+      "code": "UPDATE_DOWNLOAD_FAILED",
+      "domain": "system",
+      "http_status": 502,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "restart_app",
+      "code": "UPDATE_SWITCH_FAILED",
+      "domain": "system",
+      "http_status": 500,
+      "retryable": true,
+      "severity": "error"
+    },
+    {
+      "action": "fix_request",
+      "code": "VALIDATION_FAILED",
+      "domain": "validation",
+      "http_status": 422,
+      "retryable": false,
+      "severity": "error"
+    }
+  ],
+  "schema_version": 1
+}

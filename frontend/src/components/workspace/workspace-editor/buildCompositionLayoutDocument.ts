@@ -1,9 +1,7 @@
-import { buildListLayoutDocument } from "./buildListLayoutDocument";
 import type {
   WorkspaceRenderPlan,
   WorkspaceSemanticDocument,
 } from "./layoutTypes";
-import { buildWorkspaceSegmentTextNodesFromDisplayText } from "./terminalRegionModel";
 
 function buildPauseBoundaryNode(
   semanticDocument: WorkspaceSemanticDocument,
@@ -29,6 +27,24 @@ function buildPauseBoundaryNode(
   };
 }
 
+function buildSegmentTextNodes(segmentId: string, text: string) {
+  if (!text) {
+    return [];
+  }
+  return [
+    {
+      type: "text",
+      text,
+      marks: [
+        {
+          type: "segmentAnchor",
+          attrs: { segmentId },
+        },
+      ],
+    },
+  ];
+}
+
 function findNextBlockFirstSegmentId(
   semanticDocument: WorkspaceSemanticDocument,
   currentBlockIndex: number,
@@ -50,22 +66,23 @@ function findNextBlockFirstSegmentId(
 export function buildCompositionLayoutDocument(
   semanticDocument: WorkspaceSemanticDocument,
 ): WorkspaceRenderPlan {
-  if (
-    !semanticDocument.compositionAvailability.ready ||
-    semanticDocument.sourceBlocks.length === 0
-  ) {
-    const fallback = buildListLayoutDocument(semanticDocument);
-    return {
-      ...fallback,
-      layoutMode: "composition",
-    };
-  }
+  const blocks =
+    semanticDocument.compositionAvailability.ready &&
+    semanticDocument.sourceBlocks.length > 0
+      ? semanticDocument.sourceBlocks
+      : [
+          {
+            blockId: "sandbox-all",
+            rawLineText: "",
+            segmentIds: [...semanticDocument.segmentOrder],
+          },
+        ];
 
   return {
     layoutMode: "composition",
     doc: {
       type: "doc",
-      content: semanticDocument.sourceBlocks.map((block, blockIndex) => {
+      content: blocks.map((block, blockIndex) => {
         const paragraphContent: Array<Record<string, unknown>> = [];
 
         block.segmentIds.forEach((segmentId, segmentIndex) => {
@@ -74,15 +91,8 @@ export function buildCompositionLayoutDocument(
             return;
           }
 
-          const renderedText =
-            segment.renderStatus === "completed" ? segment.text : "";
-          if (renderedText) {
-            paragraphContent.push(
-              ...buildWorkspaceSegmentTextNodesFromDisplayText({
-                segmentId,
-                text: renderedText,
-              }),
-            );
+          if (segment.text) {
+            paragraphContent.push(...buildSegmentTextNodes(segmentId, segment.text));
           }
 
           const isLastSegmentInBlock = segmentIndex === block.segmentIds.length - 1;

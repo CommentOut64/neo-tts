@@ -1,6 +1,7 @@
 import type { ResolvedLanguage } from "@/types/editSession";
 
 export interface SegmentDisplayLike {
+  text?: string;
   stem?: string;
   text_language?: string | null;
   terminal_raw?: string;
@@ -79,6 +80,10 @@ export function splitSegmentTerminalCapsule(rawText: string): SegmentTerminalCap
 }
 
 export function buildSegmentDisplayText(segment: SegmentDisplayLike): string {
+  if (typeof segment.text === "string") {
+    return segment.text;
+  }
+
   if (segment.stem === undefined) {
     return "";
   }

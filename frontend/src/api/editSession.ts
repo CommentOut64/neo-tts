@@ -18,13 +18,25 @@ import type {
   VoiceBindingListResponse,
   VoiceBindingPatch,
   SegmentTextPatch,
+  CreateSegmentBody,
+  SplitSegmentBody,
+  MergeSegmentsBody,
   SegmentBatchRenderProfilePatchBody,
   SegmentBatchVoiceBindingPatchBody,
   EdgeUpdateBody,
   ReorderSegmentsBody,
+  ApplyChangesRequest,
+  ApplyChangesResponse,
   ExportRequestBody,
   ExportJobResponse,
   ExportJobAcceptedResponse,
+  CheckpointState,
+  EditorOperationReceipt,
+  EditorStateResponse,
+  FencedOperationMeta,
+  MaterializeCheckpointRequest,
+  MaterializeCheckpointResponse,
+  ResolveOperationRequest,
 } from "@/types/editSession";
 import {
   unwrapAcceptedRenderJob,
@@ -32,13 +44,91 @@ import {
 } from "./editSessionContract";
 import { resolveBackendUrl } from '@/platform/runtimeConfig'
 
+function buildFencedHeaders(meta?: FencedOperationMeta): Record<string, string> | undefined {
+  if (!meta) {
+    return undefined
+  }
+  return {
+    'X-Client-Request-Id': meta.clientRequestId,
+    'X-Expected-State-Revision': String(meta.expectedStateRevision),
+  }
+}
+
+function buildTargetQuery(meta?: FencedOperationMeta): Record<string, string | number> | undefined {
+  if (!meta) {
+    return undefined
+  }
+  const params: Record<string, string | number> = {}
+  if (meta.documentId) {
+    params.document_id = meta.documentId
+  }
+  if (typeof meta.baseDocumentVersion === 'number') {
+    params.base_document_version = meta.baseDocumentVersion
+  }
+  return Object.keys(params).length > 0 ? params : undefined
+}
+
+export async function getEditorOperationReceipt(
+  clientRequestId: string,
+): Promise<EditorOperationReceipt> {
+  const { data } = await axios.get<EditorOperationReceipt>(
+    `/v1/edit-session/operations/${encodeURIComponent(clientRequestId)}`,
+  )
+  return data
+}
+
+export async function resolveEditorOperation(
+  clientRequestId: string,
+  body: ResolveOperationRequest,
+): Promise<EditorOperationReceipt> {
+  const { data } = await axios.post<EditorOperationReceipt>(
+    `/v1/edit-session/operations/${encodeURIComponent(clientRequestId)}/resolve`,
+    body,
+  )
+  return data
+}
+
+export async function getEditorState(): Promise<EditorStateResponse> {
+  const { data } = await axios.get<EditorStateResponse>('/v1/edit-session/editor-state')
+  return data
+}
+
 export async function getSnapshot(): Promise<EditSessionSnapshot> {
   const { data } = await axios.get<EditSessionSnapshot>('/v1/edit-session/snapshot')
   return data
 }
 
-export async function initializeSession(params: InitializeRequest): Promise<RenderJobResponse> {
-  const { data } = await axios.post<RenderJobAcceptedResponse>('/v1/edit-session/initialize', params)
+export async function getCurrentCheckpoint(): Promise<CheckpointState | null> {
+  const { data } = await axios.get<{ checkpoint: CheckpointState | null }>(
+    '/v1/edit-session/checkpoints/current',
+  )
+  return data.checkpoint
+}
+
+export async function materializeCheckpoint(
+  checkpointId: string,
+  body: MaterializeCheckpointRequest,
+  meta?: FencedOperationMeta,
+): Promise<MaterializeCheckpointResponse> {
+  const headers = buildFencedHeaders(meta)
+  const { data } = await axios.post<MaterializeCheckpointResponse>(
+    `/v1/edit-session/checkpoints/${checkpointId}/materialize`,
+    body,
+    headers ? { headers } : undefined,
+  )
+  return data
+}
+
+export async function initializeSession(
+  params: InitializeRequest,
+  meta?: FencedOperationMeta,
+): Promise<RenderJobResponse> {
+  const headers = buildFencedHeaders(meta)
+  const { data } = await axios.post<RenderJobAcceptedResponse>(
+    '/v1/edit-session/initialize',
+    params,
+    headers ? { headers } : undefined,
+  )
   return unwrapAcceptedRenderJob(data)
 }
 
@@ -127,8 +217,15 @@ export async function getVoiceBindings(): Promise<VoiceBindingListResponse> {
   return data
 }
 
-export async function deleteSession(): Promise<void> {
-  await axios.delete('/v1/edit-session')
+export async function deleteSession(meta?: FencedOperationMeta): Promise<void> {
+  const headers = buildFencedHeaders(meta)
+  const params = buildTargetQuery(meta)
+  const config = headers || params ? { ...(headers ? { headers } : {}), ...(params ? { params } : {}) } : undefined
+  if (config) {
+    await axios.delete('/v1/edit-session', config)
+  } else {
+    await axios.delete('/v1/edit-session')
+  }
 }
 
 export async function updateSegment(
@@ -146,16 +243,46 @@ export async function updateSegment(
   return unwrapAcceptedRenderJob(data);
 }
 
-export async function rerenderSegment(id: string): Promise<RenderJobResponse> {
-  const { data } = await axios.post<RenderJobAcceptedResponse>(
-    `/v1/edit-session/segments/${id}/rerender`,
-  );
+export async function rerenderSegment(
+  id: string,
+  meta?: FencedOperationMeta,
+): Promise<RenderJobResponse> {
+  const headers = buildFencedHeaders(meta)
+  const params = buildTargetQuery(meta)
+  const config = headers || params ? { ...(headers ? { headers } : {}), ...(params ? { params } : {}) } : undefined
+  const { data } = config
+    ? await axios.post<RenderJobAcceptedResponse>(`/v1/edit-session/segments/${id}/rerender`, undefined, config)
+    : await axios.post<RenderJobAcceptedResponse>(`/v1/edit-session/segments/${id}/rerender`)
   return unwrapAcceptedRenderJob(data);
 }
 
 export async function deleteSegment(segmentId: string): Promise<RenderJobResponse> {
   const { data } = await axios.delete<RenderJobAcceptedResponse>(
     `/v1/edit-session/segments/${segmentId}`,
+  );
+  return unwrapAcceptedRenderJob(data);
+}
+
+export async function createSegment(body: CreateSegmentBody): Promise<RenderJobResponse> {
+  const { data } = await axios.post<RenderJobAcceptedResponse>(
+    "/v1/edit-session/segments",
+    body,
+  );
+  return unwrapAcceptedRenderJob(data);
+}
+
+export async function splitSegment(body: SplitSegmentBody): Promise<RenderJobResponse> {
+  const { data } = await axios.post<RenderJobAcceptedResponse>(
+    "/v1/edit-session/segments/split",
+    body,
+  );
+  return unwrapAcceptedRenderJob(data);
+}
+
+export async function mergeSegments(body: MergeSegmentsBody): Promise<RenderJobResponse> {
+  const { data } = await axios.post<RenderJobAcceptedResponse>(
+    "/v1/edit-session/segments/merge",
+    body,
   );
   return unwrapAcceptedRenderJob(data);
 }
@@ -305,6 +432,43 @@ export async function commitEdgeConfig(
   return data
 }
 
+export async function applyChanges(
+  body: ApplyChangesRequest,
+  meta?: FencedOperationMeta,
+): Promise<ApplyChangesResponse> {
+  const headers = buildFencedHeaders(meta)
+  const payload: ApplyChangesRequest =
+    meta?.documentId && body.document_id === undefined
+      ? { ...body, document_id: meta.documentId }
+      : body
+  const { data } = await axios.post<ApplyChangesResponse>(
+    '/v1/edit-session/apply-changes',
+    payload,
+    headers ? { headers } : undefined,
+  )
+  return data
+}
+
+export async function undoEditSession(meta?: FencedOperationMeta): Promise<EditSessionSnapshot> {
+  const headers = buildFencedHeaders(meta)
+  const params = buildTargetQuery(meta)
+  const config = headers || params ? { ...(headers ? { headers } : {}), ...(params ? { params } : {}) } : undefined
+  const { data } = config
+    ? await axios.post<EditSessionSnapshot>('/v1/edit-session/undo', undefined, config)
+    : await axios.post<EditSessionSnapshot>('/v1/edit-session/undo')
+  return data
+}
+
+export async function redoEditSession(meta?: FencedOperationMeta): Promise<EditSessionSnapshot> {
+  const headers = buildFencedHeaders(meta)
+  const params = buildTargetQuery(meta)
+  const config = headers || params ? { ...(headers ? { headers } : {}), ...(params ? { params } : {}) } : undefined
+  const { data } = config
+    ? await axios.post<EditSessionSnapshot>('/v1/edit-session/redo', undefined, config)
+    : await axios.post<EditSessionSnapshot>('/v1/edit-session/redo')
+  return data
+}
+
 export interface RenderJobEventHandlers {
   onEvent?: (type: RenderJobEventType, payload: any) => void
   onError?: (err: Event) => void
@@ -326,6 +490,8 @@ export function subscribeRenderJobEvents(jobId: string, handlers: RenderJobEvent
     'job_paused',
     'job_resumed',
     'job_cancelled_partial',
+    'runtime_error',
+    'job_failed',
   ]
 
   const listeners = eventTypes.map((eventType) => {
@@ -364,10 +530,16 @@ export async function pauseRenderJob(jobId: string): Promise<void> {
 export async function cancelRenderJob(jobId: string): Promise<void> {
   await axios.post('/v1/edit-session/render-jobs/' + jobId + '/cancel')
 }
-export async function resumeRenderJob(jobId: string): Promise<RenderJobResponse> {
-  const { data } = await axios.post<RenderJobAcceptedResponse>(
-    '/v1/edit-session/render-jobs/' + jobId + '/resume',
-  )
+export async function resumeRenderJob(
+  jobId: string,
+  meta?: FencedOperationMeta,
+): Promise<RenderJobResponse> {
+  const headers = buildFencedHeaders(meta)
+  const params = buildTargetQuery(meta)
+  const config = headers || params ? { ...(headers ? { headers } : {}), ...(params ? { params } : {}) } : undefined
+  const { data } = config
+    ? await axios.post<RenderJobAcceptedResponse>('/v1/edit-session/render-jobs/' + jobId + '/resume', undefined, config)
+    : await axios.post<RenderJobAcceptedResponse>('/v1/edit-session/render-jobs/' + jobId + '/resume')
   return unwrapAcceptedRenderJob(data)
 }
 

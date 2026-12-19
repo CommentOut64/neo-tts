@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 
 from backend.app.inference.text_processing import compute_effective_margin_frame_count
+from runtime.gsv import ReferenceBundle, SpeakerFeatures, StyleFeatures
 
 if TYPE_CHECKING:
     import numpy as np
@@ -34,6 +35,17 @@ class ReferenceContext:
     reference_identity: str = ""
     reference_audio_fingerprint: str = ""
     reference_text_fingerprint: str = ""
+    runtime_model_revision: str = ""
+    runtime_sovits_revision: str = ""
+    runtime_processing_revision: str = ""
+    model_revision: str = ""
+    preset_id: str = ""
+    preset_revision: str = ""
+    reference_bundle: ReferenceBundle | None = field(default=None, repr=False, compare=False)
+    speaker_features: SpeakerFeatures | None = field(default=None, repr=False, compare=False)
+    style_features: StyleFeatures | None = field(default=None, repr=False, compare=False)
+    style_reference_fallback: str | None = None
+    reference_component_keys: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -44,6 +56,10 @@ class ResolvedVoiceBinding:
     gpt_path: str | None = None
     sovits_path: str | None = None
     speaker_meta: dict[str, Any] = field(default_factory=dict)
+    model_id: str | None = None
+    model_revision: str = ""
+    preset_id: str | None = None
+    preset_revision: str = ""
 
 
 @dataclass(frozen=True)
@@ -65,6 +81,32 @@ class ResolvedRenderContext:
     resolved_voice_binding: ResolvedVoiceBinding | None = None
     render_profile_id: str | None = None
     render_profile_fingerprint: str = ""
+    model_id: str | None = None
+    model_revision: str = ""
+    preset_id: str | None = None
+    preset_revision: str = ""
+    style_reference_audio_path: str | None = None
+    style_reference_text: str | None = None
+    style_reference_language: str | None = None
+    extra_overrides: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class TextFrontendArtifact:
+    """A prepared text-frontend result for one segment.
+
+    The artifact is intentionally process-local: it may carry CPU tensors and
+    must never be serialized into project storage or SSE payloads.
+    """
+
+    segment_id: str
+    text: str
+    language: str
+    phones: tuple[int, ...]
+    norm_text: str = ""
+    language_resolution: Any = field(default=None, repr=False, compare=False)
+    text_frontend: Any = field(default=None, repr=False, compare=False)
+    timings: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -83,6 +125,7 @@ class SegmentRenderAssetPayload:
     core_audio: np.ndarray
     right_margin_audio: np.ndarray
     trace: dict[str, Any] | None
+    edit_context: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -218,6 +261,7 @@ def split_segment_audio(
     requested_margin_frame_count: int,
     generator_stride_samples: int,
     min_core_frame_count: int = 10,
+    speed: float = 1.0,
 ) -> dict[str, Any]:
     import numpy as np
 
@@ -227,13 +271,31 @@ def split_segment_audio(
         requested_margin_frame_count=requested_margin_frame_count,
         min_core_frame_count=min_core_frame_count,
     )
-    margin_sample_count = effective_margin_frame_count * generator_stride_samples
+    total_samples = int(audio.shape[-1])
+    effective_speed = float(speed) if speed and float(speed) > 0 else 1.0
+    expected_samples = (
+        int(round((effective_margin_frame_count / effective_speed) * generator_stride_samples))
+        if effective_margin_frame_count > 0
+        else 0
+    )
+    min_core_samples = (
+        max(1, int(round((min_core_frame_count / effective_speed) * generator_stride_samples)))
+        if total_samples > 2
+        else 0
+    )
+    max_margin_samples = max((total_samples - min_core_samples) // 2, 0)
+    margin_sample_count = min(expected_samples, max_margin_samples)
+    if margin_sample_count < expected_samples and generator_stride_samples > 0:
+        effective_margin_frame_count = min(
+            effective_margin_frame_count,
+            int(round((margin_sample_count * effective_speed) / generator_stride_samples)),
+        )
 
-    if effective_margin_frame_count == 0:
+    if effective_margin_frame_count <= 0 or margin_sample_count <= 0:
         return {
             "decoder_frame_count": decoder_frame_count,
             "left_margin_sample_count": 0,
-            "core_sample_count": int(audio.shape[-1]),
+            "core_sample_count": total_samples,
             "right_margin_sample_count": 0,
             "left_margin_audio": np.zeros(0, dtype=np.float32),
             "core_audio": audio.astype(np.float32, copy=False),

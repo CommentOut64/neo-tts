@@ -11,11 +11,101 @@ export interface RenderJobCommitMetadata {
   changed_block_asset_ids?: string[]
 }
 
+export interface RuntimeErrorPayload {
+  schema_version?: number
+  code: string
+  domain?: string
+  phase: string | null
+  checkpoint: string | null
+  severity?: string
+  message: string
+  retryable: boolean
+  action: string
+  request_id?: string | null
+  job_id?: string | null
+  segment_id?: string | null
+  edge_id?: string | null
+  http_status?: number | null
+  details?: Record<string, string>
+}
+
+export type RenderJobPhase =
+  | 'queued'
+  | 'loading_model'
+  | 'preparing_reference'
+  | 'rendering'
+  | 'rendering_segments'
+  | 'composing_audio'
+  | 'committing'
+  | 'completed'
+  | 'paused'
+  | 'cancelled'
+  | 'failed'
+
+export type RenderJobCurrentStage =
+  | 'model'
+  | 'reference'
+  | 'text_frontend'
+  | 'inference'
+  | 'compose'
+  | 'commit'
+
+export type RenderJobStageStatus =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'skipped'
+  | 'failed'
+
+export interface RenderJobStageState {
+  state: RenderJobStageStatus
+  completed: number
+  total: number
+  progress: number
+  current_id?: string | null
+  current_checkpoint?: string | null
+  message?: string
+  cache_state?: string | null
+}
+
+export interface RenderJobStages {
+  model: RenderJobStageState
+  reference: RenderJobStageState
+  text_frontend: RenderJobStageState
+  inference: RenderJobStageState
+  compose: RenderJobStageState
+  commit: RenderJobStageState
+}
+
+export type RenderJobProgressMode = 'indeterminate' | 'determinate'
+
+export interface EditHistorySummary {
+  can_undo: boolean
+  can_redo: boolean
+  undo_label?: string | null
+  redo_label?: string | null
+  cursor?: number | null
+  depth: number
+}
+
 export interface RenderJobSummary extends RenderJobCommitMetadata {
   job_id: string
   status: RenderJobStatus
+  phase?: RenderJobPhase
+  current_stage?: RenderJobCurrentStage
+  stages?: RenderJobStages
+  progress_seq?: number
+  progress_mode?: RenderJobProgressMode
   progress: number
   message: string
+  completed_segments?: number
+  total_segments?: number
+  document_segment_count?: number
+  current_segment_id?: string | null
+  current_segment_order_key?: number | null
+  current_checkpoint?: string | null
+  error_code?: string | null
+  runtime_error?: RuntimeErrorPayload | null
 }
 
 export interface RenderJob extends RenderJobSummary {
@@ -40,6 +130,8 @@ export interface EditSessionSnapshot {
   total_segment_count: number
   total_edge_count?: number
   active_job: RenderJobSummary | null
+  history?: EditHistorySummary
+  preset_resolution_map?: Record<string, Record<string, unknown>>
   default_render_profile_id?: string | null
   default_voice_binding_id?: string | null
   segments: EditableSegment[]
@@ -53,7 +145,8 @@ export interface EditableSegment {
   previous_segment_id: string | null
   next_segment_id: string | null
   segment_kind: 'speech'
-  stem: string
+  text?: string
+  stem?: string
   text_language: string
   terminal_raw?: string
   terminal_closer_suffix?: string
@@ -78,6 +171,25 @@ export interface SegmentTextPatch {
   terminal_raw?: string | null
   terminal_closer_suffix?: string | null
   terminal_source?: 'original' | 'synthetic' | null
+}
+
+export interface CreateSegmentBody {
+  after_segment_id: string | null
+  raw_text: string
+  text_language?: string
+  inference_override?: Record<string, unknown>
+}
+
+export interface SplitSegmentBody {
+  segment_id: string
+  left_text: string
+  right_text: string
+  text_language?: string | null
+}
+
+export interface MergeSegmentsBody {
+  left_segment_id: string
+  right_segment_id: string
 }
 
 export interface EditableEdge {
@@ -150,6 +262,10 @@ export interface VoiceBinding {
   sovits_path: string | null
   gpt_path: string | null
   speaker_meta: Record<string, unknown>
+  model_id?: string | null
+  model_revision?: string
+  preset_id?: string | null
+  preset_revision?: string
 }
 
 export interface SegmentListResponse {
@@ -188,6 +304,10 @@ export interface InitializeRequest {
   raw_text: string
   text_language?: string
   voice_id: string
+  model_id?: string
+  model_revision?: string
+  preset_id?: string | null
+  preset_revision?: string
   reference_source?: 'preset' | 'custom'
   reference_audio_path?: string
   reference_text?: string
@@ -198,10 +318,13 @@ export interface InitializeRequest {
   top_p?: number
   pause_duration_seconds?: number
   noise_scale?: number
+  split_soft_max_chars?: number
+  split_hard_max_chars?: number
+  split_merge_short_within_line?: boolean
   segment_boundary_mode?: 'raw_strong_punctuation' | 'zh_period'
 }
 
-export type ResolvedLanguage = 'zh' | 'ja' | 'en' | 'unknown'
+export type ResolvedLanguage = 'zh' | 'ja' | 'en' | 'mixed' | 'unknown'
 export type InferenceExclusionReason =
   | 'none'
   | 'other_language_segment'
@@ -219,11 +342,7 @@ export interface StandardizationPreviewRequest {
 
 export interface StandardizationPreviewSegment {
   order_key: number
-  stem: string
-  display_text: string
-  terminal_raw: string
-  terminal_closer_suffix: string
-  terminal_source: 'original' | 'synthetic'
+  text: string
   detected_language: ResolvedLanguage | null
   inference_exclusion_reason: InferenceExclusionReason | null
   warnings: string[]
@@ -271,6 +390,10 @@ export interface RenderProfilePatch {
 }
 
 export interface VoiceBindingPatch {
+  model_id?: string | null
+  model_revision?: string | null
+  preset_id?: string | null
+  preset_revision?: string | null
   voice_id?: string | null
   model_key?: string | null
   sovits_path?: string | null
@@ -302,8 +425,21 @@ export interface RenderJobResponse {
   job_id: string
   document_id: string
   status: RenderJobStatus
+  phase?: RenderJobPhase
+  current_stage?: RenderJobCurrentStage
+  stages?: RenderJobStages
+  progress_seq?: number
+  progress_mode?: RenderJobProgressMode
   progress: number
   message: string
+  completed_segments?: number
+  total_segments?: number
+  document_segment_count?: number
+  current_segment_id?: string | null
+  current_segment_order_key?: number | null
+  current_checkpoint?: string | null
+  error_code?: string | null
+  runtime_error?: RuntimeErrorPayload | null
   cancel_requested?: boolean
   pause_requested?: boolean
   current_segment_index?: number | null
@@ -320,8 +456,70 @@ export interface RenderJobResponse {
   updated_at?: string
 }
 
+export interface ApplyDefaultConfigPatch {
+  render_profile?: RenderProfilePatch | null
+  voice_binding?: VoiceBindingPatch | null
+}
+
+export interface ApplySegmentOp {
+  op: 'insert' | 'update' | 'delete'
+  local_id?: string | null
+  after_id?: string | null
+  segment_id?: string | null
+  text?: string | null
+  text_language?: string | null
+  binding?: VoiceBindingPatch | null
+  render_profile?: RenderProfilePatch | null
+  clear_binding_override?: boolean
+  clear_render_profile_override?: boolean
+}
+
+export interface ApplyEdgePatch {
+  left_id: string
+  right_id: string
+  pause_duration_seconds?: number | null
+  boundary_strategy?: string | null
+}
+
+export interface ApplyChangesRequest {
+  document_id?: string | null
+  base_document_version: number
+  default_config_patch?: ApplyDefaultConfigPatch | null
+  apply_default_to_all?: boolean
+  segment_ops?: ApplySegmentOp[]
+  ordered_ids?: string[] | null
+  edge_patches?: ApplyEdgePatch[]
+  trigger_render?: boolean
+  target_segment_ids?: string[] | null
+  history_label?: string | null
+}
+
+export interface ApplyChangesResponse {
+  document_version: number
+  id_mapping: Record<string, string>
+  job: RenderJobResponse | null
+  snapshot: EditSessionSnapshot | null
+  history: EditHistorySummary
+}
+
 export interface RenderJobAcceptedResponse {
   job: RenderJobResponse
+}
+
+export interface CheckpointState {
+  checkpoint_id: string
+  document_id: string
+  job_id: string
+  document_version: number
+  head_snapshot_id: string
+  timeline_manifest_id: string
+  working_snapshot_id: string
+  next_segment_cursor: number
+  completed_segment_ids: string[]
+  remaining_segment_ids: string[]
+  status: 'paused' | 'cancelled_partial' | 'resumable'
+  resume_token: string | null
+  updated_at: string
 }
 
 export interface TimelineBlockEntry {
@@ -412,6 +610,8 @@ export type RenderJobEventType =
   | 'job_paused'
   | 'job_resumed'
   | 'job_cancelled_partial'
+  | 'runtime_error'
+  | 'job_failed'
 
 export interface RenderJobCommittedPayload {
   committed_document_version: number
@@ -508,10 +708,108 @@ export interface ExportJobResponse {
   message: string;
   output_manifest: ExportOutputManifest | null;
   staging_dir: string | null;
+  runtime_error?: RuntimeErrorPayload | null;
   updated_at: string;
 }
 
 export interface ExportJobAcceptedResponse {
   job: ExportJobResponse;
+}
+
+export type PlaybackCoverage = "none" | "partial" | "complete";
+
+export interface CheckpointWorkingSnapshotProjection {
+  snapshot_id: string;
+  document_id: string;
+  document_version: number;
+  default_render_profile_id: string | null;
+  default_voice_binding_id: string | null;
+  segments: EditableSegment[];
+  edges: EditableEdge[];
+  groups: SegmentGroup[];
+  render_profiles: RenderProfile[];
+  voice_bindings: VoiceBinding[];
+  preset_resolution_map: Record<string, Record<string, unknown>>;
+}
+
+export interface EditorStateResponse {
+  state_revision: number;
+  project_id: string | null;
+  workspace_id: string | null;
+  session_status: "empty" | "initializing" | "ready" | "failed";
+  document_id: string | null;
+  document_version: number | null;
+  head_snapshot_id: string | null;
+  snapshot: EditSessionSnapshot;
+  segments: EditableSegment[];
+  edges: EditableEdge[];
+  groups: SegmentGroup[];
+  render_profiles: RenderProfile[];
+  voice_bindings: VoiceBinding[];
+  timeline: TimelineManifest | null;
+  history: EditHistorySummary;
+  active_job: RenderJobResponse | null;
+  checkpoint: CheckpointState | null;
+  checkpoint_working_snapshot: CheckpointWorkingSnapshotProjection | null;
+  playback_coverage: PlaybackCoverage;
+}
+
+export interface MaterializeCheckpointRequest {
+  document_id: string;
+  base_document_version: number;
+  working_snapshot_id: string;
+}
+
+export interface MaterializeCheckpointResponse {
+  document_id: string;
+  document_version: number;
+  head_snapshot_id: string;
+  timeline_manifest_id: string | null;
+  playback_coverage: PlaybackCoverage;
+  ready_segment_count: number;
+  pending_segment_count: number;
+  history: EditHistorySummary;
+}
+
+export interface FencedOperationMeta {
+  clientRequestId: string;
+  expectedStateRevision: number;
+  documentId?: string | null;
+  baseDocumentVersion?: number | null;
+}
+
+export interface EditorOperationReceipt {
+  client_request_id: string;
+  action: string;
+  fingerprint: string;
+  expected_state_revision: number | null;
+  expected_document_id: string | null;
+  expected_document_version: number | null;
+  expected_project_id: string | null;
+  expected_workspace_id: string | null;
+  status: "registered" | "accepted" | "finished";
+  outcome: string | null;
+  job_id: string | null;
+  id_mapping: Record<string, string>;
+  result_state_revision: number | null;
+  result_project_id: string | null;
+  result_workspace_id: string | null;
+  result_document_id: string | null;
+  result_document_version: number | null;
+  result_snapshot_id: string | null;
+  result_checkpoint_id: string | null;
+  committed: boolean;
+  install_token: string | null;
+  response_payload: Record<string, unknown> | null;
+  error_code: string | null;
+  error_detail: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ResolveOperationRequest {
+  action: string;
+  fingerprint: string;
+  expected_state_revision?: number | null;
 }
 

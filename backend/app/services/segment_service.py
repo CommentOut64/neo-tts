@@ -14,13 +14,9 @@ from backend.app.services.edge_service import EdgeService
 from backend.app.text.segment_standardizer import (
     LONG_EDIT_COST_RISK,
     SHORT_NATURALNESS_RISK,
-    build_segment_display_text,
-    extract_segment_stem,
     standardize_segment_text,
-    standardize_segment_text_state,
     standardize_segment_texts,
 )
-from backend.app.text.terminal_capsule import SegmentTextState
 
 
 @dataclass(frozen=True)
@@ -163,36 +159,23 @@ class SegmentService:
         updated_segment = current_segment.model_copy(deep=True)
         rerender_required = False
 
-        if patch.text_patch is not None or patch.text_language is not None:
+        if patch.text is not None or patch.text_patch is not None or patch.text_language is not None:
             next_text_language = patch.text_language or current_segment.text_language
-            text_patch = patch.text_patch
-            standardized = standardize_segment_text_state(
-                SegmentTextState(
-                    stem=text_patch.stem if text_patch and text_patch.stem is not None else current_segment.stem,
-                    terminal_raw=(
-                        text_patch.terminal_raw
-                        if text_patch and text_patch.terminal_raw is not None
-                        else current_segment.terminal_raw
-                    ),
-                    terminal_closer_suffix=(
-                        text_patch.terminal_closer_suffix
-                        if text_patch and text_patch.terminal_closer_suffix is not None
-                        else current_segment.terminal_closer_suffix
-                    ),
-                    terminal_source=(
-                        text_patch.terminal_source
-                        if text_patch and text_patch.terminal_source is not None
-                        else current_segment.terminal_source
-                    ),
-                ),
-                next_text_language,
-            )
+            next_raw_text = current_segment.text
+            if patch.text is not None:
+                next_raw_text = patch.text
+            elif patch.text_patch is not None:
+                if patch.text_patch.text is not None:
+                    next_raw_text = patch.text_patch.text
+                else:
+                    next_stem = patch.text_patch.stem if patch.text_patch.stem is not None else current_segment.text
+                    next_terminal = patch.text_patch.terminal_raw or ""
+                    next_closer = patch.text_patch.terminal_closer_suffix or ""
+                    next_raw_text = f"{next_stem}{next_terminal}{next_closer}"
+            standardized = standardize_segment_text(next_raw_text, next_text_language)
             text_changed = any(
                 (
-                    standardized.stem != current_segment.stem,
-                    standardized.terminal_raw != current_segment.terminal_raw,
-                    standardized.terminal_closer_suffix != current_segment.terminal_closer_suffix,
-                    standardized.terminal_source != current_segment.terminal_source,
+                    standardized.text != current_segment.text,
                     next_text_language != current_segment.text_language,
                     standardized.detected_language != current_segment.detected_language,
                     standardized.inference_exclusion_reason != current_segment.inference_exclusion_reason,
@@ -200,11 +183,8 @@ class SegmentService:
                 )
             )
             if text_changed:
-                updated_segment.stem = standardized.stem
+                updated_segment.text = standardized.text
                 updated_segment.text_language = next_text_language
-                updated_segment.terminal_raw = standardized.terminal_raw
-                updated_segment.terminal_closer_suffix = standardized.terminal_closer_suffix
-                updated_segment.terminal_source = standardized.terminal_source
                 updated_segment.detected_language = standardized.detected_language
                 updated_segment.inference_exclusion_reason = standardized.inference_exclusion_reason
                 updated_segment.risk_flags = standardized.risk_flags
@@ -463,20 +443,12 @@ class SegmentService:
             raise ValueError("Merge requires adjacent segments in current order.")
         left_segment = segments[left_index]
         right_segment = segments[right_index]
-        left_stem = extract_segment_stem(
-            stem=left_segment.stem,
-            terminal_raw=left_segment.terminal_raw,
-            terminal_closer_suffix=left_segment.terminal_closer_suffix,
-            terminal_source=left_segment.terminal_source,
+        merged_input = (
+            f"{left_segment.text} {right_segment.text}"
+            if left_segment.text and right_segment.text and left_segment.text[-1].isascii() and right_segment.text[0].isascii()
+            else f"{left_segment.text}{right_segment.text}"
         )
-        right_display_text = build_segment_display_text(
-            stem=right_segment.stem,
-            text_language=right_segment.text_language,
-            terminal_raw=right_segment.terminal_raw,
-            terminal_closer_suffix=right_segment.terminal_closer_suffix,
-            terminal_source=right_segment.terminal_source,
-        )
-        merged_standardized = standardize_segment_text(f"{left_stem}{right_display_text}", left_segment.text_language)
+        merged_standardized = standardize_segment_text(merged_input, left_segment.text_language)
         merged_segment = self._build_editable_segment(
             document_id=left_segment.document_id,
             text_language=left_segment.text_language,
@@ -643,11 +615,8 @@ class SegmentService:
             segment_id=f"segment-{uuid4().hex}",
             document_id=document_id,
             order_key=0,
-            stem=standardized.stem,
+            text=standardized.text,
             text_language=text_language,
-            terminal_raw=standardized.terminal_raw,
-            terminal_closer_suffix=standardized.terminal_closer_suffix,
-            terminal_source=standardized.terminal_source,
             detected_language=standardized.detected_language,
             inference_exclusion_reason=standardized.inference_exclusion_reason,
             render_version=1,

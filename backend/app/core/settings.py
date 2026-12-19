@@ -22,6 +22,7 @@ class AppSettings:
     models_root: Path | None = None
     pretrained_models_root: Path | None = None
     user_data_root: Path | None = None
+    projects_dir: Path | None = None
     logs_dir: Path | None = None
     builtin_voices_config_path: Path | None = None
     user_models_dir: Path | None = None
@@ -39,8 +40,16 @@ class AppSettings:
     gpu_offload_enabled: bool = True
     gpu_min_free_mb: int = 2048
     gpu_reserve_mb_for_load: int = 4096
+    max_preset_audio_bytes: int = 20 * 1024 * 1024
+    inference_device: str = "auto"
+    inference_dtype: str = "auto"
+    allow_tf32: bool = False
 
     def __post_init__(self) -> None:
+        if self.inference_device not in {"auto", "cpu", "cuda"}:
+            raise ValueError("inference_device must be auto, cpu, or cuda")
+        if self.inference_dtype not in {"auto", "float32", "float16", "bfloat16"}:
+            raise ValueError("inference_dtype must be auto, float32, float16, or bfloat16")
         resolved_project_root = self.project_root.resolve()
         distribution_kind = _normalize_distribution_kind(self.distribution_kind)
         app_core_root = (
@@ -99,7 +108,13 @@ class AppSettings:
         object.__setattr__(self, "models_root", models_root)
         object.__setattr__(self, "pretrained_models_root", pretrained_models_root)
         object.__setattr__(self, "resources_root", resources_root)
+        projects_dir = (
+            self.projects_dir.resolve()
+            if self.projects_dir is not None
+            else (user_data_root / "projects").resolve()
+        )
         object.__setattr__(self, "user_data_root", user_data_root)
+        object.__setattr__(self, "projects_dir", projects_dir)
         object.__setattr__(self, "logs_dir", logs_dir)
         object.__setattr__(self, "builtin_voices_config_path", builtin_voices_config_path)
         object.__setattr__(self, "user_models_dir", user_models_dir)
@@ -146,6 +161,38 @@ def _parse_csv_env(raw_value: str | None, *, default: tuple[str, ...]) -> tuple[
         return default
     values = [item.strip() for item in raw_value.split(",")]
     return tuple(item for item in values if item)
+
+
+def _read_persisted_runtime_preferences(user_data_root: Path) -> dict:
+    """Read restart-scoped runtime preferences saved from the settings center."""
+    path = Path(user_data_root) / "app_preferences.json"
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    runtime = payload.get("runtime") if isinstance(payload, dict) else None
+    return runtime if isinstance(runtime, dict) else {}
+
+
+def _preference_or_env(
+    *,
+    persisted: dict,
+    key: str,
+    env_name: str,
+    default: object,
+    cast: object,
+) -> object:
+    raw_env = os.environ.get(env_name)
+    if raw_env is not None:
+        return cast(raw_env)
+    if key in persisted:
+        try:
+            return cast(persisted[key])
+        except (TypeError, ValueError):
+            return default
+    return default
 
 
 def _normalize_distribution_kind(raw_value: str | None) -> str:
@@ -210,6 +257,7 @@ def get_settings() -> AppSettings:
     models_root_env = os.environ.get("NEO_TTS_MODELS_ROOT")
     pretrained_models_root_env = os.environ.get("NEO_TTS_PRETRAINED_MODELS_ROOT")
     user_data_root_env = os.environ.get("NEO_TTS_USER_DATA_ROOT")
+    projects_dir_env = os.environ.get("NEO_TTS_PROJECTS_DIR")
     exports_root_env = os.environ.get("NEO_TTS_EXPORTS_ROOT")
     logs_root_env = os.environ.get("NEO_TTS_LOGS_ROOT")
     voices_config_env = os.environ.get("GPT_SOVITS_VOICES_CONFIG")
@@ -331,14 +379,65 @@ def get_settings() -> AppSettings:
         )
 
     edit_session_staging_ttl_seconds = int(edit_session_staging_ttl_env or 3600)
-    # 开发态默认预加载，打包态默认关闭（可通过环境变量显式开启），
-    # 避免桌面应用启动阶段被模型导入/预热阻塞。
-    preload_default = distribution_kind == "development"
-    preload_on_start = _parse_bool_env(preload_on_start_env, default=preload_default)
-    preload_voice_ids = _parse_csv_env(preload_voices_env, default=("neuro2",))
-    gpu_offload_enabled = _parse_bool_env(gpu_offload_enabled_env, default=True)
-    gpu_min_free_mb = int(gpu_min_free_mb_env or 2048)
-    gpu_reserve_mb_for_load = int(gpu_reserve_mb_for_load_env or 4096)
+    # Resource/model preparation starts after application startup in a worker.
+    preload_on_start = _parse_bool_env(preload_on_start_env, default=True)
+    # Empty means last used, then neuro2; a configured list explicitly overrides it.
+    preload_voice_ids = _parse_csv_env(preload_voices_env, default=())
+    persisted_runtime = _read_persisted_runtime_preferences(user_data_root)
+    gpu_offload_enabled = bool(
+        _preference_or_env(
+            persisted=persisted_runtime,
+            key="gpu_offload_enabled",
+            env_name="GPT_SOVITS_GPU_OFFLOAD_ENABLED",
+            default=True,
+            cast=lambda value: str(value).strip().lower() in {"1", "true", "yes", "on"},
+        )
+    )
+    gpu_min_free_mb = int(
+        _preference_or_env(
+            persisted=persisted_runtime,
+            key="gpu_min_free_mb",
+            env_name="GPT_SOVITS_GPU_MIN_FREE_MB",
+            default=2048,
+            cast=int,
+        )
+    )
+    gpu_reserve_mb_for_load = int(
+        _preference_or_env(
+            persisted=persisted_runtime,
+            key="gpu_reserve_mb_for_load",
+            env_name="GPT_SOVITS_GPU_RESERVE_MB_FOR_LOAD",
+            default=4096,
+            cast=int,
+        )
+    )
+    inference_device = str(
+        _preference_or_env(
+            persisted=persisted_runtime,
+            key="inference_device",
+            env_name="NEO_TTS_DEVICE",
+            default="auto",
+            cast=lambda value: str(value).strip().lower(),
+        )
+    )
+    inference_dtype = str(
+        _preference_or_env(
+            persisted=persisted_runtime,
+            key="inference_dtype",
+            env_name="NEO_TTS_DTYPE",
+            default="auto",
+            cast=lambda value: str(value).strip().lower(),
+        )
+    )
+    allow_tf32 = bool(
+        _preference_or_env(
+            persisted=persisted_runtime,
+            key="allow_tf32",
+            env_name="NEO_TTS_ALLOW_TF32",
+            default=False,
+            cast=lambda value: str(value).strip().lower() in {"1", "true", "yes", "on"},
+        )
+    )
     return AppSettings(
         project_root=project_root,
         voices_config_path=voices_config_path,
@@ -354,6 +453,7 @@ def get_settings() -> AppSettings:
         models_root=models_root,
         pretrained_models_root=pretrained_models_root,
         user_data_root=user_data_root,
+        projects_dir=_resolve_from_env(projects_dir_env, default=user_data_root / "projects"),
         logs_dir=logs_dir,
         builtin_voices_config_path=builtin_voices_config_path,
         user_models_dir=user_models_dir,
@@ -371,4 +471,7 @@ def get_settings() -> AppSettings:
         gpu_offload_enabled=gpu_offload_enabled,
         gpu_min_free_mb=gpu_min_free_mb,
         gpu_reserve_mb_for_load=gpu_reserve_mb_for_load,
+        inference_device=inference_device,
+        inference_dtype=inference_dtype,
+        allow_tf32=allow_tf32,
     )

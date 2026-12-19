@@ -6,10 +6,10 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from backend.app.text.segment_standardizer import build_segment_display_text
+from backend.app.text.text_pipeline import normalize_line_whitespace
 
 
-ResolvedLanguage = Literal["zh", "ja", "en", "unknown"]
+ResolvedLanguage = Literal["zh", "ja", "en", "mixed", "unknown"]
 InferenceExclusionReason = Literal[
     "none",
     "other_language_segment",
@@ -25,12 +25,28 @@ def _now_utc() -> datetime:
 class InitializeEditSessionRequest(BaseModel):
     raw_text: str = Field(description="要初始化为 edit-session 的原始全文文本。")
     text_language: str = Field(default="auto", description="全文文本语言，通常为 `auto` 或 `zh`。")
-    voice_id: str = Field(description="初始化使用的音色 ID。")
+    voice_id: str | None = Field(default=None, description="兼容字段：旧版音色 ID；新链路可仅传 model_id + preset_id。")
     model_id: str = Field(default="gpt-sovits-v2", description="兼容字段，初始化时记录的模型标识。")
+    model_revision: str = Field(default="", description="可选模型内容 revision。")
+    preset_id: str | None = Field(default=None, description="可选预设逻辑 ID；缺失时投影为 voice_id。")
+    preset_revision: str = Field(default="", description="可选预设 revision。")
+
+    @model_validator(mode="after")
+    def _ensure_voice_or_model_id(self) -> "InitializeEditSessionRequest":
+        if self.voice_id is None:
+            if not self.model_id or not self.model_id.strip() or self.model_id == "gpt-sovits-v2":
+                raise ValueError("Either voice_id or a catalog model_id must be provided.")
+            self.voice_id = self.model_id.strip()
+        elif not self.voice_id.strip() and self.model_id and self.model_id != "gpt-sovits-v2":
+            self.voice_id = self.model_id.strip()
+        return self
     reference_source: Literal["preset", "custom"] = Field(default="preset", description="初始化参考来源。")
     reference_audio_path: str | None = Field(default=None, description="可选的参考音频路径；未提供时使用 voice 配置默认值。")
     reference_text: str | None = Field(default=None, description="可选的参考文本；未提供时使用 voice 配置默认值。")
     reference_language: str | None = Field(default=None, description="可选的参考文本语言；未提供时使用 voice 配置默认值。")
+    style_reference_audio_path: str | None = Field(default=None, description="可选风格参考音频；S1 仅传递，不参与 conditioning。")
+    style_reference_text: str | None = Field(default=None, description="可选风格参考文本。")
+    style_reference_language: str | None = Field(default=None, description="可选风格参考文本语言。")
     speed: float = Field(default=1.0, description="初始化默认语速。")
     top_k: int = Field(default=15, description="初始化默认采样 top_k。")
     top_p: float = Field(default=1.0, description="初始化默认采样 top_p。")
@@ -42,6 +58,9 @@ class InitializeEditSessionRequest(BaseModel):
         description="默认段间停顿秒数。",
     )
     noise_scale: float = Field(default=0.35, description="初始化默认 noise scale。")
+    split_soft_max_chars: int | None = Field(default=None, ge=1, le=1000, description="初始化切分软阈值；缺省使用系统默认。")
+    split_hard_max_chars: int | None = Field(default=None, ge=1, le=4000, description="初始化切分硬阈值；缺省使用系统默认。")
+    split_merge_short_within_line: bool | None = Field(default=None, description="初始化切分是否合并同行短句；缺省使用系统默认。")
     segment_boundary_mode: str = Field(
         default="raw_strong_punctuation",
         description="初始化切段策略，例如 `raw_strong_punctuation` 或 `zh_period`。",
@@ -127,6 +146,10 @@ class VoiceBinding(BaseModel):
     sovits_path: str | None = Field(default=None, description="可选的 SoVITS 模型路径。")
     gpt_path: str | None = Field(default=None, description="可选的 GPT 模型路径。")
     speaker_meta: dict[str, Any] = Field(default_factory=dict, description="可选的说话人附加元数据。")
+    model_id: str | None = Field(default=None, description="模型目录中的逻辑模型 ID；缺失时由 model_key 投影。")
+    model_revision: str = Field(default="", description="模型内容 revision。")
+    preset_id: str | None = Field(default=None, description="模型下的预设 ID；缺失时由 voice_id 投影。")
+    preset_revision: str = Field(default="", description="预设内容 revision。")
 
 
 class SegmentGroup(BaseModel):
@@ -144,14 +167,8 @@ class EditableSegment(BaseModel):
     previous_segment_id: str | None = Field(default=None, description="前一个相邻段 ID；若不存在则为 null。")
     next_segment_id: str | None = Field(default=None, description="后一个相邻段 ID；若不存在则为 null。")
     segment_kind: Literal["speech"] = Field(default="speech", description="段类型；当前仅支持 `speech`。")
-    stem: str = Field(description="段的可编辑正文，不包含句尾 terminal capsule。")
+    text: str = Field(description="段的可编辑正文。")
     text_language: str = Field(description="该段文本语言。")
-    terminal_raw: str = Field(default="", description="句尾区域原始强标点簇；synthetic 时为空串。")
-    terminal_closer_suffix: str = Field(default="", description="句尾尾随闭合符串。")
-    terminal_source: Literal["original", "synthetic"] = Field(
-        default="synthetic",
-        description="句尾来源；original 表示源文本自带，synthetic 表示系统自动补齐。",
-    )
     detected_language: ResolvedLanguage = Field(default="unknown", description="标准化阶段解析出的段级语言。")
     inference_exclusion_reason: InferenceExclusionReason = Field(
         default="language_unresolved",
@@ -175,23 +192,43 @@ class EditableSegment(BaseModel):
         description="该段在当前已装配时间线中的 sample 区间；不可用时为 null。",
     )
 
-    @field_validator("stem")
+    @model_validator(mode="before")
     @classmethod
-    def _validate_stem(cls, value: str) -> str:
-        normalized = value.rstrip()
+    def _upgrade_legacy_text_fields(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        if "text" in value and isinstance(value["text"], str):
+            upgraded = dict(value)
+            for legacy_key in ("stem", "terminal_raw", "terminal_closer_suffix", "terminal_source", "raw_text", "normalized_text"):
+                upgraded.pop(legacy_key, None)
+            return upgraded
+
+        upgraded = dict(value)
+        stem = upgraded.pop("stem", None)
+        terminal_raw = upgraded.pop("terminal_raw", "")
+        closer = upgraded.pop("terminal_closer_suffix", "")
+        upgraded.pop("terminal_source", None)
+        raw_text = upgraded.pop("raw_text", None)
+        upgraded.pop("normalized_text", None)
+        if isinstance(stem, str):
+            raw_t = terminal_raw if isinstance(terminal_raw, str) else ""
+            raw_c = closer if isinstance(closer, str) else ""
+            upgraded["text"] = f"{stem}{raw_t}{raw_c}"
+        elif isinstance(raw_text, str):
+            upgraded["text"] = raw_text
+        return upgraded
+
+    @field_validator("text")
+    @classmethod
+    def _validate_text(cls, value: str) -> str:
+        normalized = normalize_line_whitespace(value.replace("\r\n", " ").replace("\r", " ").replace("\n", " "))
         if not normalized:
-            raise ValueError("stem must contain readable speech content.")
+            raise ValueError("text must contain readable speech content.")
         return normalized
 
     @property
     def display_text(self) -> str:
-        return build_segment_display_text(
-            stem=self.stem,
-            text_language=self.text_language,
-            terminal_raw=self.terminal_raw,
-            terminal_closer_suffix=self.terminal_closer_suffix,
-            terminal_source=self.terminal_source,
-        )
+        return self.text
 
 
 class EditableSegmentResponse(EditableSegment):
@@ -252,6 +289,10 @@ class VoiceBindingPatchRequest(BaseModel):
     sovits_path: str | None = Field(default=None, description="新的 SoVITS 模型路径。")
     gpt_path: str | None = Field(default=None, description="新的 GPT 模型路径。")
     speaker_meta: dict[str, Any] | None = Field(default=None, description="新的说话人附加元数据。")
+    model_id: str | None = Field(default=None, description="新的逻辑模型 ID。")
+    model_revision: str | None = Field(default=None, description="新的模型 revision。")
+    preset_id: str | None = Field(default=None, description="新的预设 ID。")
+    preset_revision: str | None = Field(default=None, description="新的预设 revision。")
 
     @model_validator(mode="after")
     def _validate_has_patch_fields(self) -> "VoiceBindingPatchRequest":
@@ -263,6 +304,10 @@ class VoiceBindingPatchRequest(BaseModel):
                 self.sovits_path,
                 self.gpt_path,
                 self.speaker_meta,
+                self.model_id,
+                self.model_revision,
+                self.preset_id,
+                self.preset_revision,
             )
         ):
             raise ValueError("At least one voice binding field must be provided.")
@@ -286,15 +331,17 @@ class AppendSegmentsRequest(BaseModel):
 
 
 class SegmentTextPatch(BaseModel):
-    stem: str | None = Field(default=None, description="新的段正文 stem。")
-    terminal_raw: str | None = Field(default=None, description="新的原始强标点簇。")
-    terminal_closer_suffix: str | None = Field(default=None, description="新的尾随闭合符串。")
-    terminal_source: Literal["original", "synthetic"] | None = Field(default=None, description="新的句尾来源。")
+    text: str | None = Field(default=None, description="新的段完整文本。")
+    stem: str | None = Field(default=None, description="兼容字段：新的段正文 stem。")
+    terminal_raw: str | None = Field(default=None, description="兼容字段：新的原始强标点簇。")
+    terminal_closer_suffix: str | None = Field(default=None, description="兼容字段：新的尾随闭合符串。")
+    terminal_source: Literal["original", "synthetic"] | None = Field(default=None, description="兼容字段：新的句尾来源。")
 
     @model_validator(mode="after")
     def _validate_has_patch_fields(self) -> "SegmentTextPatch":
         if (
-            self.stem is None
+            self.text is None
+            and self.stem is None
             and self.terminal_raw is None
             and self.terminal_closer_suffix is None
             and self.terminal_source is None
@@ -304,13 +351,19 @@ class SegmentTextPatch(BaseModel):
 
 
 class UpdateSegmentRequest(BaseModel):
-    text_patch: SegmentTextPatch | None = Field(default=None, description="结构化段文本 patch。")
+    text: str | None = Field(default=None, description="新的段完整文本。")
+    text_patch: SegmentTextPatch | None = Field(default=None, description="兼容旧入口的结构化段文本 patch。")
     text_language: str | None = Field(default=None, description="更新后的文本语言。")
     inference_override: dict[str, Any] | None = Field(default=None, description="兼容旧入口的推理覆盖项。")
 
     @model_validator(mode="after")
     def _validate_has_patch_fields(self) -> "UpdateSegmentRequest":
-        if self.text_patch is None and self.text_language is None and self.inference_override is None:
+        if (
+            self.text is None
+            and self.text_patch is None
+            and self.text_language is None
+            and self.inference_override is None
+        ):
             raise ValueError("At least one segment field must be provided.")
         return self
 
@@ -424,9 +477,28 @@ class ActiveDocumentState(BaseModel):
     head_snapshot_id: str | None = None
     active_job_id: str | None = None
     editable_mode: str = "segment"
+    history_cursor: int | None = None
     initialize_request: InitializeEditSessionRequest | None = None
     created_at: datetime = Field(default_factory=_now_utc)
     updated_at: datetime = Field(default_factory=_now_utc)
+
+
+class EditHistoryEntryRecord(BaseModel):
+    entry_id: str = Field(description="历史条目 ID。")
+    document_id: str = Field(description="所属文档 ID。")
+    seq: int = Field(ge=1, description="单调递增序号。")
+    snapshot_id: str = Field(description="关联的不可变快照 ID。")
+    label: str = Field(description="用户可读的动作标签。")
+    created_at: datetime = Field(default_factory=_now_utc, description="创建时间。")
+
+
+class EditHistorySummary(BaseModel):
+    can_undo: bool = Field(default=False, description="是否可撤销到上一版本。")
+    can_redo: bool = Field(default=False, description="是否可重做到下一版本。")
+    undo_label: str | None = Field(default=None, description="当前可撤销动作标签。")
+    redo_label: str | None = Field(default=None, description="当前可重做动作标签。")
+    cursor: int | None = Field(default=None, description="当前历史指针 seq。")
+    depth: int = Field(default=0, ge=0, description="当前历史栈总深度。")
 
 
 class DocumentSnapshot(BaseModel):
@@ -458,6 +530,55 @@ class DocumentSnapshot(BaseModel):
         return self
 
 
+RenderJobPhase = Literal[
+    "queued",
+    "loading_model",
+    "preparing_reference",
+    "rendering",
+    "rendering_segments",
+    "composing_audio",
+    "committing",
+    "completed",
+    "paused",
+    "cancelled",
+    "failed",
+]
+RenderJobCurrentStage = Literal[
+    "model",
+    "reference",
+    "text_frontend",
+    "inference",
+    "compose",
+    "commit",
+]
+RenderJobStageStatus = Literal["pending", "running", "completed", "skipped", "failed"]
+RenderJobProgressMode = Literal["indeterminate", "determinate"]
+
+
+class RenderJobStageState(BaseModel):
+    state: RenderJobStageStatus = Field(default="pending", description="阶段状态。")
+    completed: int = Field(default=0, ge=0, description="阶段已完成数量。")
+    total: int = Field(default=0, ge=0, description="阶段总数量。")
+    progress: float = Field(default=0.0, ge=0.0, le=1.0, description="阶段内进度，0~1。")
+    current_id: str | None = Field(default=None, description="当前处理的段/模型/块 ID。")
+    current_checkpoint: str | None = Field(default=None, description="当前 Runtime 检查点。")
+    message: str = Field(default="", description="阶段说明。")
+    cache_state: str | None = Field(default=None, description="模型缓存状态：cold/cached。")
+
+
+def _default_stage() -> RenderJobStageState:
+    return RenderJobStageState()
+
+
+class RenderJobStages(BaseModel):
+    model: RenderJobStageState = Field(default_factory=_default_stage)
+    reference: RenderJobStageState = Field(default_factory=_default_stage)
+    text_frontend: RenderJobStageState = Field(default_factory=_default_stage)
+    inference: RenderJobStageState = Field(default_factory=_default_stage)
+    compose: RenderJobStageState = Field(default_factory=_default_stage)
+    commit: RenderJobStageState = Field(default_factory=_default_stage)
+
+
 class RenderJobResponse(BaseModel):
     job_id: str = Field(description="渲染作业 ID。")
     document_id: str = Field(description="该作业所属文档 ID。")
@@ -474,8 +595,32 @@ class RenderJobResponse(BaseModel):
         "completed",
         "failed",
     ] = Field(description="render job 当前状态。")
-    progress: float = Field(default=0.0, ge=0.0, le=1.0, description="当前作业进度，范围 0~1。")
+    phase: RenderJobPhase = Field(default="queued", description="面向前端展示的粗粒度作业阶段。")
+    current_stage: RenderJobCurrentStage = Field(
+        default="model",
+        description="当前正在执行的细粒度阶段：model/reference/text_frontend/inference/compose/commit。",
+    )
+    stages: RenderJobStages = Field(default_factory=RenderJobStages, description="各阶段独立状态与计数。")
+    progress_seq: int = Field(default=0, ge=0, description="状态快照单调序号，用于丢弃乱序 SSE。")
+    progress_mode: RenderJobProgressMode = Field(
+        default="indeterminate",
+        description="进度条显示模式：indeterminate 或 determinate。",
+    )
+    progress: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="兼容字段：推理阶段进度；非推理阶段前端不显示。",
+    )
+    completed_segments: int = Field(default=0, ge=0, description="当前阶段已完成的段数量。")
+    total_segments: int = Field(default=0, ge=0, description="当前阶段需要处理的段总数。")
+    document_segment_count: int = Field(default=0, ge=0, description="文档总段数，仅用于文案。")
+    current_segment_id: str | None = Field(default=None, description="当前正在处理的段 ID。")
+    current_segment_order_key: int | None = Field(default=None, description="当前段顺序号。")
+    current_checkpoint: str | None = Field(default=None, description="当前 Runtime 检查点。")
     message: str = Field(default="", description="面向调用方的当前进度说明。")
+    error_code: str | None = Field(default=None, description="Runtime 失败的稳定错误码。")
+    runtime_error: dict[str, Any] | None = Field(default=None, description="Runtime 失败的安全结构化字段。")
     cancel_requested: bool = Field(default=False, description="是否已收到取消请求。")
     pause_requested: bool = Field(default=False, description="是否已收到暂停请求。")
     current_segment_index: int | None = Field(default=None, ge=0, description="当前已处理的段计数。")
@@ -532,6 +677,26 @@ class CheckpointState(BaseModel):
 
 class CurrentCheckpointResponse(BaseModel):
     checkpoint: CheckpointState | None = Field(default=None, description="当前可恢复 checkpoint；若不存在则为 null。")
+
+
+class MaterializeCheckpointRequest(BaseModel):
+    document_id: str = Field(min_length=1, description="目标文档 ID。")
+    base_document_version: int = Field(ge=1, description="预期当前文档版本号。")
+    working_snapshot_id: str = Field(min_length=1, description="预期 checkpoint 关联的工作快照 ID。")
+
+
+class MaterializeCheckpointResponse(BaseModel):
+    document_id: str = Field(description="目标文档 ID。")
+    document_version: int = Field(ge=1, description="物化提交后的新正式文档版本号。")
+    head_snapshot_id: str = Field(description="物化提交后的新 head 快照 ID。")
+    timeline_manifest_id: str | None = Field(default=None, description="新版本前缀时间线 ID；无已完成前缀时为 null。")
+    playback_coverage: Literal["none", "partial", "complete"] = Field(
+        default="none",
+        description="物化后的音频播放覆盖度。",
+    )
+    ready_segment_count: int = Field(default=0, description="已完成并保留 ready 的段数量。")
+    pending_segment_count: int = Field(default=0, description="保留内容且转为 pending 待渲染的段数量。")
+    history: EditHistorySummary = Field(default_factory=EditHistorySummary, description="最新历史栈摘要。")
 
 
 class PlaybackMapEntry(BaseModel):
@@ -808,11 +973,7 @@ class StandardizationPreviewRequest(BaseModel):
 
 class StandardizationPreviewSegment(BaseModel):
     order_key: int = Field(description="preview 段顺序。")
-    stem: str = Field(description="段正文 stem。")
-    display_text: str = Field(description="按后端统一规则派生的 preview 展示文本。")
-    terminal_raw: str = Field(description="原始强标点簇；synthetic 时为空串。")
-    terminal_closer_suffix: str = Field(description="尾随闭合符串。")
-    terminal_source: Literal["original", "synthetic"] = Field(description="句尾来源。")
+    text: str = Field(description="切分后的段文本。")
     detected_language: ResolvedLanguage | None = Field(default=None, description="段级语言；未分析时为 null。")
     inference_exclusion_reason: InferenceExclusionReason | None = Field(
         default=None,
@@ -887,8 +1048,79 @@ class EditSessionSnapshotResponse(BaseModel):
     composition_audio_url: str | None = Field(default=None, description="兼容整条音频地址；未导出时为 null。")
     playable_sample_span: tuple[int, int] | None = Field(default=None, description="当前版本整体可播放 sample 区间。")
     active_job: RenderJobResponse | None = Field(default=None, description="当前活动作业；若无则为 null。")
+    history: EditHistorySummary = Field(
+        default_factory=EditHistorySummary,
+        description="当前文档的快照级 Undo/Redo 历史摘要。",
+    )
+    preset_resolution_map: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description="当前 head 快照中各 voice_binding 的预设解析状态映射。",
+    )
     segments: list[EditableSegmentResponse] = Field(default_factory=list, description="内联返回的段列表；大文档时可能为空。")
     edges: list[EditableEdgeResponse] = Field(default_factory=list, description="内联返回的边列表；大文档时可能为空。")
+
+
+class ApplyDefaultConfigPatch(BaseModel):
+    render_profile: RenderProfilePatchRequest | None = Field(default=None, description="项目默认采样参数补丁。")
+    voice_binding: VoiceBindingPatchRequest | None = Field(default=None, description="项目默认模型/预设绑定补丁。")
+
+
+class ApplySegmentOp(BaseModel):
+    op: Literal["insert", "update", "delete"] = Field(description="段变更操作类型。")
+    local_id: str | None = Field(default=None, description="前端临时段 ID（insert 必填）。")
+    after_id: str | None = Field(default=None, description="插入锚点（可为已有 serverId 或同批 local_id；null 插在首位）。")
+    segment_id: str | None = Field(default=None, description="目标段 ID（update/delete 必填）。")
+    text: str | None = Field(default=None, description="段文本。")
+    text_language: str | None = Field(default=None, description="段文本语言。")
+    binding: VoiceBindingPatchRequest | None = Field(default=None, description="段级模型/预设覆盖。")
+    render_profile: RenderProfilePatchRequest | None = Field(default=None, description="段级采样参数覆盖。")
+    clear_binding_override: bool = Field(default=False, description="是否清除段级模型/预设覆盖并回退继承。")
+    clear_render_profile_override: bool = Field(default=False, description="是否清除段级采样参数覆盖并回退继承。")
+
+    @model_validator(mode="after")
+    def _validate_op_fields(self) -> "ApplySegmentOp":
+        if self.op == "insert":
+            if not self.local_id or not self.local_id.strip():
+                raise ValueError("insert op requires non-empty local_id.")
+            if self.text is None or not self.text.strip():
+                raise ValueError("insert op requires non-empty text.")
+        elif not self.segment_id or not self.segment_id.strip():
+            raise ValueError(f"{self.op} op requires non-empty segment_id.")
+        return self
+
+
+class ApplyEdgePatch(BaseModel):
+    left_id: str = Field(description="左侧段 ID（可为 serverId 或同批 local_id）。")
+    right_id: str = Field(description="右侧段 ID（可为 serverId 或同批 local_id）。")
+    pause_duration_seconds: float | None = Field(default=None, ge=0.0, le=10.0, description="新的段间停顿秒数。")
+    boundary_strategy: str | None = Field(default=None, description="新的边界策略。")
+
+    @model_validator(mode="after")
+    def _validate_patch_fields(self) -> "ApplyEdgePatch":
+        if self.pause_duration_seconds is None and self.boundary_strategy is None:
+            raise ValueError("ApplyEdgePatch requires pause_duration_seconds or boundary_strategy.")
+        return self
+
+
+class ApplyChangesRequest(BaseModel):
+    document_id: str | None = Field(default=None, description="目标文档 ID（携带回执时用于校验目标文档）。")
+    base_document_version: int = Field(ge=1, description="前端当前基于的文档版本号。")
+    default_config_patch: ApplyDefaultConfigPatch | None = Field(default=None, description="项目默认配置更新。")
+    apply_default_to_all: bool = Field(default=False, description="是否清除所有段覆盖并统一应用默认配置。")
+    segment_ops: list[ApplySegmentOp] = Field(default_factory=list, description="批段变更操作序列。")
+    ordered_ids: list[str] | None = Field(default=None, description="可选的新段顺序（支持 serverId 与同批 local_id 混排）。")
+    edge_patches: list[ApplyEdgePatch] = Field(default_factory=list, description="批边停顿/策略补丁。")
+    trigger_render: bool = Field(default=True, description="是否在提交后立即触发受影响段/边界渲染。")
+    target_segment_ids: list[str] | None = Field(default=None, description="可选显式指定额外重推理段 ID 列表。")
+    history_label: str | None = Field(default=None, description="历史栈展示标签。")
+
+
+class ApplyChangesResponse(BaseModel):
+    document_version: int = Field(ge=1, description="变更后的目标文档版本号。")
+    id_mapping: dict[str, str] = Field(default_factory=dict, description="insert 操作 local_id 到 server_id 的映射。")
+    job: RenderJobResponse | None = Field(default=None, description="若触发渲染，则返回已入队的渲染作业。")
+    snapshot: EditSessionSnapshotResponse | None = Field(default=None, description="若未触发渲染直接落盘，则返回最新快照。")
+    history: EditHistorySummary = Field(default_factory=EditHistorySummary, description="最新历史栈摘要。")
 
 
 class SegmentListResponse(BaseModel):
@@ -903,3 +1135,95 @@ class EdgeListResponse(BaseModel):
     document_version: int = Field(description="当前版本号。")
     items: list[EditableEdgeResponse] = Field(default_factory=list, description="当前页边列表。")
     next_cursor: int | None = Field(default=None, description="下一页游标；无下一页时为 null。")
+
+
+class CheckpointWorkingSnapshotProjection(BaseModel):
+    snapshot_id: str = Field(description="checkpoint 工作快照 ID。")
+    document_id: str = Field(description="所属文档 ID。")
+    document_version: int = Field(description="checkpoint 对应文档版本号。")
+    default_render_profile_id: str | None = Field(default=None, description="默认 render profile ID。")
+    default_voice_binding_id: str | None = Field(default=None, description="默认 voice binding ID。")
+    segments: list[EditableSegmentResponse] = Field(default_factory=list, description="完整工作快照段列表。")
+    edges: list[EditableEdgeResponse] = Field(default_factory=list, description="完整工作快照边列表。")
+    groups: list[SegmentGroup] = Field(default_factory=list, description="完整工作快照分组列表。")
+    render_profiles: list[RenderProfile] = Field(default_factory=list, description="完整工作快照参数配置列表。")
+    voice_bindings: list[VoiceBinding] = Field(default_factory=list, description="完整工作快照音色绑定列表。")
+    preset_resolution_map: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description="工作快照中各 voice_binding 的预设解析状态映射。",
+    )
+
+
+class EditorStateResponse(BaseModel):
+    state_revision: int = Field(default=0, description="工作区级单调递增修订围栏（阶段 3 启用严格递增）。")
+    project_id: str | None = Field(default=None, description="当前工作区项目 ID。")
+    workspace_id: str | None = Field(default=None, description="当前活动工作区 ID。")
+    session_status: Literal["empty", "initializing", "ready", "failed"] = Field(
+        default="empty",
+        description="当前编辑会话状态。",
+    )
+    document_id: str | None = Field(default=None, description="当前活动文档 ID。")
+    document_version: int | None = Field(default=None, description="当前 head 文档版本号。")
+    head_snapshot_id: str | None = Field(default=None, description="当前 head 快照 ID。")
+    snapshot: EditSessionSnapshotResponse = Field(
+        default_factory=EditSessionSnapshotResponse,
+        description="当前会话快照摘要。",
+    )
+    segments: list[EditableSegmentResponse] = Field(default_factory=list, description="当前正式 head 全量段列表。")
+    edges: list[EditableEdgeResponse] = Field(default_factory=list, description="当前正式 head 全量边列表。")
+    groups: list[SegmentGroup] = Field(default_factory=list, description="当前正式 head 全量分组列表。")
+    render_profiles: list[RenderProfile] = Field(default_factory=list, description="当前正式 head 全量参数配置列表。")
+    voice_bindings: list[VoiceBinding] = Field(default_factory=list, description="当前正式 head 全量音色绑定列表。")
+    timeline: TimelineManifest | None = Field(default=None, description="当前版本权威时间线；无播放范围时为 null。")
+    history: EditHistorySummary = Field(default_factory=EditHistorySummary, description="当前文档快照级历史摘要。")
+    active_job: RenderJobResponse | None = Field(default=None, description="当前活动作业；若无则为 null。")
+    checkpoint: CheckpointState | None = Field(default=None, description="当前文档最新 checkpoint（含 cancelled_partial）。")
+    checkpoint_working_snapshot: CheckpointWorkingSnapshotProjection | None = Field(
+        default=None,
+        description="存在合法 checkpoint 时的完整工作快照投影；无 checkpoint 时为 null。",
+    )
+    playback_coverage: Literal["none", "partial", "complete"] = Field(
+        default="none",
+        description="当前正式 head 的音频播放覆盖度。",
+    )
+
+
+class EditorOperationReceipt(BaseModel):
+    client_request_id: str = Field(min_length=1, description="客户端幂等请求 ID。")
+    action: str = Field(min_length=1, description="业务动作名。")
+    fingerprint: str = Field(min_length=1, description="规范化请求指纹。")
+    expected_state_revision: int | None = Field(default=None, description="请求预期的工作区修订。")
+    expected_document_id: str | None = Field(default=None, description="请求预期的文档 ID。")
+    expected_document_version: int | None = Field(default=None, description="请求预期的文档版本。")
+    expected_project_id: str | None = Field(default=None, description="请求预期的项目 ID。")
+    expected_workspace_id: str | None = Field(default=None, description="请求预期的工作区 ID。")
+    status: Literal["registered", "accepted", "finished"] = Field(
+        default="registered",
+        description="最小回执状态。",
+    )
+    outcome: str | None = Field(
+        default=None,
+        description="确定性结果标签（如 applied / not_applied / completed / paused / cancelled_partial / failed / pending_recovery）。",
+    )
+    job_id: str | None = Field(default=None, description="关联渲染作业 ID。")
+    id_mapping: dict[str, str] = Field(default_factory=dict, description="insert 精确 local_id -> server_id 映射。")
+    result_state_revision: int | None = Field(default=None, description="操作结果工作区修订。")
+    result_project_id: str | None = Field(default=None, description="操作结果项目 ID。")
+    result_workspace_id: str | None = Field(default=None, description="操作结果工作区 ID。")
+    result_document_id: str | None = Field(default=None, description="操作结果文档 ID。")
+    result_document_version: int | None = Field(default=None, description="操作结果文档版本号。")
+    result_snapshot_id: str | None = Field(default=None, description="操作结果快照 ID。")
+    result_checkpoint_id: str | None = Field(default=None, description="操作结果 checkpoint ID。")
+    committed: bool = Field(default=False, description="本次操作是否已产生正式提交。")
+    install_token: str | None = Field(default=None, description="关联工程安装日志 token。")
+    response_payload: dict[str, Any] | None = Field(default=None, description="重放返回的序列化业务响应。")
+    error_code: str | None = Field(default=None, description="结构化错误码。")
+    error_detail: str | None = Field(default=None, description="错误详情。")
+    created_at: datetime = Field(default_factory=_now_utc, description="创建时间。")
+    updated_at: datetime = Field(default_factory=_now_utc, description="更新时间。")
+
+
+class ResolveOperationRequest(BaseModel):
+    action: str = Field(min_length=1, description="原动作名。")
+    fingerprint: str = Field(min_length=1, description="原请求规范化指纹。")
+    expected_state_revision: int | None = Field(default=None, description="原请求预期工作区修订。")

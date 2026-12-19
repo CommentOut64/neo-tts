@@ -233,7 +233,7 @@ class RenderPlanner:
         }
 
     def _collect_block_ids(self, snapshot: DocumentSnapshot, segment_ids: set[str]) -> set[str]:
-        blocks = self._block_planner.build_blocks(snapshot.segments)
+        blocks = self._block_planner.build_blocks(snapshot.segments, edges=snapshot.edges)
         return self._block_planner.affected_blocks(changed_segment_ids=segment_ids, all_blocks=blocks)
 
     @staticmethod

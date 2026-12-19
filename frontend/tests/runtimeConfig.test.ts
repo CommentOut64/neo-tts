@@ -28,8 +28,8 @@ describe("runtimeConfig", () => {
       distributionKind: "portable",
       backendOrigin: "http://127.0.0.1:18600",
     });
-    expect(resolveBackendUrl("/v1/audio/inference/progress")).toBe(
-      "http://127.0.0.1:18600/v1/audio/inference/progress",
+    expect(resolveBackendUrl("/v1/audio/inference/params-cache")).toBe(
+      "http://127.0.0.1:18600/v1/audio/inference/params-cache",
     );
   });
 

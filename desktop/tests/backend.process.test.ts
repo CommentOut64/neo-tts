@@ -5,10 +5,14 @@ import { describe, expect, it } from "vitest";
 import type { ProductPaths } from "../src/runtime/paths";
 import {
   buildDefaultBackendOptions,
+  classifyPortOccupant,
+  ensurePortAvailable,
   formatBackendMonitorSample,
   parsePortOccupierPids,
   parseNvidiaSmiComputeAppsMemoryMiB,
+  parseWindowsProcessListJson,
   sampleWindowsBackendProcess,
+  type WindowsProcessInfo,
 } from "../src/backend/process";
 
 function createProductPaths(distributionKind: "installed" | "portable"): ProductPaths {
@@ -57,6 +61,7 @@ describe("backend process options", () => {
     const output = [
       "  TCP    127.0.0.1:18600        0.0.0.0:0              LISTENING       1234",
       "  TCP    [::]:18600             [::]:0                 侦听             5678",
+      "  TCP    127.0.0.1:18600        127.0.0.1:59001        TIME_WAIT       4321",
       "  TCP    127.0.0.1:51767        127.0.0.1:18600        ESTABLISHED     9999",
       "  TCP    127.0.0.1:18601        0.0.0.0:0              LISTENING       2222",
     ].join("\n");
@@ -166,10 +171,13 @@ describe("backend process options", () => {
       path.join(paths.pretrainedModelsDir, "sv", "pretrained_eres2netv2w24s4ep4.ckpt"),
     );
     expect(options.environment?.NLTK_DATA).toBe(nltkDataDir);
+    expect(options.environment?.OPEN_JTALK_DICT_DIR).toBe(
+      path.join(runtimePythonDir, "Lib", "site-packages", "pyopenjtalk", "open_jtalk_dic_utf_8-1.11"),
+    );
     expect(options.environment?.PATH?.startsWith(runtimePythonDir)).toBe(true);
     expect(options.environment?.PYTHONPATH).toContain(paths.resourcesDir);
     expect(options.environment?.PYTHONPATH).toContain(paths.gptSovitsDir);
-    expect(options.healthTimeoutMs).toBe(40_000);
+    expect(options.healthTimeoutMs).toBe(120_000);
   });
 
   it("starts portable flavor backend with side-by-side data paths", () => {
@@ -206,10 +214,13 @@ describe("backend process options", () => {
       path.join(paths.pretrainedModelsDir, "sv", "pretrained_eres2netv2w24s4ep4.ckpt"),
     );
     expect(options.environment?.NLTK_DATA).toBe(nltkDataDir);
+    expect(options.environment?.OPEN_JTALK_DICT_DIR).toBe(
+      path.join(runtimePythonDir, "Lib", "site-packages", "pyopenjtalk", "open_jtalk_dic_utf_8-1.11"),
+    );
     expect(options.environment?.PATH?.startsWith(runtimePythonDir)).toBe(true);
     expect(options.environment?.PYTHONPATH).toContain(paths.resourcesDir);
     expect(options.environment?.PYTHONPATH).toContain(paths.gptSovitsDir);
-    expect(options.healthTimeoutMs).toBe(40_000);
+    expect(options.healthTimeoutMs).toBe(120_000);
   });
 
   it("isolates packaged backend from host Python environment pollution", () => {
@@ -326,6 +337,178 @@ describe("backend process options", () => {
       restoreEnvValue("GPT_SOVITS_MANAGED_VOICES_DIR", originalManagedVoicesDir);
       restoreEnvValue("is_g2pw", originalG2pw);
     }
+  });
+
+  it("parses Win32_Process CIM JSON and distinguishes orphan vs active vs foreign port occupants", () => {
+    const parsed = parseWindowsProcessListJson(
+      JSON.stringify([
+        {
+          ProcessId: 1001,
+          ParentProcessId: 900,
+          Name: "python.exe",
+          CommandLine: '"D:\\NeoTTS\\python.exe" -m backend.app.cli --host 127.0.0.1 --port 18600',
+          CreationDate: "/Date(1000000)/",
+        },
+        {
+          ProcessId: 2002,
+          ParentProcessId: 2000,
+          Name: "python.exe",
+          CommandLine: '"D:\\NeoTTS\\python.exe" -m backend.app.cli --host 127.0.0.1 --port 18600',
+          CreationDate: "/Date(1000000)/",
+        },
+        {
+          ProcessId: 2000,
+          ParentProcessId: 1,
+          Name: "NeoTTSApp.exe",
+          CommandLine: '"D:\\NeoTTS\\NeoTTSApp.exe"',
+          CreationDate: "/Date(999000)/",
+        },
+        {
+          ProcessId: 3003,
+          ParentProcessId: 3000,
+          Name: "python.exe",
+          CommandLine: '"D:\\NeoTTS\\python.exe" -m backend.app.cli --host 127.0.0.1 --port 18600',
+          CreationDate: "/Date(1000000)/",
+        },
+        {
+          ProcessId: 3000,
+          ParentProcessId: 1,
+          Name: "notepad.exe",
+          CommandLine: "notepad.exe",
+          CreationDate: "/Date(2000000)/",
+        },
+        {
+          ProcessId: 4004,
+          ParentProcessId: 1,
+          Name: "nginx.exe",
+          CommandLine: "nginx.exe -p .",
+          CreationDate: "/Date(1000000)/",
+        },
+      ]),
+    );
+    const byPid = new Map<number, WindowsProcessInfo>(parsed.map((item) => [item.pid, item]));
+
+    // 父进程 900 已消失 -> 孤儿后端
+    expect(classifyPortOccupant(1001, byPid)).toBe("orphan_backend");
+    // 父进程 2000 仍在且早于子进程启动 -> 活动后端
+    expect(classifyPortOccupant(2002, byPid)).toBe("active_backend");
+    // 父进程 PID 3000 启动晚于子进程 -> PID 复用，原宿主已死 -> 孤儿后端
+    expect(classifyPortOccupant(3003, byPid)).toBe("orphan_backend");
+    // 非 NeoTTS 进程 -> 第三方进程
+    expect(classifyPortOccupant(4004, byPid)).toBe("foreign_process");
+    // 进程列表中查不到 -> 未知
+    expect(classifyPortOccupant(9999, byPid)).toBe("unknown");
+  });
+
+  it("ensurePortAvailable terminates orphan backend tree but refuses to kill active NeoTTS or foreign process", () => {
+    const killedPids: number[] = [];
+    let cleared = false;
+
+    // 1. 孤儿 NeoTTS 后端被清理放行
+    ensurePortAvailable(18600, {
+      readNetstat: () =>
+        cleared
+          ? ""
+          : "  TCP    127.0.0.1:18600        0.0.0.0:0              LISTENING       18596",
+      listProcesses: () => [
+        {
+          pid: 18596,
+          parentPid: 77777,
+          name: "python.exe",
+          commandLine: "python.exe -m backend.app.cli --host 127.0.0.1 --port 18600",
+          creationTimeMs: 1_000_000,
+        },
+      ],
+      terminateTree: (pid) => {
+        killedPids.push(pid);
+        cleared = true;
+      },
+      selfPid: 1,
+    });
+    expect(killedPids).toEqual([18596]);
+
+    // 2. 真实活动 NeoTTS 实例不被杀掉，直接报错
+    const activeKilled: number[] = [];
+    expect(() =>
+      ensurePortAvailable(18600, {
+        readNetstat: () =>
+          "  TCP    127.0.0.1:18600        0.0.0.0:0              LISTENING       2222",
+        listProcesses: () => [
+          {
+            pid: 2222,
+            parentPid: 1111,
+            name: "python.exe",
+            commandLine: "python.exe -m backend.app.cli --host 127.0.0.1 --port 18600",
+            creationTimeMs: 2_000_000,
+          },
+          {
+            pid: 1111,
+            parentPid: 1,
+            name: "NeoTTSApp.exe",
+            commandLine: "NeoTTSApp.exe",
+            creationTimeMs: 1_990_000,
+          },
+        ],
+        terminateTree: (pid) => activeKilled.push(pid),
+        selfPid: 1,
+      }),
+    ).toThrow(/active NeoTTS instance/);
+    expect(activeKilled).toEqual([]);
+
+    // 3. 第三方进程不被杀掉，直接报错并指明进程名
+    const foreignKilled: number[] = [];
+    expect(() =>
+      ensurePortAvailable(18600, {
+        readNetstat: () =>
+          "  TCP    127.0.0.1:18600        0.0.0.0:0              LISTENING       3333",
+        listProcesses: () => [
+          {
+            pid: 3333,
+            parentPid: 1,
+            name: "caddy.exe",
+            commandLine: "caddy run",
+            creationTimeMs: 1_000_000,
+          },
+        ],
+        terminateTree: (pid) => foreignKilled.push(pid),
+        selfPid: 1,
+      }),
+    ).toThrow(/caddy\.exe \(PID 3333\)/);
+    expect(foreignKilled).toEqual([]);
+
+    // 4. 旧 NeoTTS 后端正在退出尾声时，允许短暂重试后无误放行
+    let probeCount = 0;
+    const retryKilled: number[] = [];
+    ensurePortAvailable(18600, {
+      readNetstat: () => {
+        probeCount += 1;
+        return probeCount < 3
+          ? "  TCP    127.0.0.1:18600        0.0.0.0:0              LISTENING       2222"
+          : "";
+      },
+      listProcesses: () => [
+        {
+          pid: 2222,
+          parentPid: 1111,
+          name: "python.exe",
+          commandLine: "python.exe -m backend.app.cli --host 127.0.0.1 --port 18600",
+          creationTimeMs: 2_000_000,
+        },
+        {
+          pid: 1111,
+          parentPid: 1,
+          name: "NeoTTSApp.exe",
+          commandLine: "NeoTTSApp.exe",
+          creationTimeMs: 1_990_000,
+        },
+      ],
+      terminateTree: (pid) => retryKilled.push(pid),
+      selfPid: 1,
+      activeRetryAttempts: 4,
+      activeRetryDelayMs: 5,
+    });
+    expect(probeCount).toBe(3);
+    expect(retryKilled).toEqual([]);
   });
 });
 

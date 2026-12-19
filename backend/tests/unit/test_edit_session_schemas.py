@@ -43,6 +43,21 @@ def test_initialize_edit_session_request_exposes_frozen_defaults():
     assert request.segment_boundary_mode == "raw_strong_punctuation"
 
 
+def test_initialize_request_and_voice_binding_patch_accept_revision_identity_fields():
+    from backend.app.schemas.edit_session import VoiceBindingPatchRequest
+
+    request = InitializeEditSessionRequest(
+        raw_text="第一句。", voice_id="legacy-voice", model_id="model-1", model_revision="m2",
+        preset_id="preset-1", preset_revision="p3",
+    )
+    patch = VoiceBindingPatchRequest(model_id="model-2", model_revision="m3", preset_id="preset-2", preset_revision="p4")
+
+    assert request.model_revision == "m2"
+    assert request.preset_id == "preset-1"
+    assert patch.model_id == "model-2"
+    assert patch.preset_revision == "p4"
+
+
 def test_pause_duration_seconds_rejects_out_of_range_values():
     with pytest.raises(ValidationError):
         InitializeEditSessionRequest(
@@ -207,7 +222,7 @@ def test_segment_and_edge_response_types_reuse_domain_fields():
         segment_id="seg-1",
         document_id="doc-1",
         order_key=1,
-        stem="你好",
+        text="你好",
         text_language="zh",
     )
     edge = EditableEdgeResponse(
@@ -218,10 +233,8 @@ def test_segment_and_edge_response_types_reuse_domain_fields():
     )
 
     assert segment.segment_kind == "speech"
-    assert segment.display_text == "你好。"
-    assert segment.terminal_raw == ""
-    assert segment.terminal_closer_suffix == ""
-    assert segment.terminal_source == "synthetic"
+    assert segment.text == "你好"
+    assert segment.display_text == "你好"
     assert segment.detected_language == "unknown"
     assert segment.inference_exclusion_reason == "language_unresolved"
     assert edge.pause_duration_seconds == 0.3
@@ -229,7 +242,7 @@ def test_segment_and_edge_response_types_reuse_domain_fields():
     assert edge.boundary_strategy_locked is False
 
 
-def test_segment_and_snapshot_schema_only_accept_structured_text_fields():
+def test_segment_and_snapshot_schema_upgrades_legacy_fields_to_text():
     segment = EditableSegmentResponse(
         segment_id="seg-1",
         document_id="doc-1",
@@ -249,8 +262,10 @@ def test_segment_and_snapshot_schema_only_accept_structured_text_fields():
         edges=[],
     )
 
-    assert segment.stem == "你好"
+    assert segment.text == '你好？！」'
     assert segment.display_text == '你好？！」'
+    assert "stem" not in segment.model_dump()
+    assert "terminal_raw" not in segment.model_dump()
     assert "raw_text" not in segment.model_dump()
     assert "normalized_text" not in segment.model_dump()
     assert "raw_text" not in snapshot.model_dump()

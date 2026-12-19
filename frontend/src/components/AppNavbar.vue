@@ -6,13 +6,16 @@ import { useTheme } from '@/composables/useTheme'
 import type { ConnectionStatus } from '@/composables/useHealthCheck'
 import { useRuntimeState } from '@/composables/useRuntimeState'
 import { useEditSession } from '@/composables/useEditSession'
+import { useProjectController } from '@/composables/useProjectController'
 import { useWorkspaceDialogState } from '@/composables/useWorkspaceDialogState'
 import { isExportBlockedByRenderJob } from './workspace/sessionHandoff'
-import AboutDialog from './AboutDialog.vue'
+import SettingsDialog from './settings/SettingsDialog.vue'
+import ProjectDocumentPill from './project/ProjectDocumentPill.vue'
+import ProjectSaveSplitButton from './project/ProjectSaveSplitButton.vue'
+import { useSettingsDialog } from '@/composables/useSettingsDialog'
 
 defineProps<{
   status: ConnectionStatus
-  isProgressStreamConnected?: boolean
 }>()
 
 const route = useRoute()
@@ -20,23 +23,84 @@ const router = useRouter()
 const { isDark, toggleThemeWithTransition } = useTheme()
 const { currentRenderJob } = useRuntimeState()
 const { snapshot } = useEditSession()
+const projectController = useProjectController()
 const { exportDialogVisible, openExportDialog, closeExportDialog } = useWorkspaceDialogState()
-
-const aboutDialogVisible = ref(false)
+const { settingsVisible, settingsInitialGroup, openSettings } = useSettingsDialog()
 
 const navItems = [
+  { path: '/projects', label: '项目' },
   { path: '/text-input', label: '文本输入' },
   { path: '/workspace', label: '语音合成' },
-  { path: '/voices', label: '模型管理' },
-]
+  { path: '/models', label: '模型库' },
+] as const
+
+type NavPath = (typeof navItems)[number]['path']
+
+function isNavDisabled(path: NavPath): boolean {
+  const stage = projectController.projectStage.value
+  if (path === '/models') {
+    return false
+  }
+  if (path === '/projects') {
+    return (
+      stage !== 'none' &&
+      (projectController.busy.value ||
+        projectController.renderJobActive.value ||
+        projectController.exportJobActive.value)
+    )
+  }
+  if (path === '/text-input') {
+    return stage !== 'draft'
+  }
+  if (path === '/workspace') {
+    return stage !== 'workspace'
+  }
+  return false
+}
+
+function getNavTooltip(path: NavPath): string {
+  const stage = projectController.projectStage.value
+  if (path === '/projects' && stage !== 'none') {
+    if (projectController.renderJobActive.value || projectController.exportJobActive.value) {
+      return '后台任务进行中，请先暂停或取消后再关闭项目'
+    }
+    return '关闭当前项目并返回项目页'
+  }
+  if (path === '/text-input') {
+    if (stage === 'none') {
+      return '请先在项目页新建或打开项目'
+    }
+    if (stage === 'workspace') {
+      return '当前项目已生成分段，请在语音合成页直接编辑；如需大段重写全文，请在顶栏工程菜单选择「返回文本重编…」'
+    }
+  }
+  if (path === '/workspace') {
+    if (stage === 'none') {
+      return '请先在项目页新建或打开项目'
+    }
+    if (stage === 'draft') {
+      return '请先在文本输入页点击「开始生成」进入语音合成'
+    }
+  }
+  return ''
+}
 
 const canOpenExport = computed(() =>
+  projectController.hasActiveProject.value &&
   route.path === '/workspace' &&
   snapshot.value?.document_version != null &&
   !isExportBlockedByRenderJob(currentRenderJob.value),
 )
 
-function navigateTo(path: string) {
+function navigateTo(path: NavPath) {
+  if (isNavDisabled(path)) {
+    return
+  }
+  if (path === '/projects' && projectController.hasActiveProject.value) {
+    closeExportDialog()
+    void projectController.handleCloseProject(router)
+    return
+  }
   if (path !== '/workspace') {
     closeExportDialog()
   }
@@ -96,7 +160,7 @@ watch(
   <nav class="app-navbar fixed top-0 left-0 right-0 z-50 h-14 border-b flex items-center pl-6 pr-3">
     <div 
       class="flex items-center gap-2 mr-8 cursor-pointer hover:opacity-80 transition-opacity select-none"
-      @click="aboutDialogVisible = true"
+      @click="openSettings('about')"
       title="关于"
     >
       <svg
@@ -116,44 +180,51 @@ watch(
       </svg>
       <span class="text-xl font-bold text-foreground">Neo TTS</span>
     </div>
-    <div class="relative flex items-center gap-1">
-      <button
+    <div class="relative flex shrink-0 items-center gap-1">
+      <el-tooltip
         v-for="item in navItems"
         :key="item.path"
-        ref="navRefs"
-        class="relative px-4 py-2 text-sm font-medium transition-colors duration-150 rounded-btn"
-        :class="route.path === item.path
-          ? 'text-foreground'
-          : 'text-muted-fg hover:text-foreground hover:bg-secondary'"
-        @click="navigateTo(item.path)"
+        :content="getNavTooltip(item.path)"
+        :disabled="!getNavTooltip(item.path)"
+        placement="bottom"
+        :show-after="200"
       >
-        {{ item.label }}
-      </button>
+        <span ref="navRefs" class="inline-flex">
+          <button
+            type="button"
+            class="relative px-4 py-2 text-sm font-medium transition-colors duration-150 rounded-btn"
+            :class="
+              isNavDisabled(item.path)
+                ? 'text-muted-fg/45 cursor-not-allowed'
+                : route.path === item.path
+                  ? 'text-foreground'
+                  : 'text-muted-fg hover:text-foreground hover:bg-secondary'
+            "
+            :aria-disabled="isNavDisabled(item.path) ? 'true' : undefined"
+            @click="navigateTo(item.path)"
+          >
+            {{ item.label }}
+          </button>
+        </span>
+      </el-tooltip>
       <span
         class="absolute bottom-0 h-0.5 bg-accent rounded-full pointer-events-none transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-[transform,width]"
         :style="indicatorStyle"
       />
     </div>
-    <div class="ml-auto flex items-center gap-1">
+    <div class="flex-1 min-w-0 flex justify-center px-3">
+      <ProjectDocumentPill />
+    </div>
+    <div class="shrink-0 flex items-center gap-1">
       <!-- 预留导出位和运行态提示位 -->
       <div id="runtime-state-placeholder"></div>
       <div id="export-action-placeholder"></div>
-
-      <!-- 进度流状态 -->
-      <div v-if="isProgressStreamConnected !== undefined && route.path === '/studio'" class="flex items-center gap-1.5">
-        <span
-          class="w-1.5 h-1.5 rounded-full"
-          :class="isProgressStreamConnected ? 'bg-accent' : 'bg-muted-fg/40'"
-        />
-        <span class="text-xs text-muted-fg">
-          {{ isProgressStreamConnected ? '进度流在线' : '进度流离线' }}
-        </span>
-      </div>
 
       <!-- 设置图标按钮 -->
       <button
         class="w-8 h-8 flex items-center justify-center rounded-full transition-colors duration-200 text-muted-fg hover:text-foreground dark:hover:bg-secondary"
         aria-label="设置"
+        @click="openSettings('general')"
       >
         <Icon icon="uil:setting" width="20" height="20" aria-hidden="true" />
       </button>
@@ -177,24 +248,28 @@ watch(
         </span>
       </button>
 
-      <!-- 垂直分隔线与间距 -->
-      <div class="w-px h-4 bg-border dark:bg-muted-fg/30 mx-3"></div>
-
-      <!-- 导出轮廓按钮 (逻辑保留旧的属性或仅作占位) -->
-      <div class="flex items-center gap-1">
-        <el-button
-          plain
-          class="!bg-transparent !transition-all !duration-300 !text-sm !font-medium !px-4 !ml-0 !rounded-md"
-          :disabled="!canOpenExport"
-          @click="openExportDialog"
-        >
-          导出
-        </el-button>
-      </div>
+      <!-- 存工程与导成品动作组（仅在有活动工程时展示） -->
+      <template v-if="projectController.hasActiveProject.value">
+        <div class="w-px h-4 bg-border dark:bg-muted-fg/30 mx-2.5"></div>
+        <div class="flex items-center gap-2">
+          <ProjectSaveSplitButton />
+          <el-button
+            plain
+            class="!bg-transparent !transition-all !duration-300 !text-sm !font-medium !px-4 !ml-0 !rounded-md"
+            :disabled="!canOpenExport"
+            @click="openExportDialog"
+          >
+            导出
+          </el-button>
+        </div>
+      </template>
     </div>
 
-    <!-- 关于与自更新窗口 -->
-    <AboutDialog v-model:visible="aboutDialogVisible" />
+    <!-- 统一设置中心 -->
+    <SettingsDialog
+      v-model:visible="settingsVisible"
+      :initial-group="settingsInitialGroup"
+    />
   </nav>
 </template>
 

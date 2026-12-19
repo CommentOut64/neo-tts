@@ -44,3 +44,8 @@ def build_render_segment_progress(
         start_progress=start_progress,
         end_progress=end_progress,
     )
+
+
+def build_inference_progress(*, completed_segments: int, total_segments: int) -> float:
+    """推理阶段唯一进度口径：已完成目标段 / 目标段总数。"""
+    return _clamp_completed(completed=completed_segments, total=total_segments)

@@ -425,13 +425,13 @@ function Get-CudaRuntimeMetadata {
     if ($Value -eq "cu118") {
         return [ordered]@{
             cudaRuntime    = "cu118"
-            runtimeVersion = "py311-cu118-v1"
+            runtimeVersion = "py311-cu118-v2"
         }
     }
 
     return [ordered]@{
         cudaRuntime    = "cu128"
-        runtimeVersion = "py311-cu128-v1"
+        runtimeVersion = "py311-cu128-v2"
     }
 }
 
@@ -773,6 +773,7 @@ $assemblePortableScript = Join-Path $scriptDir "assemble-portable.ps1"
 $buildLayeredReleaseScript = Join-Path $scriptDir "build-layered-release.ps1"
 $innoSetupScript = Join-Path $desktopRoot "packaging\installers\windows-installer.iss"
 $setupIconPath = Join-Path $projectRoot "frontend\public\512.ico"
+$neoFileIconPath = Join-Path $projectRoot "frontend\public\neo-file.ico"
 $tutorialSourcePath = Join-Path $projectRoot "使用教程.txt"
 $buildBootstrapScript = Join-Path $projectRoot "launcher\build-bootstrap.ps1"
 $launcherDistRoot = Join-Path $projectRoot "launcher\dist"
@@ -795,7 +796,7 @@ $frontendDistRoot = Join-Path $frontendRoot "dist"
 $desktopDistRoot = Join-Path $desktopRoot "dist"
 $desktopSourceRoot = Join-Path $desktopRoot "src"
 
-foreach ($requiredPath in @($frontendRoot, $stageRuntimeScript, $buildBootstrapScript, $buildLayeredReleaseScript, $desktopPackageJsonPath, $profilePath, $portableFlavorPath, $installedFlavorPath, $tutorialSourcePath)) {
+foreach ($requiredPath in @($frontendRoot, $stageRuntimeScript, $buildBootstrapScript, $buildLayeredReleaseScript, $desktopPackageJsonPath, $profilePath, $portableFlavorPath, $installedFlavorPath)) {
     if (-not (Test-Path -LiteralPath $requiredPath)) {
         throw "Build prerequisite missing: $requiredPath"
     }
@@ -808,7 +809,7 @@ if ($Distribution -eq "portable") {
     }
 }
 else {
-    foreach ($requiredPath in @($innoSetupScript, $setupIconPath, $InnoSetupCompiler)) {
+    foreach ($requiredPath in @($innoSetupScript, $setupIconPath, $neoFileIconPath, $InnoSetupCompiler)) {
         if (-not (Test-Path -LiteralPath $requiredPath)) {
             throw "Build prerequisite missing: $requiredPath"
         }
@@ -1009,9 +1010,8 @@ foreach ($requiredPath in @($winUnpackedBootstrapExe, $winUnpackedShellExe, $win
     }
 }
 
-Copy-Item -LiteralPath $tutorialSourcePath -Destination $tutorialTargetPath -Force
-if (-not (Test-Path -LiteralPath $tutorialTargetPath)) {
-    throw "Integrated package validation failed after tutorial copy: missing $tutorialTargetPath"
+if (Test-Path -LiteralPath $tutorialSourcePath) {
+    Copy-Item -LiteralPath $tutorialSourcePath -Destination $tutorialTargetPath -Force
 }
 
 if ($BuildUpdatePackages) {
@@ -1075,8 +1075,7 @@ if ($Distribution -eq "portable") {
                 (Join-Path $portableRootPath "portable.flag"),
                 (Join-Path $portableRootPath "$portableStateRootName\current.json"),
                 (Join-Path $portableRootPath "$portablePackagesRootName\shell\$releaseId\NeoTTSApp.exe"),
-                (Join-Path $portableRootPath "$portablePackagesRootName\app-core\$releaseId\backend"),
-                (Join-Path $portableRootPath "使用教程.txt")
+                (Join-Path $portableRootPath "$portablePackagesRootName\app-core\$releaseId\backend")
             )) {
             if (-not (Test-Path -LiteralPath $requiredPath)) {
                 throw "Portable package validation failed: missing $requiredPath"
@@ -1098,7 +1097,7 @@ if ($Distribution -eq "portable") {
         if (-not (Test-Path -LiteralPath $portableZipPath)) {
             throw "Missing required artifact: portable zip ($portableZipPath)"
         }
-        foreach ($requiredPath in @($winUnpackedBootstrapExe, $winUnpackedShellExe, $winUnpackedUpdateAgentExe, $tutorialTargetPath, $portableZipPath)) {
+        foreach ($requiredPath in @($winUnpackedBootstrapExe, $winUnpackedShellExe, $winUnpackedUpdateAgentExe, $portableZipPath)) {
             if (-not (Test-Path -LiteralPath $requiredPath)) {
                 throw "Portable package validation failed: missing $requiredPath"
             }
@@ -1150,6 +1149,7 @@ else {
             "/DOutputDir=$releaseVersionRoot",
             "/DOutputBaseFilename=$installerBaseName",
             "/DSetupIconFile=$setupIconPath",
+            "/DNeoFileIconFile=$neoFileIconPath",
             $innoSetupScript
         )
 

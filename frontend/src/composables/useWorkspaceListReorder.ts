@@ -92,7 +92,7 @@ export function useWorkspaceListReorder(
     const segmentBlock = resolveSegmentBlockElement(target);
     const targetSegmentId = segmentBlock?.dataset.segmentId ?? null;
 
-    if (!targetSegmentId) {
+    if (!segmentBlock || !targetSegmentId) {
       dropTargetSegmentId.value = null;
       dropIntent.value = null;
       return;
