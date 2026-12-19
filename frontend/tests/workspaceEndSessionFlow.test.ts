@@ -174,13 +174,13 @@ describe("workspace end session flow", () => {
     expect(endSessionDialogSource).toContain("结束当前工作区");
   });
 
-  it("结束工作区成功后会丢弃参数草稿，并由 editor.finalizeEndSession 单事务收口", () => {
-    expect(workspaceEditorHostSource).toContain("parameterPanel.discardDraft()");
-    expect(workspaceEditorHostSource).toContain("editor.finalizeEndSession(");
+  it("WorkspaceEditorHost 已移除冗余的「结束工作区」按钮与 EndSessionDialog，统一由顶栏工程生命周期接管", () => {
+    expect(workspaceEditorHostSource).not.toContain("结束工作区");
+    expect(workspaceEditorHostSource).not.toContain("EndSessionDialog");
+    expect(workspaceEditorHostSource).not.toContain("requestEndSession");
   });
 
-  it("离开 workspace 或确认结束工作区时通过 editor 生命周期统一暂停并落盘", () => {
+  it("离开 workspace 时仍通过 editor.unmountHost() 统一暂停并落盘", () => {
     expect(workspaceEditorHostSource).toContain("editor.unmountHost()");
-    expect(workspaceEditorHostSource).toContain("editor.finalizeEndSession(");
   });
 });
