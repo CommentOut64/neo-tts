@@ -44,10 +44,15 @@ const defaultBackendPort = 18600;
 const defaultHealthIntervalMs = 200;
 const defaultHealthTimeoutMs = 30_000;
 const defaultMonitorIntervalMs = 5_000;
-// 产品态允许稍长冷启动窗口，但保持在 40s 以内，避免无反馈等待过久。
-const packagedHealthTimeoutMs = 40_000;
+// 便携版/安装版首次冷启动需导入 PyTorch 与 CUDA DLL，保留 120s 窗口。
+const packagedHealthTimeoutMs = 120_000;
 const netstatProbeTimeoutMs = 5_000;
 const monitorProbeTimeoutMs = 5_000;
+const taskkillTimeoutMs = 5_000;
+const prepareExitTimeoutMs = 2_000;
+const stopGracefulTimeoutMs = 1_500;
+const activePortRetryDefaultAttempts = 10;
+const activePortRetryDelayMs = 300;
 const packagedBackendPassthroughEnvKeys = [
 	"NEO_TTS_OWNER_CONTROL_ORIGIN",
 	"NEO_TTS_OWNER_CONTROL_TOKEN",
@@ -115,6 +120,10 @@ export function parsePortOccupierPids(
 		}
 		const localAddress = parts[1]?.toLowerCase() ?? "";
 		if (!localAddress.endsWith(portSuffix)) {
+			continue;
+		}
+		const state = parts.length >= 5 ? (parts[3]?.toUpperCase() ?? "") : "";
+		if (state === "TIME_WAIT") {
 			continue;
 		}
 		const pid = Number(parts[parts.length - 1]);
@@ -243,32 +252,261 @@ export function formatBackendMonitorSample(sample: BackendProcessMonitorSample):
  * 本函数在启动新后端之前尝试检测并强制终止占用进程。
  * 清理失败不阻塞启动，让后续 health check 自然超时报错。
  */
-function ensurePortAvailable(port: number): void {
-	if (process.platform !== "win32") {
-		return;
-	}
-	const occupantPids = parsePortOccupierPids(readPortNetstatOutput(port), port);
-	if (occupantPids.length === 0) {
-		return;
-	}
+export interface WindowsProcessInfo {
+	pid: number;
+	parentPid: number | null;
+	name: string;
+	commandLine: string;
+	creationTimeMs: number | null;
+}
 
-	for (const pid of occupantPids) {
+export type PortOccupantKind =
+	| "orphan_backend"
+	| "active_backend"
+	| "foreign_process"
+	| "unknown";
+
+export interface EnsurePortAvailableDependencies {
+	readNetstat?: (port: number) => string;
+	listProcesses?: () => WindowsProcessInfo[];
+	terminateTree?: (pid: number) => void;
+	selfPid?: number;
+	activeRetryAttempts?: number;
+	activeRetryDelayMs?: number;
+}
+
+function parseCimDateMs(raw: unknown): number | null {
+	if (typeof raw === "number" && Number.isFinite(raw)) {
+		return raw;
+	}
+	if (typeof raw !== "string" || raw.trim().length === 0) {
+		return null;
+	}
+	// PowerShell ConvertTo-Json 对 DateTime 默认序列化为 /Date(1734580000123)/
+	const msMatch = /\/Date\((\d+)\)\//.exec(raw);
+	if (msMatch) {
+		const ms = Number(msMatch[1]);
+		return Number.isFinite(ms) ? ms : null;
+	}
+	const parsed = Date.parse(raw);
+	return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function parseWindowsProcessListJson(jsonText: string): WindowsProcessInfo[] {
+	const trimmed = jsonText.trim();
+	if (trimmed.length === 0) {
+		return [];
+	}
+	const parsed = JSON.parse(trimmed) as unknown;
+	const rows = Array.isArray(parsed) ? parsed : [parsed];
+	const result: WindowsProcessInfo[] = [];
+	for (const row of rows) {
+		if (!row || typeof row !== "object") {
+			continue;
+		}
+		const record = row as Record<string, unknown>;
+		const pid = Number(record.ProcessId);
+		if (!Number.isFinite(pid) || pid <= 0) {
+			continue;
+		}
+		const rawParent = Number(record.ParentProcessId);
+		result.push({
+			pid,
+			parentPid: Number.isFinite(rawParent) && rawParent > 0 ? rawParent : null,
+			name: typeof record.Name === "string" ? record.Name : "",
+			commandLine: typeof record.CommandLine === "string" ? record.CommandLine : "",
+			creationTimeMs: parseCimDateMs(record.CreationDate),
+		});
+	}
+	return result;
+}
+
+function resolveWindowsTool(subPath: string, fallback: string): string {
+	const systemRoot = readProcessEnvironment("SystemRoot") ?? readProcessEnvironment("WINDIR");
+	if (systemRoot && systemRoot.trim().length > 0) {
+		return path.join(systemRoot.trim(), subPath);
+	}
+	return fallback;
+}
+
+function listWindowsProcesses(): WindowsProcessInfo[] {
+	const powershellExe = resolveWindowsTool(
+		path.join("System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+		"powershell",
+	);
+	const command =
+		`"${powershellExe}" -NoProfile -Command "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine,CreationDate | ConvertTo-Json -Compress"`;
+	const stdout = execSync(command, {
+		encoding: "utf-8",
+		timeout: netstatProbeTimeoutMs,
+		windowsHide: true,
+		maxBuffer: 8 * 1024 * 1024,
+	});
+	return parseWindowsProcessListJson(stdout);
+}
+
+function isNeoBackendCommandLine(proc: WindowsProcessInfo): boolean {
+	return /\bbackend\.app\.cli\b/i.test(proc.commandLine);
+}
+
+/**
+ * 判断占用目标端口的进程性质，避免误杀正常运行的 NeoTTS 实例或第三方程序。
+ * 仅当确认为 NeoTTS 后端（`backend.app.cli`）且宿主父进程已不存在或 PID 已被复用时，
+ * 才判定为可安全强杀的孤儿后端进程。
+ */
+export function classifyPortOccupant(
+	pid: number,
+	processByPid: ReadonlyMap<number, WindowsProcessInfo>,
+): PortOccupantKind {
+	const proc = processByPid.get(pid);
+	if (!proc) {
+		return "unknown";
+	}
+	if (!isNeoBackendCommandLine(proc)) {
+		return "foreign_process";
+	}
+	if (proc.parentPid === null) {
+		return "orphan_backend";
+	}
+	const parent = processByPid.get(proc.parentPid);
+	if (!parent) {
+		return "orphan_backend";
+	}
+	if (
+		proc.creationTimeMs !== null &&
+		parent.creationTimeMs !== null &&
+		parent.creationTimeMs > proc.creationTimeMs
+	) {
+		// 父进程创建时间晚于子进程，说明原宿主已退出且该 PID 被新进程复用
+		return "orphan_backend";
+	}
+	return "active_backend";
+}
+
+function terminateProcessTree(pid: number | undefined): void {
+	if (typeof pid !== "number" || !Number.isFinite(pid) || pid <= 0) {
+		return;
+	}
+	if (process.platform === "win32") {
 		try {
-			execSync(`taskkill /PID ${String(pid)} /F`, {
+			const taskkillExe = resolveWindowsTool(path.join("System32", "taskkill.exe"), "taskkill");
+			execSync(`"${taskkillExe}" /PID ${String(pid)} /T /F`, {
 				encoding: "utf-8",
-				timeout: netstatProbeTimeoutMs,
+				timeout: taskkillTimeoutMs,
 				windowsHide: true,
 			});
 		} catch {
-			// 权限不足或进程已退出，不阻塞，后续统一二次校验。
+			// 进程已退出时忽略报错
 		}
+		return;
 	}
+	try {
+		process.kill(pid, "SIGKILL");
+	} catch {
+		// 进程已退出时忽略报错
+	}
+}
 
-	const remainingPids = parsePortOccupierPids(readPortNetstatOutput(port), port);
-	if (remainingPids.length > 0) {
-		throw new Error(
-			`backend port ${String(port)} is still occupied by PID(s): ${remainingPids.join(", ")}`,
-		);
+export function ensurePortAvailable(
+	port: number,
+	dependencies?: EnsurePortAvailableDependencies,
+): void {
+	if (!dependencies && process.platform !== "win32") {
+		return;
+	}
+	const readNetstat = dependencies?.readNetstat ?? readPortNetstatOutput;
+	const listProcesses = dependencies?.listProcesses ?? listWindowsProcesses;
+	const terminateTree = dependencies?.terminateTree ?? terminateProcessTree;
+	const selfPid = dependencies?.selfPid;
+	// 生产路径允许对正在退出尾声的旧 NeoTTS 后端短暂宽容等待（最多 ~3s）；
+	// 单元测试显式传 dependencies 时默认 0 次重试，避免拖慢测试。
+	const maxActiveRetries =
+		dependencies?.activeRetryAttempts ?? (dependencies ? 0 : activePortRetryDefaultAttempts);
+	const retryDelayMs = dependencies?.activeRetryDelayMs ?? activePortRetryDelayMs;
+	const sleepSignal = new Int32Array(new SharedArrayBuffer(4));
+
+	for (let activeAttempt = 0; ; activeAttempt += 1) {
+		const occupantPids = parsePortOccupierPids(readNetstat(port), port, { selfPid });
+		if (occupantPids.length === 0) {
+			return;
+		}
+
+		let processByPid = new Map<number, WindowsProcessInfo>();
+		try {
+			processByPid = new Map(listProcesses().map((proc) => [proc.pid, proc]));
+		} catch {
+			throw new Error(
+				`backend port ${String(port)} is occupied by PID(s): ${occupantPids.join(", ")}, and process inspection failed`,
+			);
+		}
+
+		const orphanPids: number[] = [];
+		const activePids: number[] = [];
+		const foreignDescriptions: string[] = [];
+		const unknownPids: number[] = [];
+
+		for (const pid of occupantPids) {
+			const kind = classifyPortOccupant(pid, processByPid);
+			const info = processByPid.get(pid);
+			switch (kind) {
+				case "orphan_backend":
+					orphanPids.push(pid);
+					break;
+				case "active_backend":
+					activePids.push(pid);
+					break;
+				case "foreign_process":
+					foreignDescriptions.push(
+						info?.name ? `${info.name} (PID ${String(pid)})` : `PID ${String(pid)}`,
+					);
+					break;
+				case "unknown":
+					unknownPids.push(pid);
+					break;
+			}
+		}
+
+		if (activePids.length > 0) {
+			if (activeAttempt < maxActiveRetries) {
+				if (retryDelayMs > 0) {
+					Atomics.wait(sleepSignal, 0, 0, retryDelayMs);
+				}
+				continue;
+			}
+			throw new Error(
+				`backend port ${String(port)} is already in use by an active NeoTTS instance (PID(s): ${activePids.join(", ")})`,
+			);
+		}
+		if (foreignDescriptions.length > 0) {
+			throw new Error(
+				`backend port ${String(port)} is occupied by another application: ${foreignDescriptions.join(", ")}`,
+			);
+		}
+
+		for (const pid of orphanPids) {
+			terminateTree(pid);
+		}
+
+		if (orphanPids.length === 0 && unknownPids.length > 0) {
+			throw new Error(
+				`backend port ${String(port)} is still occupied by unknown PID(s): ${unknownPids.join(", ")}`,
+			);
+		}
+
+		let remainingPids = parsePortOccupierPids(readNetstat(port), port, { selfPid });
+		if (remainingPids.length > 0 && orphanPids.length > 0) {
+			// taskkill 返回后 Windows 内核释放监听套接字可能有几十毫秒延迟，做短暂重试确认
+			for (let attempt = 0; attempt < 5 && remainingPids.length > 0; attempt += 1) {
+				Atomics.wait(sleepSignal, 0, 0, 150);
+				remainingPids = parsePortOccupierPids(readNetstat(port), port, { selfPid });
+			}
+		}
+		if (remainingPids.length > 0) {
+			throw new Error(
+				`backend port ${String(port)} is still occupied by PID(s): ${remainingPids.join(", ")}`,
+			);
+		}
+		return;
 	}
 }
 
@@ -367,23 +605,35 @@ export async function startBackendProcess(
 		});
 	} catch (error) {
 		child.kill();
+		terminateProcessTree(child.pid);
 		throw error;
 	}
 
 	return {
 		origin,
 		async prepareForExit() {
-			const response = await fetchImpl(`${origin}/v1/system/prepare-exit`, {
-				method: "POST",
-			});
-			if (!response.ok) {
-				throw new Error(`backend prepare-exit returned ${response.status}`);
+			const controller = new AbortController();
+			const timer = globalThis.setTimeout(() => controller.abort(), prepareExitTimeoutMs);
+			try {
+				const response = await fetchImpl(`${origin}/v1/system/prepare-exit`, {
+					method: "POST",
+					signal: controller.signal,
+				});
+				if (!response.ok) {
+					throw new Error(`backend prepare-exit returned ${response.status}`);
+				}
+			} finally {
+				globalThis.clearTimeout(timer);
 			}
 		},
 		async stop() {
-			if (child.exitCode !== null || child.killed) {
-				if (monitorTimer !== null) {
-					globalThis.clearInterval(monitorTimer);
+			if (monitorTimer !== null) {
+				globalThis.clearInterval(monitorTimer);
+			}
+			if (child.exitCode !== null) {
+				// Windows 上即使主进程已退出，也顺手清理可能残留的派生子进程
+				if (process.platform === "win32") {
+					terminateProcessTree(child.pid);
 				}
 				return;
 			}
@@ -391,12 +641,15 @@ export async function startBackendProcess(
 			child.kill();
 			await Promise.race([
 				exited,
-				delay(2_000).then(() => {
-					if (child.exitCode === null && !child.killed) {
-						child.kill("SIGKILL");
+				delay(stopGracefulTimeoutMs).then(() => {
+					if (child.exitCode === null) {
+						terminateProcessTree(child.pid);
 					}
 				}),
 			]);
+			if (process.platform === "win32") {
+				terminateProcessTree(child.pid);
+			}
 		},
 		exited,
 	};
@@ -456,9 +709,11 @@ async function waitForHealthy(options: WaitForHealthyOptions): Promise<void> {
 	}
 
 	if (lastError instanceof Error) {
-		throw lastError;
+		throw new Error(
+			`backend health check timed out after ${String(options.timeoutMs)}ms: ${lastError.message}`,
+		);
 	}
-	throw new Error("backend health check timed out");
+	throw new Error(`backend health check timed out after ${String(options.timeoutMs)}ms`);
 }
 
 export function buildDefaultBackendOptions(
