@@ -172,6 +172,15 @@ class ModelWarmupService:
                 self._state.update(status="failed", error="MODEL_WARMUP_FAILED")
             logger.exception("后台模型预热失败，首次推理可重新尝试加载")
 
+    def is_running(self) -> bool:
+        return self.future is not None and not self.future.done()
+
+    def request_stop(self) -> None:
+        """非阻塞通知后台预热停止：用于应用退出阶段，避免阻塞等待大模型加载完成。"""
+        self._stop.set()
+        if self.future is not None:
+            self.future.cancel()
+
     def close(self) -> None:
         self._stop.set()
         # Never cancel a running loader and clear its pool underneath it.

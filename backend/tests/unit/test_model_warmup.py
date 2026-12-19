@@ -273,3 +273,46 @@ def test_acquire_rechecks_handle_after_concurrent_clear(tmp_path, monkeypatch):
     assert closed == [True]
     cache.release_model_handle(acquired.cache_key)
     cache.clear()
+
+
+def test_prepare_exit_does_not_block_on_running_model_warmup(test_app_settings, monkeypatch):
+    """点击关闭触发 POST /v1/system/prepare-exit 时不得阻塞等待后台大模型预热完成。"""
+    import time
+
+    started, release = threading.Event(), threading.Event()
+    clear_called = []
+
+    class SlowWarmupCache:
+        def __init__(self, **kwargs):
+            pass
+
+        def prepare_resources(self):
+            started.set()
+            release.wait(10)
+
+        def get_model_handle(self, **kwargs):
+            pass
+
+        def clear(self):
+            clear_called.append(True)
+
+    monkeypatch.setattr("backend.app.inference.model_cache.PyTorchModelCache", SlowWarmupCache)
+    app = create_app(
+        settings=replace(
+            test_app_settings, preload_on_start=True, preload_voice_ids=("demo",)
+        )
+    )
+    try:
+        with TestClient(app) as client:
+            assert started.wait(2)
+            t0 = time.monotonic()
+            resp = client.post("/v1/system/prepare-exit")
+            elapsed = time.monotonic() - t0
+            assert resp.status_code == 200
+            assert elapsed < 1.0
+            assert app.state.model_warmup._stop.is_set()
+            assert clear_called == []
+            # 放行后台线程，让 TestClient lifespan teardown 干净结束
+            release.set()
+    finally:
+        release.set()

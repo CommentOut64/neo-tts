@@ -214,14 +214,22 @@ def open_logs_folder(request: Request):
 
 def _build_app_exit_service(request: Request) -> AppExitService:
     warmup = getattr(request.app.state, "model_warmup", None)
+    warmup_running = False
     if warmup is not None:
-        warmup.close()
+        request_stop = getattr(warmup, "request_stop", None)
+        if callable(request_stop):
+            request_stop()
+        else:
+            warmup.close()
+        is_running = getattr(warmup, "is_running", None)
+        warmup_running = bool(is_running()) if callable(is_running) else False
     return AppExitService(
         settings=request.app.state.settings,
         edit_session_repository=request.app.state.edit_session_repository,
         edit_session_runtime=request.app.state.edit_session_runtime,
         model_cache=getattr(request.app.state, "model_cache", None),
         editable_inference_gateway_cache=getattr(request.app.state, "editable_inference_gateway_cache", None),
+        skip_model_cache_clear=warmup_running,
     )
 
 

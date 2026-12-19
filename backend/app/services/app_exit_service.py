@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import sys
 from typing import Any
 
 from backend.app.core.settings import AppSettings
@@ -20,12 +21,14 @@ class AppExitService:
         model_cache: Any | None = None,
         editable_inference_gateway_cache: dict[tuple[str, str], Any] | None = None,
         owner_control_client: OwnerControlClient | None = None,
+        skip_model_cache_clear: bool = False,
     ) -> None:
         self._settings = settings
         self._edit_session_repository = edit_session_repository
         self._edit_session_runtime = edit_session_runtime
         self._model_cache = model_cache
         self._editable_inference_gateway_cache = editable_inference_gateway_cache
+        self._skip_model_cache_clear = skip_model_cache_clear
         self._owner_control_client = owner_control_client or OwnerControlClient(
             origin=settings.owner_control_origin,
             token=settings.owner_control_token,
@@ -73,14 +76,22 @@ class AppExitService:
             self._editable_inference_gateway_cache.clear()
 
         gc.collect()
+        # 若后台模型预热线程仍在持有缓存锁加载大模型，退出阶段不与其争锁，交由进程退出由 OS 立即回收资源
+        if self._skip_model_cache_clear:
+            return
         if self._model_cache is not None:
             self._model_cache.clear()
         gc.collect()
 
-        try:
-            import torch
-        except ImportError:
+        # 仅在 torch 已加载且 CUDA 上下文已初始化时才清理显存缓存，避免退出阶段反手触发冷导入 torch/初始化 CUDA
+        torch = sys.modules.get("torch")
+        if torch is None or not hasattr(torch, "cuda"):
+            return
+        is_initialized = getattr(torch.cuda, "is_initialized", None)
+        if callable(is_initialized) and not is_initialized():
             return
 
-        if hasattr(torch, "cuda") and hasattr(torch.cuda, "empty_cache"):
+        if hasattr(torch.cuda, "empty_cache"):
             torch.cuda.empty_cache()
+        if hasattr(torch.cuda, "ipc_collect"):
+            torch.cuda.ipc_collect()
