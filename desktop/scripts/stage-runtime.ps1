@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet("default")]
     [string]$Profile = "default",
 
@@ -327,18 +327,20 @@ function Get-CudaRuntimeMetadata {
         [string]$Value
     )
 
+    # 允许通过环境变量覆写 PyTorch 镜像源（如国内镜像），未设置时保持官方源
+    $indexOverride = [string]$env:NEO_TTS_PYTORCH_INDEX
     if ($Value -eq "cu118") {
         return [ordered]@{
             cudaRuntime  = "cu118"
             runtimeVersion = "py311-cu118-v2"
-            pytorchIndex = "https://download.pytorch.org/whl/cu118"
+            pytorchIndex = $(if ([string]::IsNullOrWhiteSpace($indexOverride)) { "https://download.pytorch.org/whl/cu118" } else { $indexOverride.Trim() })
         }
     }
 
     return [ordered]@{
         cudaRuntime  = "cu128"
         runtimeVersion = "py311-cu128-v2"
-        pytorchIndex = "https://download.pytorch.org/whl/cu128"
+        pytorchIndex = $(if ([string]::IsNullOrWhiteSpace($indexOverride)) { "https://download.pytorch.org/whl/cu128" } else { $indexOverride.Trim() })
     }
 }
 
@@ -473,7 +475,7 @@ function Get-ManifestEntriesFingerprint {
     foreach ($entry in @($Entries | Sort-Object destination, source, category)) {
         $sourcePath = Join-Path $ProjectRoot ([string]$entry.source)
         $lines.Add((
-                "{0}|{1}|{2}|{3}|{4}|{5}" -f
+                "{0}|{1}|{2}|{3}|{4}|{5}|{6}" -f
                 [string]$entry.source,
                 [string]$entry.destination,
                 [string]$entry.category,

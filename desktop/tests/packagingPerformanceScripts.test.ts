@@ -167,4 +167,11 @@ describe("packaging performance scripts", () => {
     expect(offlineUpdate).toContain('RuntimePriority');
     expect(offlineUpdate).toContain('Pass -BaselinePortableRoot');
   });
+
+  it("includes source path content fingerprint in manifest-resources partition hash", () => {
+    const stageRuntime = readFileSync(path.join(process.cwd(), "scripts", "stage-runtime.ps1"), "utf-8");
+
+    expect(stageRuntime).toContain('"{0}|{1}|{2}|{3}|{4}|{5}|{6}" -f');
+    expect(stageRuntime).toContain("(Get-PathFingerprint -Path $sourcePath)");
+  });
 });

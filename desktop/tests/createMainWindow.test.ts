@@ -176,4 +176,53 @@ describe("createMainWindow", () => {
     expect(options.webPreferences?.nodeIntegration).toBe(false);
     expect(options.webPreferences?.preload).toContain("preload.js");
   });
+
+  it("logs renderer console warnings/errors, load failures, and process crashes when runtimeLogger is provided", async () => {
+    vi.resetModules();
+    webContentsOnSpy.mockReset();
+    const runtimeLogger = {
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+    };
+
+    const { createMainWindow } = await import("../src/window/createMainWindow");
+    createMainWindow({ runtimeLogger });
+
+    const consoleHandler = webContentsOnSpy.mock.calls.find((args) => args[0] === "console-message")?.[1];
+    const failLoadHandler = webContentsOnSpy.mock.calls.find((args) => args[0] === "did-fail-load")?.[1];
+    const goneHandler = webContentsOnSpy.mock.calls.find((args) => args[0] === "render-process-gone")?.[1];
+
+    expect(typeof consoleHandler).toBe("function");
+    expect(typeof failLoadHandler).toBe("function");
+    expect(typeof goneHandler).toBe("function");
+
+    consoleHandler({ level: "info", message: "ignored info", lineNumber: 1, sourceId: "http://127.0.0.1:18600/" });
+    consoleHandler({
+      level: "warning",
+      message: "deprecated warning",
+      lineNumber: 12,
+      sourceId: "http://127.0.0.1:18600/assets/index.js",
+    });
+    consoleHandler({
+      level: "error",
+      message: "Failed to load module script",
+      lineNumber: 1,
+      sourceId: "http://127.0.0.1:18600/assets/index.js",
+    });
+    failLoadHandler({}, -102, "ERR_CONNECTION_REFUSED", "http://127.0.0.1:18600/", true);
+    goneHandler({}, { reason: "crashed", exitCode: -1073741819 });
+
+    expect(runtimeLogger.info).not.toHaveBeenCalled();
+    expect(runtimeLogger.warn).toHaveBeenCalledWith(
+      "[renderer:console] deprecated warning (http://127.0.0.1:18600/assets/index.js:12)",
+    );
+    expect(runtimeLogger.error).toHaveBeenCalledWith(
+      "[renderer:console] Failed to load module script (http://127.0.0.1:18600/assets/index.js:1)",
+    );
+    expect(runtimeLogger.error).toHaveBeenCalledWith(
+      "[renderer:did-fail-load] code=-102 mainFrame=true url=http://127.0.0.1:18600/ desc=ERR_CONNECTION_REFUSED",
+    );
+    expect(runtimeLogger.error).toHaveBeenCalledWith("[renderer:gone] reason=crashed exitCode=-1073741819");
+  });
 });

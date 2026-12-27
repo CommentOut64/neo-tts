@@ -681,7 +681,7 @@ export function buildDefaultRunMainOptions(): RunMainOptions {
 		projectRoot: path.resolve(__dirname, "..", ".."),
 		productPaths,
 		startBackend: startBackendProcess,
-		createMainWindow,
+		createMainWindow: () => createMainWindow({ runtimeLogger }),
 		clearRendererCache: async () => {
 			await session.defaultSession.clearCache();
 		},
