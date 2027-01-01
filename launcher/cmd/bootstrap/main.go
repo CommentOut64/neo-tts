@@ -173,8 +173,9 @@ func main() {
 		})
 	}
 
-	latestURL, updateConfigErr := bootstrap.ResolveLatestURL(options.RootDir, options.Channel)
-	metadataClient := &http.Client{Timeout: 5 * time.Second}
+	latestURLs, updateConfigErr := bootstrap.ResolveLatestURLs(options.RootDir, options.Channel)
+	// 放宽至 15s 以适配跨境访问阿里云香港 OSS 的偶发网络抖动
+	metadataClient := &http.Client{Timeout: 15 * time.Second}
 	var snapshotMu sync.Mutex
 	var cached releaseMetadataCache
 
@@ -187,7 +188,7 @@ func main() {
 			if updateConfigErr != nil {
 				return bootstrap.CheckUpdateResponse{Status: bootstrap.UpdateStatusUnavailable, ErrorCode: "update-config-invalid", ErrorMessage: "更新服务配置无效：" + updateConfigErr.Error()}, nil
 			}
-			if strings.TrimSpace(latestURL) == "" {
+			if len(latestURLs) == 0 {
 				state := app.UpdateState()
 				if state.Status != "" && state.Status != bootstrap.UpdateStatusIdle {
 					return state, nil
@@ -198,9 +199,28 @@ func main() {
 			if err != nil {
 				return bootstrap.CheckUpdateResponse{}, err
 			}
-			latest, manifest, err := bootstrap.FetchLatestRelease(ctx, metadataClient, latestURL)
-			if err != nil {
-				return bootstrap.CheckUpdateResponse{}, err
+			var (
+				latest   bootstrap.ChannelLatest
+				manifest bootstrap.ReleaseManifest
+				fetchErr error
+			)
+			for idx, candidateURL := range latestURLs {
+				latest, manifest, fetchErr = bootstrap.FetchLatestRelease(ctx, metadataClient, candidateURL)
+				if fetchErr == nil {
+					if idx > 0 {
+						appendBootstrapLog(session.LogFilePath, "WARN", "primary update source failed, fell back to secondary source", map[string]any{
+							"url": candidateURL,
+						})
+					}
+					break
+				}
+				appendBootstrapLog(session.LogFilePath, "WARN", "update source fetch failed", map[string]any{
+					"url":   candidateURL,
+					"error": fetchErr.Error(),
+				})
+			}
+			if fetchErr != nil {
+				return bootstrap.CheckUpdateResponse{}, fetchErr
 			}
 			response := bootstrap.CheckForRelease(latest, manifest, bootstrap.UpdateCheckOptions{
 				CurrentState:     current,
@@ -209,6 +229,11 @@ func main() {
 			if response.Status == bootstrap.UpdateStatusUpdateAvailable {
 				if err := bootstrap.ValidateOnlineRelease(current, latest, manifest); err != nil {
 					return bootstrap.CheckUpdateResponse{Status: bootstrap.UpdateStatusError, ReleaseID: latest.ReleaseID, ErrorMessage: err.Error()}, nil
+				}
+				if strings.TrimSpace(response.NotesURL) != "" {
+					if notesText := fetchReleaseNotesBestEffort(ctx, response.NotesURL); notesText != "" {
+						response.ReleaseNotes = notesText
+					}
 				}
 			}
 			snapshotMu.Lock()
@@ -242,7 +267,7 @@ func main() {
 					Message:   "update already staged",
 				}, nil
 			}
-			if strings.TrimSpace(latestURL) == "" {
+			if len(latestURLs) == 0 {
 				return bootstrap.DownloadUpdateResponse{}, bootstrap.NewBootstrapError(
 					bootstrap.ErrCodeLatestFetchFailed,
 					"latest release metadata url is not configured",
@@ -772,4 +797,28 @@ func errorString(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+func fetchReleaseNotesBestEffort(ctx context.Context, notesURL string) string {
+	notesCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(notesCtx, http.MethodGet, notesURL, nil)
+	if err != nil {
+		return ""
+	}
+	client := &http.Client{Timeout: 4 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return ""
+	}
+	buf := make([]byte, 16*1024)
+	n, _ := resp.Body.Read(buf)
+	if n <= 0 {
+		return ""
+	}
+	return strings.TrimSpace(string(buf[:n]))
 }

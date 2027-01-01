@@ -77,6 +77,7 @@ type CheckUpdateResponse struct {
 	Status                 UpdateStatus    `json:"status"`
 	ReleaseID              string          `json:"releaseId,omitempty"`
 	NotesURL               string          `json:"notesUrl,omitempty"`
+	ReleaseNotes           string          `json:"releaseNotes,omitempty"`
 	ChangedPackages        []string        `json:"changedPackages,omitempty"`
 	EstimatedDownloadBytes int64           `json:"estimatedDownloadBytes,omitempty"`
 	MinBootstrapVersion    string          `json:"minBootstrapVersion,omitempty"`
@@ -124,6 +125,11 @@ func CheckForUpdate(ctx context.Context, options UpdateCheckOptions) (CheckUpdat
 	}
 	if err := resolvePackageURLs(options.LatestURL, latest.Channel, &manifest); err != nil {
 		return CheckUpdateResponse{}, err
+	}
+	if strings.TrimSpace(manifest.NotesURL) != "" {
+		if resolvedNotes, err := resolveUpdateURLReference(options.LatestURL, latest.Channel, manifest.NotesURL); err == nil {
+			manifest.NotesURL = resolvedNotes
+		}
 	}
 	return CheckForRelease(latest, manifest, options), nil
 }
@@ -219,6 +225,11 @@ func FetchLatestRelease(
 	}
 	if err := resolvePackageURLs(latestURL, latest.Channel, &manifest); err != nil {
 		return ChannelLatest{}, ReleaseManifest{}, err
+	}
+	if strings.TrimSpace(manifest.NotesURL) != "" {
+		if resolvedNotes, err := resolveUpdateURLReference(latestURL, latest.Channel, manifest.NotesURL); err == nil {
+			manifest.NotesURL = resolvedNotes
+		}
 	}
 	return latest, manifest, nil
 }

@@ -3,7 +3,13 @@ import process from "node:process";
 
 import { BrowserWindow, shell } from "electron";
 
+import type { RuntimeLogger } from "../logging/runtimeLogger";
+
 const startupShowFallbackMs = 3_000;
+
+export interface CreateMainWindowOptions {
+	runtimeLogger?: RuntimeLogger;
+}
 
 function isHttpUrl(targetUrl: string): boolean {
 	try {
@@ -23,7 +29,8 @@ function resolveWindowIconPath(): string {
 	return path.resolve(__dirname, "..", "..", "..", "frontend", "public", "512.ico");
 }
 
-export function createMainWindow(): BrowserWindow {
+export function createMainWindow(options: CreateMainWindowOptions = {}): BrowserWindow {
+	const logger = options.runtimeLogger;
 	const mainWindow = new BrowserWindow({
 		width: 1360,
 		height: 860,
@@ -83,6 +90,29 @@ export function createMainWindow(): BrowserWindow {
 	mainWindow.once("ready-to-show", showOnce);
 	// 页面加载失败时 `ready-to-show` 可能不会触发，此时也要显示窗口避免“进程在但窗口不见”。
 	mainWindow.webContents.once("did-fail-load", showOnce);
+
+	if (logger) {
+		mainWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+			logger.error(
+				`[renderer:did-fail-load] code=${errorCode} mainFrame=${String(isMainFrame)} url=${validatedURL} desc=${errorDescription}`,
+			);
+		});
+		mainWindow.webContents.on("render-process-gone", (_event, details) => {
+			logger.error(`[renderer:gone] reason=${details.reason} exitCode=${details.exitCode}`);
+		});
+		mainWindow.webContents.on("console-message", (event) => {
+			if (event.level !== "warning" && event.level !== "error") {
+				return;
+			}
+			const source = event.sourceId ? ` (${event.sourceId}:${event.lineNumber})` : "";
+			const line = `[renderer:console] ${event.message}${source}`;
+			if (event.level === "error") {
+				logger.error(line);
+			} else {
+				logger.warn(line);
+			}
+		});
+	}
 
 	return mainWindow;
 }

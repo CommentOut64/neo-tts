@@ -1,3 +1,4 @@
+import mimetypes
 from pathlib import Path
 from uuid import uuid4
 
@@ -12,11 +13,36 @@ from backend.app.core.logging import configure_logging
 from backend.app.core.settings import AppSettings, get_settings
 
 
+_FRONTEND_MIME_TYPES: tuple[tuple[str, str], ...] = (
+    (".js", "text/javascript"),
+    (".mjs", "text/javascript"),
+    (".css", "text/css"),
+    (".html", "text/html"),
+    (".htm", "text/html"),
+    (".json", "application/json"),
+    (".svg", "image/svg+xml"),
+    (".wasm", "application/wasm"),
+    (".ico", "image/x-icon"),
+    (".woff2", "font/woff2"),
+)
+
+
+def _ensure_frontend_mime_types() -> None:
+    """显式锁定前端静态资源的标准 MIME 类型。
+
+    Windows 下 Python `mimetypes` 默认会读取注册表 `HKEY_CLASSES_ROOT\\<ext>\\Content Type`，
+    当 `.js` 被第三方软件改写为 `text/plain` 时，Chromium 对 ES Module 的严格 MIME 校验会拒载脚本并导致白屏。
+    """
+    for ext, media_type in _FRONTEND_MIME_TYPES:
+        mimetypes.add_type(media_type, ext, strict=True)
+
+
 def _mount_frontend_spa(app: FastAPI, frontend_dir: Path) -> None:
     """非开发模式下，由后端托管前端 SPA 静态资源。
 
     挂载顺序在所有 API 路由之后，确保 /health、/v1/* 等 API 路由优先匹配。
     """
+    _ensure_frontend_mime_types()
     assets_dir = frontend_dir / "assets"
     if assets_dir.is_dir():
         app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")

@@ -177,7 +177,7 @@ func (app *App) handleCheckForUpdate(writer http.ResponseWriter, request *http.R
 		writeError(writer, http.StatusBadRequest, NewBootstrapError("bad-request", "invalid request body", nil, err))
 		return
 	}
-	if current := app.UpdateState(); shouldServeCachedUpdateState(current) {
+	if current := app.UpdateState(); shouldServeCachedUpdateState(current, body.Automatic) {
 		writeJSON(writer, http.StatusOK, current)
 		return
 	}
@@ -307,10 +307,13 @@ func statusCodeForError(err error) int {
 	}
 }
 
-func shouldServeCachedUpdateState(state CheckUpdateResponse) bool {
+func shouldServeCachedUpdateState(state CheckUpdateResponse, automatic bool) bool {
 	switch state.Status {
-	case UpdateStatusDownloading, UpdateStatusReadyToRestart, UpdateStatusError:
+	case UpdateStatusDownloading, UpdateStatusReadyToRestart:
 		return true
+	case UpdateStatusError:
+		// 自动轮询期间返回缓存错误以停止前端轮询；用户手动检查时穿透缓存允许直接重试
+		return automatic
 	default:
 		return false
 	}

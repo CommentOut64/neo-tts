@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet("default")]
     [string]$Profile = "default",
 
@@ -24,6 +24,8 @@ param(
     [switch]$KeepWinUnpacked,
 
     [switch]$SkipReleaseClean,
+
+    [switch]$NoCache,
 
     [switch]$Offline
 )
@@ -173,6 +175,28 @@ function Get-FilteredFiles {
     return Get-ChildItem -LiteralPath $SourcePath -Recurse -File
 }
 
+function Get-FileSha256 {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            $hashBytes = $sha256.ComputeHash($stream)
+            return ([System.BitConverter]::ToString($hashBytes)).Replace("-", "").ToLowerInvariant()
+        }
+        finally {
+            $stream.Dispose()
+        }
+    }
+    finally {
+        $sha256.Dispose()
+    }
+}
+
 function Get-PathFingerprint {
     param(
         [Parameter(Mandatory = $true)]
@@ -185,13 +209,29 @@ function Get-PathFingerprint {
 
     $item = Get-Item -LiteralPath $Path
     if (-not $item.PSIsContainer) {
-        return Get-TextSha256 -Text ("file|{0}|{1}|{2}" -f $item.Name, $item.Length, $item.LastWriteTimeUtc.Ticks)
+        $fileSha256 = Get-FileSha256 -Path $item.FullName
+        return Get-TextSha256 -Text ("file|{0}|{1}|{2}" -f $item.Name, $item.Length, $fileSha256)
+    }
+
+    # 统一使用纯内容 SHA-256 指纹（不依赖 mtime），优先使用仓库 .venv Python
+    $cacheHelper = Join-Path $PSScriptRoot "build_cache.py"
+    $venvPython = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) ".venv\Scripts\python.exe"
+    $pythonExe = if (Test-Path -LiteralPath $venvPython) { $venvPython } else {
+        $pythonCmd = Get-Command "python" -ErrorAction SilentlyContinue
+        if ($null -ne $pythonCmd) { $pythonCmd.Source } else { $null }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($pythonExe) -and (Test-Path -LiteralPath $cacheHelper)) {
+        $digest = (& $pythonExe $cacheHelper "fingerprint" "--path" $Path 2>$null | Select-Object -Last 1)
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace([string]$digest)) {
+            return ([string]$digest).Trim()
+        }
     }
 
     $lines = New-Object System.Collections.Generic.List[string]
     foreach ($file in (Get-FilteredFiles -SourcePath $Path | Sort-Object FullName)) {
         $relativePath = Get-RelativePathNormalized -BasePath $Path -TargetPath $file.FullName
-        $lines.Add(("{0}|{1}|{2}" -f $relativePath, $file.Length, $file.LastWriteTimeUtc.Ticks)) | Out-Null
+        $fileSha256 = Get-FileSha256 -Path $file.FullName
+        $lines.Add(("{0}|{1}|{2}" -f $relativePath, $file.Length, $fileSha256)) | Out-Null
     }
     return Get-TextSha256 -Text (($lines -join "`n"))
 }
@@ -245,6 +285,10 @@ function Test-BuildStepReusable {
         [string[]]$RequiredPaths
     )
 
+    if ($NoCache) {
+        return $false
+    }
+
     $metadataPath = Get-BuildMetadataPath -MetadataRoot $MetadataRoot -StepName $StepName
     if (-not (Test-Path -LiteralPath $metadataPath)) {
         return $false
@@ -259,6 +303,16 @@ function Test-BuildStepReusable {
         if (-not (Test-Path -LiteralPath $requiredPath)) {
             return $false
         }
+    }
+
+    # 双向校验：确认上次记录的输出内容指纹未发生漂移，防止残留旧产物或被篡改
+    $outputFpProp = $metadata.PSObject.Properties["outputFingerprint"]
+    if ($null -eq $outputFpProp -or [string]::IsNullOrWhiteSpace([string]$outputFpProp.Value)) {
+        return $false
+    }
+    $currentOutputFp = Get-FingerprintFromPaths -RootPath $MetadataRoot -Paths $RequiredPaths
+    if ([string]$outputFpProp.Value -ne $currentOutputFp) {
+        return $false
     }
 
     return $true
@@ -280,12 +334,14 @@ function Write-BuildStepMetadata {
     )
 
     Ensure-Directory -Path $MetadataRoot
+    $outputFingerprint = Get-FingerprintFromPaths -RootPath $MetadataRoot -Paths $OutputPaths
     $metadata = [ordered]@{
-        schemaVersion    = 1
-        step             = $StepName
-        inputFingerprint = $InputFingerprint
-        generatedAt      = (Get-Date).ToString("o")
-        outputPaths      = $OutputPaths
+        schemaVersion     = 2
+        step              = $StepName
+        inputFingerprint  = $InputFingerprint
+        outputFingerprint = $outputFingerprint
+        generatedAt       = (Get-Date).ToString("o")
+        outputPaths       = $OutputPaths
     }
     $metadataPath = Get-BuildMetadataPath -MetadataRoot $MetadataRoot -StepName $StepName
     Write-Utf8File -Path $metadataPath -Content ($metadata | ConvertTo-Json -Depth 10)
@@ -736,6 +792,10 @@ function Initialize-InstalledRuntimeRoot {
     foreach ($directoryName in @("backend", "frontend-dist", "config", "GPT_SoVITS", "tools")) {
         Copy-DirectoryContents -SourcePath (Join-Path $appRuntimeRoot $directoryName) -DestinationPath (Join-Path $appCorePackageRoot $directoryName)
     }
+    # 同步 runtime 源码包，与 portable 组装保持一致，避免安装版丢失 runtime/gsv 模块
+    if (Test-Path -LiteralPath (Join-Path $projectRoot "runtime")) {
+        Copy-DirectoryContents -SourcePath (Join-Path $projectRoot "runtime") -DestinationPath (Join-Path $appCorePackageRoot "runtime")
+    }
     Copy-DirectoryContents -SourcePath (Join-Path $appRuntimeRoot "runtime") -DestinationPath (Join-Path $runtimePackageRoot "runtime")
     Copy-DirectoryContents -SourcePath (Join-Path $appRuntimeRoot "models") -DestinationPath (Join-Path $modelsPackageRoot "models")
     Copy-DirectoryContents -SourcePath (Join-Path $appRuntimeRoot "pretrained_models") -DestinationPath (Join-Path $pretrainedModelsPackageRoot "pretrained_models")
@@ -902,6 +962,7 @@ if ($reuseFrontendBuild) {
     Write-Host "[build-integrated-package] Reusing frontend build outputs..."
 }
 else {
+    Remove-DirectoryIfExists -Path $frontendDistRoot -AllowedRoot $frontendRoot
     Invoke-NativeStep -Label "Build frontend" `
         -WorkingDirectory $frontendRoot `
         -FilePath "npm.cmd" `
@@ -917,7 +978,9 @@ $desktopBuildInputPaths = @(
     $desktopSourceRoot,
     (Join-Path $desktopRoot "package.json"),
     (Join-Path $desktopRoot "package-lock.json"),
-    (Join-Path $desktopRoot "tsconfig.json")
+    (Join-Path $desktopRoot "tsconfig.json"),
+    (Join-Path $desktopRoot "electron-builder.yml"),
+    (Join-Path $desktopRoot "packaging")
 )
 $desktopBuildFingerprint = Get-FingerprintFromPaths -RootPath $desktopRoot -Paths $desktopBuildInputPaths
 $desktopBuildRequiredPaths = New-Object System.Collections.Generic.List[string]
@@ -936,6 +999,7 @@ if ($reuseDesktopBuild) {
     Write-Host "[build-integrated-package] Reusing desktop TypeScript build outputs..."
 }
 else {
+    Remove-DirectoryIfExists -Path $desktopDistRoot -AllowedRoot $desktopRoot
     Invoke-NativeStep -Label "Build desktop TypeScript" `
         -WorkingDirectory $desktopRoot `
         -FilePath "npm.cmd" `
@@ -969,34 +1033,49 @@ Invoke-TimedStep -Label "Sync builder stage inputs" -Action {
     Sync-BuilderStageInputs
 }
 
-Invoke-NativeStep -Label "Build bootstrap launchers" `
-    -WorkingDirectory $projectRoot `
-    -FilePath "powershell.exe" `
-    -Arguments @(
-        "-NoProfile",
-        "-ExecutionPolicy", "Bypass",
-        "-File", $buildBootstrapScript
-    )
+$bootstrapBuildInputPaths = @(
+    (Join-Path $projectRoot "launcher\cmd"),
+    (Join-Path $projectRoot "launcher\internal"),
+    (Join-Path $projectRoot "launcher\go.mod"),
+    $buildBootstrapScript,
+    $setupIconPath
+)
+$bootstrapBuildFingerprint = Get-FingerprintFromPaths -RootPath $projectRoot -Paths $bootstrapBuildInputPaths
+$bootstrapBuildOutputPaths = @($launcherBootstrapDistPath, $launcherUpdateAgentDistPath)
+$reuseBootstrapBuild = Test-BuildStepReusable `
+    -MetadataRoot $buildMetadataRoot `
+    -StepName "bootstrap-build" `
+    -InputFingerprint $bootstrapBuildFingerprint `
+    -RequiredPaths $bootstrapBuildOutputPaths
+if ($reuseBootstrapBuild) {
+    Write-Host "[build-integrated-package] Reusing bootstrap launcher binaries..."
+}
+else {
+    Remove-PathIfExists -Path $launcherBootstrapDistPath -AllowedRoot $launcherDistRoot
+    Remove-PathIfExists -Path $launcherUpdateAgentDistPath -AllowedRoot $launcherDistRoot
+    Invoke-NativeStep -Label "Build bootstrap launchers" `
+        -WorkingDirectory $projectRoot `
+        -FilePath "powershell.exe" `
+        -Arguments @(
+            "-NoProfile",
+            "-ExecutionPolicy", "Bypass",
+            "-File", $buildBootstrapScript
+        )
+    Write-BuildStepMetadata `
+        -MetadataRoot $buildMetadataRoot `
+        -StepName "bootstrap-build" `
+        -InputFingerprint $bootstrapBuildFingerprint `
+        -OutputPaths $bootstrapBuildOutputPaths
+}
 
-$builderFailed = $false
-$builderFailure = $null
-try {
-    Invoke-NativeStep -Label "Build Windows dir artifact" `
-        -WorkingDirectory $desktopRoot `
-        -FilePath "npm.cmd" `
-        -Arguments @("run", "package:builder")
-}
-catch {
-    $builderFailed = $true
-    $builderFailure = $_
-    Write-Warning "electron-builder returned a non-zero exit code; falling back to artifact validation."
-}
+# electron-builder 失败必须立即中止，严禁回退复用残留旧产物
+Invoke-NativeStep -Label "Build Windows dir artifact" `
+    -WorkingDirectory $desktopRoot `
+    -FilePath "npm.cmd" `
+    -Arguments @("run", "package:builder")
 
 foreach ($requiredPath in @($winUnpackedRoot, $winUnpackedShellExe, $launcherBootstrapDistPath, $launcherUpdateAgentDistPath)) {
     if (-not (Test-Path -LiteralPath $requiredPath)) {
-        if ($builderFailed) {
-            throw $builderFailure
-        }
         throw "Integrated package validation failed after builder: missing $requiredPath"
     }
 }
@@ -1064,6 +1143,26 @@ if ($Distribution -eq "portable") {
         -Arguments $assemblePortableArgs
 
     $portableRootPath = $portableRootDefaultPath
+    $parityVerifyScript = Join-Path $scriptDir "verify-package-parity.py"
+    $venvParityPython = Join-Path $projectRoot ".venv\Scripts\python.exe"
+    $parityPythonExe = if (Test-Path -LiteralPath $venvParityPython) { $venvParityPython } else {
+        $parityPython = Get-Command "python" -ErrorAction SilentlyContinue
+        if ($null -ne $parityPython) { $parityPython.Source } else { $null }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($parityPythonExe) -and (Test-Path -LiteralPath $parityVerifyScript)) {
+        Invoke-NativeStep -Label "Verify portable package parity" `
+            -WorkingDirectory $desktopRoot `
+            -FilePath $parityPythonExe `
+            -Arguments @(
+                $parityVerifyScript,
+                "--project-root", $projectRoot,
+                "--portable-root", $portableRootPath,
+                "--manifest", (Join-Path $desktopRoot "packaging\manifests\base.v1.json"),
+                "--launcher-dist", $launcherDistRoot,
+                "--win-unpacked", $winUnpackedRoot,
+                "--frontend-dist", $frontendDistRoot
+            )
+    }
     if ($SkipPortableZip) {
         foreach ($requiredPath in @(
                 $winUnpackedBootstrapExe,

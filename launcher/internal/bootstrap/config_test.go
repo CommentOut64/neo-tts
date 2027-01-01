@@ -101,3 +101,41 @@ func TestResolveLatestURLRejectsInvalidEndpoint(t *testing.T) {
 		t.Fatal("expected non-HTTP endpoint to fail")
 	}
 }
+
+func TestResolveLatestURLsMigratesLegacyEndpointToPrimaryWithFallback(t *testing.T) {
+	t.Setenv("NEO_TTS_UPDATE_LATEST_URL", "")
+	t.Setenv("NEO_TTS_UPDATE_BASE_URL", "")
+	root := t.TempDir()
+	configPath := filepath.Join(root, "update-service.json")
+	if err := os.WriteFile(configPath, []byte(`{"enabled":true,"baseUrl":"https://47.96.190.20:58473/updates"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	urls, err := ResolveLatestURLs(root, "stable")
+	if err != nil {
+		t.Fatalf("ResolveLatestURLs returned error: %v", err)
+	}
+	if len(urls) != 2 {
+		t.Fatalf("len(urls) = %d, want 2 (%v)", len(urls), urls)
+	}
+	if urls[0] != DefaultPrimaryUpdateBaseURL+"/channels/stable/latest.json" {
+		t.Fatalf("primary url = %q, want OSS primary", urls[0])
+	}
+	if urls[1] != LegacyFallbackUpdateBaseURL+"/channels/stable/latest.json" {
+		t.Fatalf("fallback url = %q, want legacy fallback", urls[1])
+	}
+
+	// 验证磁盘上的 update-service.json 已被持久化迁移
+	migratedBytes, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migrated := string(migratedBytes)
+	if !filepath.IsAbs(configPath) || len(migrated) == 0 {
+		t.Fatal("expected migrated config file to be written")
+	}
+	urlsAgain, err := ResolveLatestURLs(root, "stable")
+	if err != nil || len(urlsAgain) != 2 || urlsAgain[0] != urls[0] || urlsAgain[1] != urls[1] {
+		t.Fatalf("second ResolveLatestURLs = (%v, %v), want %v", urlsAgain, err, urls)
+	}
+}

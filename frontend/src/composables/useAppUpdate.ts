@@ -243,6 +243,7 @@ function stateFromCheckResponse(
     status: normalizeStatus(response.status, "error"),
     releaseId: response.releaseId ?? previousState.releaseId,
     notesUrl: response.notesUrl ?? previousState.notesUrl,
+    releaseNotes: response.releaseNotes ?? previousState.releaseNotes,
     changedPackages: response.changedPackages ?? previousState.changedPackages,
     estimatedDownloadBytes:
       response.estimatedDownloadBytes ?? previousState.estimatedDownloadBytes,
