@@ -243,6 +243,9 @@ def run_acceptance(
         launch_time = time.time()
         bootstrap_exe = isolated_portable / "NeoTTS.exe"
         env = os.environ.copy()
+        # 清除 IDE/宿主机可能注入的 Electron 环境变量，避免 NeoTTSApp.exe 以 Node 模式秒退
+        for polluted_key in ("ELECTRON_RUN_AS_NODE", "ELECTRON_NO_ATTACH_CONSOLE"):
+            env.pop(polluted_key, None)
         env["NEO_TTS_UPDATE_BASE_URL"] = base_url
         print(f"[online-acceptance] Launching isolated baseline NeoTTS.exe ({baseline_release_id})...")
         subprocess.Popen([str(bootstrap_exe)], cwd=str(isolated_portable), env=env)
@@ -336,6 +339,15 @@ def run_acceptance(
             if installed_ver != remote_pkg["version"]:
                 raise AssertionError(f"Package {pkg_id} version = {installed_ver}, want {remote_pkg['version']}")
         print(f"[online-acceptance] Candidate commit verified: {baseline_release_id} -> {target_release_id}")
+    except Exception:
+        logs_dir = isolated_portable / "data" / "logs"
+        if logs_dir.exists():
+            for pattern in ("launcher_*.log", "electron_*.log"):
+                files = sorted(logs_dir.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+                if files:
+                    tail = files[0].read_text(encoding="utf-8", errors="ignore").splitlines()[-25:]
+                    print(f"[online-acceptance] Tail of {files[0].name}:\n" + "\n".join(tail), file=sys.stderr)
+        raise
     finally:
         kill_processes_under_root(isolated_portable)
         server.shutdown()
