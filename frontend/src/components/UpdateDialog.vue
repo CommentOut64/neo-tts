@@ -61,6 +61,16 @@
         </template>
       </div>
 
+      <div
+        v-if="state.status === 'downloading' && downloadPercentage !== null"
+        class="progress-block"
+      >
+        <el-progress :percentage="downloadPercentage" :stroke-width="8" />
+        <div v-if="byteProgressSummary" class="meta-line">
+          {{ byteProgressSummary }}
+        </div>
+      </div>
+
       <div v-if="state.estimatedDownloadBytes" class="meta-line">
         预计下载体积 {{ formatBytes(state.estimatedDownloadBytes) }}
       </div>
@@ -108,6 +118,13 @@
         >
           正在重启...
         </el-button>
+        <el-button
+          v-else-if="state.status === 'error'"
+          type="primary"
+          @click="$emit('retry')"
+        >
+          重新检查
+        </el-button>
       </div>
     </template>
   </el-dialog>
@@ -122,7 +139,7 @@ const props = defineProps<{
   state: AppUpdateState;
 }>();
 
-defineEmits(["update:visible", "ignore", "start-download", "restart-now"]);
+defineEmits(["update:visible", "ignore", "start-download", "restart-now", "retry"]);
 
 const dialogTitle = computed(() => {
   switch (props.state.status) {
@@ -153,6 +170,37 @@ const progressSummary = computed(() => {
     return `已完成 ${completed}，当前层 ${packageLabel(progress.currentPackageId)}。`;
   }
   return `已完成 ${completed}。`;
+});
+
+const downloadPercentage = computed<number | null>(() => {
+  const progress = props.state.progress;
+  if (!progress) {
+    return null;
+  }
+  const currentBytes = progress.currentPackageBytes ?? 0;
+  const totalBytes = progress.currentPackageTotal ?? 0;
+  if (totalBytes > 0) {
+    const ratio = Math.min(1, Math.max(0, currentBytes / totalBytes));
+    return Math.round(ratio * 100);
+  }
+  if (progress.totalPackages > 0) {
+    const ratio = Math.min(1, Math.max(0, progress.completedPackages / progress.totalPackages));
+    return Math.round(ratio * 100);
+  }
+  return null;
+});
+
+const byteProgressSummary = computed<string>(() => {
+  const progress = props.state.progress;
+  if (!progress) {
+    return "";
+  }
+  const currentBytes = progress.currentPackageBytes ?? 0;
+  const totalBytes = progress.currentPackageTotal ?? 0;
+  if (totalBytes > 0) {
+    return `当前层已下载 ${formatBytes(currentBytes)} / ${formatBytes(totalBytes)}`;
+  }
+  return "";
 });
 
 const errorSummary = computed(() => {
@@ -229,6 +277,12 @@ function packageLabel(packageId: string): string {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.progress-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .meta-line {

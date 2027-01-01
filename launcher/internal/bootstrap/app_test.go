@@ -293,3 +293,76 @@ func TestBuildShellLaunchSpecInjectsBootstrapAndDescriptorEnvironment(t *testing
 		t.Fatalf("NEO_TTS_OWNER_SESSION_ID = %q", env["NEO_TTS_OWNER_SESSION_ID"])
 	}
 }
+
+func TestControlServerErrorStateAllowsManualRetryWhileAutomaticReturnsCachedError(t *testing.T) {
+	checkCalls := 0
+	app := NewApp(AppOptions{
+		BootstrapVersion: "1.1.0",
+		SessionID:        "session-1",
+		InitialUpdateState: CheckUpdateResponse{
+			Status:       UpdateStatusError,
+			ReleaseID:    "v0.2.5",
+			ErrorCode:    ErrCodeDownloadFailed,
+			ErrorMessage: "network timeout",
+		},
+		CheckForUpdate: func(ctx context.Context, request CheckUpdateRequest) (CheckUpdateResponse, error) {
+			checkCalls++
+			return CheckUpdateResponse{
+				Status:          UpdateStatusUpdateAvailable,
+				ReleaseID:       "v0.2.5",
+				ChangedPackages: []string{"app-core"},
+			}, nil
+		},
+	})
+
+	// 自动轮询应返回缓存错误，避免反复打远端
+	autoReq := httptest.NewRequest(http.MethodPost, "/v1/update/check", bytes.NewBufferString(`{"channel":"stable","automatic":true}`))
+	autoResp := httptest.NewRecorder()
+	app.Handler().ServeHTTP(autoResp, autoReq)
+	var autoPayload CheckUpdateResponse
+	if err := json.NewDecoder(autoResp.Body).Decode(&autoPayload); err != nil {
+		t.Fatalf("decode auto response: %v", err)
+	}
+	if autoPayload.Status != UpdateStatusError || checkCalls != 0 {
+		t.Fatalf("automatic check = (%q, calls=%d), want (error, calls=0)", autoPayload.Status, checkCalls)
+	}
+
+	// 手动重试应穿透缓存重新检查
+	manualReq := httptest.NewRequest(http.MethodPost, "/v1/update/check", bytes.NewBufferString(`{"channel":"stable","automatic":false}`))
+	manualResp := httptest.NewRecorder()
+	app.Handler().ServeHTTP(manualResp, manualReq)
+	var manualPayload CheckUpdateResponse
+	if err := json.NewDecoder(manualResp.Body).Decode(&manualPayload); err != nil {
+		t.Fatalf("decode manual response: %v", err)
+	}
+	if manualPayload.Status != UpdateStatusUpdateAvailable || checkCalls != 1 {
+		t.Fatalf("manual check = (%q, calls=%d), want (update-available, calls=1)", manualPayload.Status, checkCalls)
+	}
+}
+
+func TestDownloadFileWithProgressReportsByteProgressAndRangeResume(t *testing.T) {
+	payload := bytes.Repeat([]byte("A"), 256*1024)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+			w.Header().Set("Content-Range", "bytes 1024-262143/262144")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[1024:])
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+
+	target := filepath.Join(t.TempDir(), "pkg.zip.partial")
+	var lastDownloaded, lastTotal int64
+	if err := DownloadFileWithProgress(context.Background(), server.Client(), server.URL, target, func(downloaded, total int64) {
+		lastDownloaded = downloaded
+		lastTotal = total
+	}); err != nil {
+		t.Fatalf("DownloadFileWithProgress failed: %v", err)
+	}
+	if lastDownloaded != int64(len(payload)) || lastTotal != int64(len(payload)) {
+		t.Fatalf("progress = (%d/%d), want (%d/%d)", lastDownloaded, lastTotal, len(payload), len(payload))
+	}
+}

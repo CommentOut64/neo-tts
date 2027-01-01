@@ -76,6 +76,7 @@
       @ignore="ignoreUpdate"
       @start-download="startUpdateDownload"
       @restart-now="restartAndApplyUpdate"
+      @retry="triggerCheckUpdate"
     />
   </el-dialog>
 </template>

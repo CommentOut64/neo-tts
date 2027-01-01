@@ -62,14 +62,15 @@ type UpdateManagerOptions struct {
 }
 
 type UpdateManager struct {
-	rootDir  string
-	store    StateStore
-	client   *http.Client
-	now      func() time.Time
-	download func(context.Context, *http.Client, string, string) error
-	extract  func(string, string) error
-	rename   func(string, string) error
-	log      func(level string, message string, fields map[string]any)
+	rootDir            string
+	store              StateStore
+	client             *http.Client
+	now                func() time.Time
+	download           func(context.Context, *http.Client, string, string) error
+	useDefaultDownload bool
+	extract            func(string, string) error
+	rename             func(string, string) error
+	log                func(level string, message string, fields map[string]any)
 }
 
 func NewUpdateManager(options UpdateManagerOptions) *UpdateManager {
@@ -94,6 +95,7 @@ func NewUpdateManager(options UpdateManagerOptions) *UpdateManager {
 	manager.download = options.Download
 	if manager.download == nil {
 		manager.download = DownloadFile
+		manager.useDefaultDownload = true
 	}
 	manager.extract = options.Extract
 	if manager.extract == nil {
@@ -232,8 +234,26 @@ func (manager *UpdateManager) StageRelease(ctx context.Context, request StageRel
 
 		resolver := request.PackageArchiveResolver
 		if resolver == nil {
-			resolver = func(ctx context.Context, _ string, remotePackage RemotePackage, targetPath string) error {
-				return manager.download(ctx, manager.client, remotePackage.URL, targetPath)
+			resolver = func(ctx context.Context, pkgID string, remotePkg RemotePackage, targetPath string) error {
+				if manager.useDefaultDownload && request.Progress != nil {
+					return DownloadFileWithProgress(ctx, manager.client, remotePkg.URL, targetPath, func(downloadedBytes int64, totalBytes int64) {
+						effectiveTotal := totalBytes
+						if effectiveTotal <= 0 {
+							effectiveTotal = remotePkg.SizeBytes
+						}
+						manager.emitProgress(request.Progress, StageProgress{
+							ReleaseID:         request.ReleaseID,
+							PackageID:         pkgID,
+							PackageVersion:    remotePkg.Version,
+							TotalPackages:     len(request.TargetPackages),
+							CompletedPackages: len(session.CompletedPackages),
+							CurrentBytes:      downloadedBytes,
+							TotalBytes:        effectiveTotal,
+							Status:            "downloading",
+						})
+					})
+				}
+				return manager.download(ctx, manager.client, remotePkg.URL, targetPath)
 			}
 		}
 		if err := resolver(ctx, packageID, remotePackage, archivePath); err != nil {
