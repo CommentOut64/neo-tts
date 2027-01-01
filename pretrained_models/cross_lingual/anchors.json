@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "description": "跨语种 D1 先验频谱锚点表（enc_p = PReLU(R_target + S_speaker)，flow/dec 保持 100% 目标角色条件）。未填写的音域槽位留空（null），运行时自动回退至最近的非空槽位。",
+  "zh": {
+    "default_slot": "female_mid",
+    "slots": {
+      "male_low": {
+        "f0_range_hz": [75, 145],
+        "audio_path": null
+      },
+      "male_mid": {
+        "f0_range_hz": [145, 200],
+        "audio_path": null
+      },
+      "female_mid": {
+        "f0_range_hz": [200, 310],
+        "audio_path": "anchors/zh_female_mid.wav"
+      },
+      "female_high": {
+        "f0_range_hz": [310, 650],
+        "audio_path": null
+      }
+    }
+  }
+}

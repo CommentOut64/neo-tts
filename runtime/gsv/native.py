@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .acoustic import AcousticRunner, split_audio_margins as _split_audio  # noqa: F401 - compatibility export
+from .cross_lingual import Ja2ZhEnhancer
 from .diagnostics import runtime_entrypoint
 from .errors import (
     RuntimeDiagnostic,
@@ -119,6 +120,7 @@ class NativeInferenceBackend:
         )
         self._semantic_runner = SemanticRunner(self.t2s_model)
         self._acoustic_runner = AcousticRunner(self.vq_model, self.hps)
+        self._ja2zh_enhancer = Ja2ZhEnhancer(self.resources_root)
 
     @property
     def _g2pw(self):
@@ -252,27 +254,131 @@ class NativeInferenceBackend:
         with runtime_checkpoint(observer, RuntimePhase.RESOURCE, "resources.frontends", "RESOURCE_MISSING", control):
             self._ensure_frontends()
 
-        # 2. GPT semantic stage
+        # 2. 跨语种 ja->zh 增强 (R2b 两跳轻快中文种子 + D1 R/S 拆源先验条件)
+        spec_obj = features["spectrogram"]
+        sv_obj = features["speaker"]
+        sv_rev = self._frontend_revisions[2] if len(self._frontend_revisions) >= 3 else ""
+        audio_rev = str(features.get("audio_revision") or "")
+        spec_sig = f"{tuple(getattr(spec_obj, 'shape', ()))}:{float(spec_obj.sum().item()):.6f}" if hasattr(spec_obj, "sum") else ""
+        sv_sig = f"{tuple(getattr(sv_obj, 'shape', ()))}:{float(sv_obj.sum().item()):.6f}" if hasattr(sv_obj, "sum") else ""
+        ref_lang = features.get("reference_language")
+        enc_spec_obj = None
+        enc_spec_weight = 0.0
+        ref_hf_atten_db = 0.0
+        xling_mode = "none"
+        xling_anchor_slot = ""
+        xling_anchor_rev = ""
+        xling_seed_id = ""
+        effective_top_p = config.top_p
+        effective_temperature = config.temperature
+        eff_min_p = 0.0
+        eff_eat_floor: float | None = None
+        eff_eat_low = 1.75
+        eff_eat_high = 2.85
+
         ref_phones = list(features["phones"])
+        ref_bert_src = features["bert"]
+        ref_semantic_src = features["semantic"]
+
+        if self._ja2zh_enhancer.should_activate(
+            is_v2pro=bool(getattr(self.vq_model, "is_v2pro", False)),
+            ref_language=ref_lang,
+            target_language=getattr(request, "language", None),
+            resolution=getattr(text_out, "resolution", None),
+            config=config,
+        ):
+            anchor = self._ja2zh_enhancer.resolve_anchor(
+                target_lang="zh",
+                hps=self.hps,
+                sample_rate=self.sample_rate,
+                device=self.device,
+            )
+            if anchor is not None:
+                enc_spec_obj = anchor.spectrogram
+                enc_spec_weight = self._ja2zh_enhancer.resolve_prior_mix_weight(config)
+                ref_hf_atten_db = self._ja2zh_enhancer.resolve_ref_hf_attenuation_db(config)
+                seed_purify = self._ja2zh_enhancer.resolve_seed_purify_strength(config)
+                effective_top_p, effective_temperature = self._ja2zh_enhancer.resolve_effective_sampling(config)
+                eff_min_p, eff_eat_floor, eff_eat_low, eff_eat_high = self._ja2zh_enhancer.resolve_sampling_guards(config)
+                xling_anchor_slot = anchor.slot
+                xling_anchor_rev = anchor.revision
+                xling_mode = "ja2zh_d1"
+                seed_cache_key = (
+                    audio_rev,
+                    spec_sig,
+                    sv_sig,
+                    self._sovits_revision,
+                    str(getattr(self.hps.model, "version", "")),
+                    anchor.slot,
+                    anchor.revision,
+                    f"w={enc_spec_weight:.3f}",
+                    f"hf={ref_hf_atten_db:.2f}",
+                    f"sp={seed_purify:.2f}",
+                    str(self.dtype),
+                )
+                two_hop = self._ja2zh_enhancer.get_or_build_two_hop_seed(
+                    cache_key=seed_cache_key,
+                    anchor=anchor,
+                    prior_anchor_weight=enc_spec_weight,
+                    ref_hf_attenuation_db=ref_hf_atten_db,
+                    seed_purify_strength=seed_purify,
+                    ref_phones=ref_phones,
+                    ref_bert=ref_bert_src,
+                    ref_semantic=ref_semantic_src,
+                    spec_obj=spec_obj,
+                    sv_obj=sv_obj,
+                    semantic_runner=self._semantic_runner,
+                    acoustic_runner=self._acoustic_runner,
+                    ssl_model=self.ssl_model,
+                    vq_model=self.vq_model,
+                    tokenizer=self.tokenizer,
+                    bert_model=self.bert_model,
+                    g2pw_factory=lambda: self._get_g2pw(control, observer),
+                    model_version=self.hps.model.version,
+                    sample_rate=self.sample_rate,
+                    device=self.device,
+                    dtype=self.dtype,
+                    enable_static_kv=self.enable_static_kv,
+                    enable_inference_mode=self.enable_inference_mode,
+                    enable_cuda_graph=self._should_use_cuda_graph(),
+                    control=control,
+                    observer=observer,
+                )
+                if two_hop is not None:
+                    ref_phones = list(two_hop.phones)
+                    ref_bert_src = two_hop.bert
+                    ref_semantic_src = two_hop.semantic
+                    xling_seed_id = two_hop.seed_id
+                    xling_mode = "ja2zh_r2b_d1"
+
+        # 3. GPT semantic stage
         ref_bert = None
         prompt = None
         text_bert = None
         all_phones = None
         all_bert = None
         try:
-            ref_bert = features["bert"].to(device=self.device, dtype=self.dtype)
-            prompt = torch.as_tensor(features["semantic"], dtype=torch.long, device=self.device).view(1, -1)
+            ref_bert = ref_bert_src.to(device=self.device, dtype=self.dtype)
+            prompt = torch.as_tensor(ref_semantic_src, dtype=torch.long, device=self.device).view(1, -1)
             text_bert = text_out.bert.to(device=self.device, dtype=self.dtype)
             all_phones = torch.tensor([ref_phones + list(text_out.phones)], dtype=torch.long, device=self.device)
             all_bert = torch.cat([ref_bert, text_bert], dim=1).unsqueeze(0)
 
+            sem_kwargs: dict[str, Any] = {}
+            if eff_min_p > 0.0 or eff_eat_floor is not None:
+                sem_kwargs = {
+                    "min_p": eff_min_p,
+                    "eat_temperature_floor": eff_eat_floor,
+                    "eat_entropy_low": eff_eat_low,
+                    "eat_entropy_high": eff_eat_high,
+                }
             semantic_out = self._semantic_runner.run(
                 all_phones=all_phones,
                 prompt_semantic=prompt,
                 all_bert=all_bert,
                 top_k=config.top_k,
-                top_p=config.top_p,
-                temperature=config.temperature,
+                top_p=effective_top_p,
+                temperature=effective_temperature,
                 early_stop_num=1500,
                 seed=getattr(config, "seed", None),
                 enable_static_kv=self.enable_static_kv,
@@ -280,18 +386,13 @@ class NativeInferenceBackend:
                 enable_cuda_graph=self._should_use_cuda_graph(),
                 control=control,
                 observer=observer,
+                **sem_kwargs,
             )
         finally:
             del ref_bert, prompt, text_bert, all_phones, all_bert
 
-        # 3. SoVITS acoustic stage
-        spec_obj = features["spectrogram"]
-        sv_obj = features["speaker"]
-        sv_rev = self._frontend_revisions[2] if len(self._frontend_revisions) >= 3 else ""
-        audio_rev = str(features.get("audio_revision") or "")
-        # S4-B1.3: ge 缓存 key 严格包含 sovits_revision / sv_revision / speaker_audio_sha256 / dtype / conditioning 内容摘要
-        spec_sig = f"{tuple(getattr(spec_obj, 'shape', ()))}:{float(spec_obj.sum().item()):.6f}" if hasattr(spec_obj, "sum") else ""
-        sv_sig = f"{tuple(getattr(sv_obj, 'shape', ()))}:{float(sv_obj.sum().item()):.6f}" if hasattr(sv_obj, "sum") else ""
+        # 4. SoVITS acoustic stage
+        # S4-B1.3: ge 缓存 key 严格包含 sovits_revision / sv_revision / speaker_audio_sha256 / dtype / conditioning 内容摘要 / 跨语种锚点摘要
         ge_cache_key = (
             self._sovits_revision,
             sv_rev,
@@ -299,12 +400,19 @@ class NativeInferenceBackend:
             str(self.dtype),
             spec_sig,
             sv_sig,
+            xling_anchor_slot,
+            xling_anchor_rev,
+            f"w={enc_spec_weight:.3f}",
+            f"hf={ref_hf_atten_db:.2f}",
         )
         acoustic_out = self._acoustic_runner.render_segment(
             semantic_tokens=semantic_out.tokens,
             phones=text_out.phones,
             spec=spec_obj,
             sv_emb=sv_obj,
+            enc_spec=enc_spec_obj,
+            enc_spec_weight=enc_spec_weight,
+            ref_hf_attenuation_db=ref_hf_atten_db,
             config=config,
             device=self.device,
             dtype=self.dtype,
@@ -356,6 +464,7 @@ class NativeInferenceBackend:
                     "audio_ms": f"{audio_ms:.0f}",
                     "rtf": f"{rtf:.3f}",
                     "total_ms": f"{total_ms:.1f}",
+                    "xling": xling_mode,
                 },
             ),
         )
@@ -367,6 +476,15 @@ class NativeInferenceBackend:
                 "semantic_eos_trigger": semantic_out.eos_trigger,
                 "semantic_argmax_eos_steps": semantic_out.argmax_eos_steps,
                 "semantic_truncated_at_max_len": semantic_out.stop_reason == "max_len",
+                "cross_lingual_mode": xling_mode,
+                "cross_lingual_anchor_slot": xling_anchor_slot,
+                "cross_lingual_anchor_weight": enc_spec_weight,
+                "cross_lingual_ref_hf_db": ref_hf_atten_db,
+                "cross_lingual_seed_id": xling_seed_id,
+                "cross_lingual_effective_temperature": effective_temperature,
+                "cross_lingual_effective_top_p": effective_top_p,
+                "cross_lingual_min_p": eff_min_p,
+                "cross_lingual_eat_floor": eff_eat_floor,
             }
         )
 
@@ -382,12 +500,83 @@ class NativeInferenceBackend:
         )
 
     def render_boundary(self, request, left, right, features, config, control=None, observer=None):
+        spec_obj = features["spectrogram"]
+        sv_obj = features["speaker"]
+        enc_spec_obj = None
+        enc_spec_weight = 0.0
+        ref_hf_atten_db = 0.0
+        anchor_slot = ""
+        anchor_rev = ""
+        # 边界重渲染与主体片段保持完全一致的 D1 先验与 ref_enc 高频柔化条件，杜绝拼接缝音色跳变
+        right_trace = getattr(right, "trace", None) or {}
+        left_trace = getattr(left, "trace", None) or {}
+        seg_mode = str(right_trace.get("cross_lingual_mode") or left_trace.get("cross_lingual_mode") or "none")
+        if (
+            seg_mode.startswith("ja2zh")
+            and bool(getattr(self.vq_model, "is_v2pro", False))
+            and self._ja2zh_enhancer.is_enabled(config)
+        ):
+            preferred_slot = str(
+                right_trace.get("cross_lingual_anchor_slot")
+                or left_trace.get("cross_lingual_anchor_slot")
+                or ""
+            ) or None
+            anchor = self._ja2zh_enhancer.resolve_anchor(
+                target_lang="zh",
+                hps=self.hps,
+                sample_rate=self.sample_rate,
+                device=self.device,
+                preferred_slot=preferred_slot,
+            )
+            if anchor is not None:
+                enc_spec_obj = anchor.spectrogram
+                anchor_slot = anchor.slot
+                anchor_rev = anchor.revision
+                trace_weight = right_trace.get("cross_lingual_anchor_weight")
+                if trace_weight is None:
+                    trace_weight = left_trace.get("cross_lingual_anchor_weight")
+                enc_spec_weight = (
+                    float(trace_weight)
+                    if trace_weight is not None
+                    else self._ja2zh_enhancer.resolve_prior_mix_weight(config)
+                )
+                trace_hf = right_trace.get("cross_lingual_ref_hf_db")
+                if trace_hf is None:
+                    trace_hf = left_trace.get("cross_lingual_ref_hf_db")
+                ref_hf_atten_db = (
+                    float(trace_hf)
+                    if trace_hf is not None
+                    else self._ja2zh_enhancer.resolve_ref_hf_attenuation_db(config)
+                )
+
+        sv_rev = self._frontend_revisions[2] if len(self._frontend_revisions) >= 3 else ""
+        audio_rev = str(features.get("audio_revision") or "")
+        spec_sig = f"{tuple(getattr(spec_obj, 'shape', ()))}:{float(spec_obj.sum().item()):.6f}" if hasattr(spec_obj, "sum") else ""
+        sv_sig = f"{tuple(getattr(sv_obj, 'shape', ()))}:{float(sv_obj.sum().item()):.6f}" if hasattr(sv_obj, "sum") else ""
+        ge_cache_key = (
+            self._sovits_revision,
+            sv_rev,
+            audio_rev,
+            str(self.dtype),
+            spec_sig,
+            sv_sig,
+            anchor_slot,
+            anchor_rev,
+            f"w={enc_spec_weight:.3f}",
+            f"hf={ref_hf_atten_db:.2f}",
+        )
+
         boundary_out = self._acoustic_runner.render_boundary(
             request=request,
             left=left,
             right=right,
-            spec=features["spectrogram"],
-            sv_emb=features["speaker"],
+            spec=spec_obj,
+            sv_emb=sv_obj,
+            enc_spec=enc_spec_obj,
+            enc_spec_weight=enc_spec_weight,
+            ref_hf_attenuation_db=ref_hf_atten_db,
+            ge_cache_key=ge_cache_key,
+            enable_ge_cache=self.enable_ge_cache,
             config=config,
             device=self.device,
             dtype=self.dtype,
@@ -416,6 +605,12 @@ class NativeInferenceBackend:
         from .types import SegmentRequest
 
         features = self.prepare_reference(request.reference, control, observer)
+        if isinstance(features, dict) and "reference_language" not in features:
+            features = {
+                **features,
+                "reference_language": getattr(request.reference, "language", None),
+                "audio_revision": getattr(request.reference, "content_revision", "") or "",
+            }
         result = self.render_segment(
             SegmentRequest("synthesis", request.text, request.language, language_resolution=request.language_resolution),
             features,
@@ -433,6 +628,7 @@ class NativeInferenceBackend:
         self.vq_model = None
         self._semantic_runner.reset_cuda_graphs()
         self._acoustic_runner.clear_ge_cache()
+        self._ja2zh_enhancer.clear_caches()
         self._g2pw_manager.release()
         if self._frontend_pool is not None:
             self._frontend_pool.release(self._frontend_pool_key)
@@ -450,6 +646,7 @@ class NativeInferenceBackend:
         # S4-B2 / B1.3: 设备或精度迁移前必须彻底销毁所有 CUDA Graph 捕获并清空 ge 缓存（防止跨精度复用已舍入 ge）
         self._semantic_runner.reset_cuda_graphs()
         self._acoustic_runner.clear_ge_cache()
+        self._ja2zh_enhancer.clear_caches()
         self.t2s_model.to(device=device, dtype=dtype)
         if hasattr(self.t2s_model, "rebuild_inference_blocks"):
             self.t2s_model.rebuild_inference_blocks()

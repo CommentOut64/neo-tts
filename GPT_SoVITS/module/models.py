@@ -1046,32 +1046,82 @@ class SynthesizerTrn(nn.Module):
         return o
 
     @torch.no_grad()
-    def compute_reference_ge(self, refer, sv_emb=None):
-        """S4-B1.3: 计算参考音频的 conditioning 向量 (ge, ge_enc)，供缓存复用。"""
-        def _single_ge(_refer, _sv_emb):
+    def compute_reference_ge(
+        self,
+        refer,
+        sv_emb=None,
+        *,
+        enc_refer=None,
+        enc_refer_weight: float = 1.0,
+        ref_hf_attenuation_db: float = 0.0,
+    ):
+        """S4-B1.3: 计算参考音频的 conditioning 向量 (ge, ge_enc)，供缓存复用。
+
+        当提供 enc_refer 或 ref_hf_attenuation_db < 0（且为 v2Pro/v2ProPlus）时，启用跨语种解耦：
+        - 若 ref_hf_attenuation_db < 0，仅对进入 ref_enc 的目标角色频谱在高频段施加平滑余弦搁架衰减，
+          柔化参考音频中的高频漏气包络，而 sv_emb 声纹向量保持 100% 原样不动；
+        - ge（送入 flow / dec）保持 100% 目标角色条件 PReLU(R(refer_mod) + S(sv_emb))；
+        - ge_enc（送入 enc_p）采用按权重混合的频谱风格与角色声纹组合：
+          R_prior = (1 - w) * R(refer_mod) + w * R(enc_refer)，
+          ge_enc = ge_to512(PReLU(R_prior + S(sv_emb)))。
+        """
+        hf_db = float(ref_hf_attenuation_db)
+
+        def _attenuate_hf(_refer):
+            if _refer is None or not self.is_v2pro or hf_db >= 0.0 or _refer.size(1) < 2:
+                return _refer
+            n_bins = _refer.size(1)
+            # 对应 32kHz 下 2.8kHz (0.175 Nyquist) -> 9.5kHz (0.59375 Nyquist) 平滑余弦过渡
+            norm_f = torch.linspace(0.0, 1.0, steps=n_bins, device=_refer.device, dtype=torch.float32)
+            t = torch.clamp((norm_f - 0.175) / (0.59375 - 0.175), 0.0, 1.0)
+            curve = 0.5 * (1.0 - torch.cos(math.pi * t))
+            gain = torch.pow(10.0, (hf_db * curve) / 20.0).to(dtype=_refer.dtype).view(1, -1, 1)
+            return _refer * gain
+
+        def _ref_r(_refer, *, attenuate_hf: bool = False):
             if _refer is None:
                 return None
-            refer_len = torch.tensor(_refer.size(2), device=_refer.device).unsqueeze(0)
-            refer_mask = torch.unsqueeze(commons.sequence_mask(refer_len, _refer.size(2)), 1).to(_refer.dtype)
+            work_refer = _attenuate_hf(_refer) if attenuate_hf else _refer
+            refer_len = torch.tensor(work_refer.size(2), device=work_refer.device).unsqueeze(0)
+            refer_mask = torch.unsqueeze(commons.sequence_mask(refer_len, work_refer.size(2)), 1).to(work_refer.dtype)
             if self.version == "v1":
-                ge = self.ref_enc(_refer * refer_mask, refer_mask)
-            else:
-                ge = self.ref_enc(_refer[:, :704] * refer_mask, refer_mask)
+                return self.ref_enc(work_refer * refer_mask, refer_mask)
+            return self.ref_enc(work_refer[:, :704] * refer_mask, refer_mask)
+
+        def _fuse_ge(_r_vec, _sv_emb):
+            if _r_vec is None:
+                return None
             if self.is_v2pro:
-                _sv_emb = self.sv_emb(_sv_emb)
-                ge = ge + _sv_emb.unsqueeze(-1)
-                ge = self.prelu(ge)
-            return ge
+                _sv_proj = self.sv_emb(_sv_emb)
+                return self.prelu(_r_vec + _sv_proj.unsqueeze(-1))
+            return _r_vec
 
         if type(refer) == list:
+            ref_rs = [_ref_r(_refer, attenuate_hf=True) for _refer in refer]
             ges = [
-                _single_ge(_refer, sv_emb[idx] if self.is_v2pro else None)
-                for idx, _refer in enumerate(refer)
+                _fuse_ge(r_vec, sv_emb[idx] if self.is_v2pro else None)
+                for idx, r_vec in enumerate(ref_rs)
             ]
             ge = torch.stack(ges, 0).mean(0)
         else:
-            ge = _single_ge(refer, sv_emb)
-        ge_enc = self.ge_to512(ge.transpose(2, 1)).transpose(2, 1) if self.is_v2pro else ge
+            ref_rs = [_ref_r(refer, attenuate_hf=True)]
+            ge = _fuse_ge(ref_rs[0], sv_emb)
+
+        w = max(0.0, min(1.0, float(enc_refer_weight)))
+        if enc_refer is not None and self.is_v2pro and w > 0.0:
+            enc_list = enc_refer if type(enc_refer) == list else [enc_refer]
+            sv_list = sv_emb if type(sv_emb) == list else [sv_emb]
+            enc_ges = []
+            for idx, sv_item in enumerate(sv_list):
+                r_base = ref_rs[idx] if idx < len(ref_rs) else ref_rs[0]
+                enc_item = enc_list[idx] if idx < len(enc_list) else enc_list[0]
+                r_enc = _ref_r(enc_item, attenuate_hf=False)
+                r_prior = r_enc if w >= 1.0 else ((1.0 - w) * r_base + w * r_enc)
+                enc_ges.append(_fuse_ge(r_prior, sv_item))
+            ge_prior = torch.stack(enc_ges, 0).mean(0) if len(enc_ges) > 1 else enc_ges[0]
+            ge_enc = self.ge_to512(ge_prior.transpose(2, 1)).transpose(2, 1)
+        else:
+            ge_enc = self.ge_to512(ge.transpose(2, 1)).transpose(2, 1) if self.is_v2pro else ge
         return ge, ge_enc
 
     @torch.no_grad()

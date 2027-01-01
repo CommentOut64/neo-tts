@@ -265,11 +265,14 @@ class GSVRuntime:
             segment = replace(segment, language=resolution.inference_language, language_resolution=resolution)
             with self._model_compute_lock:
                 backend_features = features.payload
-                if isinstance(backend_features, Mapping) and "audio_revision" not in backend_features:
-                    backend_features = {
-                        **backend_features,
-                        "audio_revision": features.metadata.get("audio_revision") or features.content_revision or "",
-                    }
+                if isinstance(backend_features, Mapping):
+                    extra_meta = {}
+                    if "audio_revision" not in backend_features:
+                        extra_meta["audio_revision"] = features.metadata.get("audio_revision") or features.content_revision or ""
+                    if "reference_language" not in backend_features:
+                        extra_meta["reference_language"] = features.metadata.get("reference_language")
+                    if extra_meta:
+                        backend_features = {**backend_features, **extra_meta}
                 payload = current.backend.render_segment(segment, backend_features, config, control, observer)
                 check_cancelled(control, "output.segment", observer)
                 audio = _validated_audio(getattr(payload, "core_audio", getattr(payload, "audio", payload)), control)
@@ -319,7 +322,16 @@ class GSVRuntime:
             if left.sample_rate != current.identity.sample_rate or right.sample_rate != current.identity.sample_rate:
                 raise RuntimeFailure(error_info("BOUNDARY_CONTEXT_INCOMPATIBLE", checkpoint="boundary.validate", message="Boundary sample rates do not match the model.", control=control))
             with self._model_compute_lock:
-                payload = current.backend.render_boundary(boundary, left, right, features.payload, config, control, observer)
+                backend_features = features.payload
+                if isinstance(backend_features, Mapping):
+                    extra_meta = {}
+                    if "audio_revision" not in backend_features:
+                        extra_meta["audio_revision"] = features.metadata.get("audio_revision") or features.content_revision or ""
+                    if "reference_language" not in backend_features:
+                        extra_meta["reference_language"] = features.metadata.get("reference_language")
+                    if extra_meta:
+                        backend_features = {**backend_features, **extra_meta}
+                payload = current.backend.render_boundary(boundary, left, right, backend_features, config, control, observer)
                 check_cancelled(control, "output.boundary", observer)
                 audio = _validated_audio(getattr(payload, "boundary_audio", getattr(payload, "audio", payload)), control)
                 if audio.size == 0:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -163,6 +164,10 @@ class SemanticRunner:
         repetition_penalty: float,
         early_stop_num: int,
         seed: int | None,
+        min_p: float = 0.0,
+        eat_temperature_floor: float | None = None,
+        eat_entropy_low: float = 1.75,
+        eat_entropy_high: float = 2.85,
         control,
         observer,
     ) -> SemanticOutput:
@@ -198,6 +203,10 @@ class SemanticRunner:
                     repetition_penalty=repetition_penalty,
                     early_stop_num=early_stop_num,
                     seed=seed,
+                    min_p=min_p,
+                    eat_temperature_floor=eat_temperature_floor,
+                    eat_entropy_low=eat_entropy_low,
+                    eat_entropy_high=eat_entropy_high,
                     control=control,
                     observer=observer,
                 )
@@ -245,6 +254,10 @@ class SemanticRunner:
                     repetition_penalty=repetition_penalty,
                     seen_mask=step_mask,
                     generator=generator,
+                    min_p=min_p,
+                    eat_temperature_floor=eat_temperature_floor,
+                    eat_entropy_low=eat_entropy_low,
+                    eat_entropy_high=eat_entropy_high,
                 )
                 samples_long = samples.long()
                 y_buf[:, cur_y_len] = samples_long[:, 0]
@@ -356,6 +369,10 @@ class SemanticRunner:
         previous_tokens: torch.Tensor | None = None,
         seen_mask: torch.Tensor | None = None,
         generator: torch.Generator | None = None,
+        min_p: float = 0.0,
+        eat_temperature_floor: float | None = None,
+        eat_entropy_low: float = 1.75,
+        eat_entropy_high: float = 2.85,
     ) -> torch.Tensor:
         if seen_mask is not None:
             work_logits = apply_repetition_penalty_masked(logits, seen_mask, repetition_penalty)
@@ -368,7 +385,31 @@ class SemanticRunner:
             work_logits = logits
 
         temp = max(float(temperature), 1e-5)
-        work_logits = work_logits / temp
+        use_eat = eat_temperature_floor is not None and float(eat_temperature_floor) > 0.0
+        use_min_p = min_p is not None and float(min_p) > 0.0
+
+        if use_eat or use_min_p:
+            # 跨语种高熵防护路径：统一在 FP32 下计算预测熵与 min_p 对数截断，避免 FP16 下溢并保证声线主干不坍缩
+            work_logits = work_logits.float()
+            if use_eat and temp > float(eat_temperature_floor) and float(eat_entropy_high) > float(eat_entropy_low):
+                p_ref = F.softmax(work_logits, dim=-1)
+                ent = -(p_ref * torch.log(p_ref.clamp_min(1e-12))).sum(dim=-1, keepdim=True)
+                alpha = torch.clamp(
+                    (ent - float(eat_entropy_low)) / (float(eat_entropy_high) - float(eat_entropy_low)),
+                    0.0,
+                    1.0,
+                )
+                eff_temp = temp - alpha * (temp - float(eat_temperature_floor))
+                work_logits = work_logits / eff_temp
+            else:
+                work_logits = work_logits / temp
+
+            if use_min_p:
+                mp = min(max(float(min_p), 1e-6), 1.0)
+                max_logit = work_logits.max(dim=-1, keepdim=True).values
+                work_logits = work_logits.masked_fill(work_logits < (max_logit + math.log(mp)), float("-inf"))
+        else:
+            work_logits = work_logits / temp
 
         if top_k is not None and int(top_k) > 0:
             k = min(int(top_k), work_logits.size(-1))
@@ -403,6 +444,10 @@ class SemanticRunner:
         repetition_penalty: float,
         early_stop_num: int,
         seed: int | None,
+        min_p: float = 0.0,
+        eat_temperature_floor: float | None = None,
+        eat_entropy_low: float = 1.75,
+        eat_entropy_high: float = 2.85,
         control,
         observer,
     ) -> SemanticOutput:
@@ -490,6 +535,10 @@ class SemanticRunner:
                     repetition_penalty=repetition_penalty,
                     seen_mask=step_mask,
                     generator=generator,
+                    min_p=min_p,
+                    eat_temperature_floor=eat_temperature_floor,
+                    eat_entropy_low=eat_entropy_low,
+                    eat_entropy_high=eat_entropy_high,
                 )
                 samples_long = samples.long()
                 y_buf[:, cur_y_len] = samples_long[:, 0]
@@ -559,6 +608,10 @@ class SemanticRunner:
         repetition_penalty: float,
         early_stop_num: int,
         seed: int | None,
+        min_p: float = 0.0,
+        eat_temperature_floor: float | None = None,
+        eat_entropy_low: float = 1.75,
+        eat_entropy_high: float = 2.85,
         control,
         observer,
     ) -> SemanticOutput:
@@ -613,6 +666,10 @@ class SemanticRunner:
                     repetition_penalty=repetition_penalty,
                     previous_tokens=y,
                     generator=generator,
+                    min_p=min_p,
+                    eat_temperature_floor=eat_temperature_floor,
+                    eat_entropy_low=eat_entropy_low,
+                    eat_entropy_high=eat_entropy_high,
                 )
                 y = torch.concat([y, samples], dim=1)
 
@@ -678,6 +735,10 @@ class SemanticRunner:
         repetition_penalty: float = 1.35,
         early_stop_num: int = 1500,
         seed: int | None = None,
+        min_p: float = 0.0,
+        eat_temperature_floor: float | None = None,
+        eat_entropy_low: float = 1.75,
+        eat_entropy_high: float = 2.85,
         enable_static_kv: bool = True,
         enable_inference_mode: bool = True,
         enable_cuda_graph: bool = False,
@@ -712,6 +773,10 @@ class SemanticRunner:
                         repetition_penalty=repetition_penalty,
                         early_stop_num=early_stop_num,
                         seed=seed,
+                        min_p=min_p,
+                        eat_temperature_floor=eat_temperature_floor,
+                        eat_entropy_low=eat_entropy_low,
+                        eat_entropy_high=eat_entropy_high,
                         control=control,
                         observer=observer,
                     )
@@ -735,6 +800,10 @@ class SemanticRunner:
                         repetition_penalty=repetition_penalty,
                         early_stop_num=early_stop_num,
                         seed=seed,
+                        min_p=min_p,
+                        eat_temperature_floor=eat_temperature_floor,
+                        eat_entropy_low=eat_entropy_low,
+                        eat_entropy_high=eat_entropy_high,
                         control=control,
                         observer=observer,
                     )
@@ -753,6 +822,10 @@ class SemanticRunner:
                 repetition_penalty=repetition_penalty,
                 early_stop_num=early_stop_num,
                 seed=seed,
+                min_p=min_p,
+                eat_temperature_floor=eat_temperature_floor,
+                eat_entropy_low=eat_entropy_low,
+                eat_entropy_high=eat_entropy_high,
                 control=control,
                 observer=observer,
             )
