@@ -20,7 +20,9 @@ frontend/node_modules/.vite/
 logs/
 promo-v2/
 /onnx
-/pretrained_models
+/pretrained_models/*
+!/pretrained_models/cross_lingual/
+!/pretrained_models/cross_lingual/**
 /onnx_export/
 /frontend/node_modules/
 desktop/node_modules/
