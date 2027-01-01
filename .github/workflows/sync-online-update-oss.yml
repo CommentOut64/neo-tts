@@ -151,12 +151,9 @@ jobs:
           print(f"Verified and reconstructed snapshot for {release_id}")
           PY
 
-      - name: Install ossutil
+      - name: Install Aliyun OSS v2 SDK (V4 signature)
         run: |
-          curl -fsSL https://gosspublic.alicdn.com/ossutil/1.7.19/ossutil-v1.7.19-linux-amd64.zip -o /tmp/ossutil.zip
-          unzip -q /tmp/ossutil.zip -d /tmp/ossutil
-          chmod +x /tmp/ossutil/ossutil-v1.7.19-linux-amd64/ossutil64
-          sudo mv /tmp/ossutil/ossutil-v1.7.19-linux-amd64/ossutil64 /usr/local/bin/ossutil
+          python3 -m pip install --quiet alibabacloud-oss-v2
 
       - name: Upload immutable release then atomic latest.json to Aliyun HK OSS
         env:
@@ -168,29 +165,66 @@ jobs:
           RELEASE_ID: ${{ steps.verify.outputs.release_id }}
           ALLOW_OVERWRITE: ${{ inputs.allow_overwrite }}
         run: |
-          set -euo pipefail
-          ENDPOINT="${OSS_ENDPOINT:-oss-cn-hongkong.aliyuncs.com}"
-          PREFIX="${OSS_PREFIX:-updates}"
-          PREFIX="${PREFIX#/}"
-          PREFIX="${PREFIX%/}"
-          OSS_ROOT="oss://${OSS_BUCKET}/${PREFIX}"
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          import alibabacloud_oss_v2 as oss
 
-          ossutil config -e "$ENDPOINT" -i "$OSS_AK_ID" -k "$OSS_AK_SECRET" -L EN
+          endpoint = (os.environ.get("OSS_ENDPOINT") or "oss-cn-hongkong.aliyuncs.com").strip()
+          bucket = os.environ["OSS_BUCKET"].strip()
+          prefix = (os.environ.get("OSS_PREFIX") or "updates").strip("/")
+          release_id = os.environ["RELEASE_ID"].strip()
+          allow_overwrite = os.environ.get("ALLOW_OVERWRITE", "false").lower() == "true"
 
-          if [ "$ALLOW_OVERWRITE" != "true" ]; then
-            if ossutil stat "${OSS_ROOT}/releases/${RELEASE_ID}/manifest.json" >/dev/null 2>&1; then
-              echo "ERROR: Immutable release ${RELEASE_ID} already exists on OSS. Set allow_overwrite=true only if intentional."
-              exit 1
-            fi
-          fi
+          # 从 endpoint 提取 region，例如 oss-cn-hongkong.aliyuncs.com -> cn-hongkong
+          m = re.match(r"^(?:https?://)?oss-([a-z0-9-]+?)(?:-internal)?\.aliyuncs\.com", endpoint)
+          region = m.group(1) if m else "cn-hongkong"
 
-          # 1. 先上传不可变版本目录与包文件（强缓存）
-          ossutil cp -r -f "/tmp/oss-snapshot/releases/${RELEASE_ID}/" "${OSS_ROOT}/releases/${RELEASE_ID}/" \
-            --meta "Cache-Control:public, max-age=31536000, immutable"
+          cfg = oss.config.load_default()
+          cfg.credentials_provider = oss.credentials.StaticCredentialsProvider(
+              os.environ["OSS_AK_ID"].strip(),
+              os.environ["OSS_AK_SECRET"].strip(),
+          )
+          cfg.region = region
+          cfg.endpoint = endpoint if endpoint.startswith("http") else f"https://{endpoint}"
+          client = oss.Client(cfg)
 
-          # 2. 最后上传 channels/stable/latest.json（禁止缓存，确保原子暴露）
-          ossutil cp -f "/tmp/oss-snapshot/channels/stable/latest.json" "${OSS_ROOT}/channels/stable/latest.json" \
-            --meta "Cache-Control:no-store, no-cache, must-revalidate"
+          manifest_key = f"{prefix}/releases/{release_id}/manifest.json"
+          if not allow_overwrite and client.is_object_exist(bucket=bucket, key=manifest_key):
+              raise SystemExit(f"ERROR: Immutable release {release_id} already exists on OSS ({manifest_key}).")
+
+          snapshot_root = Path("/tmp/oss-snapshot")
+          release_dir = snapshot_root / "releases" / release_id
+          uploader = client.uploader()
+
+          # 1. 先上传不可变版本目录与全部包文件（V4 签名 + 分片上传 + 强缓存）
+          for file_path in sorted(release_dir.rglob("*")):
+              if not file_path.is_file():
+                  continue
+              rel = file_path.relative_to(snapshot_root).as_posix()
+              key = f"{prefix}/{rel}"
+              req = oss.PutObjectRequest(
+                  bucket=bucket,
+                  key=key,
+                  cache_control="public, max-age=31536000, immutable",
+              )
+              uploader.upload_file(req, filepath=str(file_path))
+              print(f"Uploaded immutable: {key} ({file_path.stat().st_size} bytes)")
+
+          # 2. 最后原子上传 channels/stable/latest.json（禁止缓存）
+          latest_path = snapshot_root / "channels" / "stable" / "latest.json"
+          latest_key = f"{prefix}/channels/stable/latest.json"
+          client.put_object_from_file(
+              oss.PutObjectRequest(
+                  bucket=bucket,
+                  key=latest_key,
+                  cache_control="no-store, no-cache, must-revalidate",
+                  content_type="application/json; charset=utf-8",
+              ),
+              filepath=str(latest_path),
+          )
+          print(f"Uploaded atomic pointer: {latest_key}")
+          PY
 
       - name: Public HTTPS smoke check (when ALIYUN_OSS_PUBLIC_BASE_URL is configured)
         env:
