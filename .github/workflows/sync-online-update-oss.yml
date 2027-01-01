@@ -128,6 +128,12 @@ jobs:
           shutil.copy2(manifest_src, out_root / "releases" / release_id / "manifest.json")
           shutil.copy2(src / "latest.json", out_root / "channels" / "stable" / "latest.json")
 
+          notes_flat = src / f"release-notes__{release_id}.md"
+          if notes_flat.exists():
+              notes_dst = out_root / "releases" / release_id / "release-notes" / f"{release_id}.md"
+              notes_dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(notes_flat, notes_dst)
+
           for pkg_id, pkg in manifest["packages"].items():
               version = pkg["version"]
               flat_name = f"pkg__{pkg_id}__{version}.zip"
