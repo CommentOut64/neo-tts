@@ -273,7 +273,9 @@ function Add-LockEntry {
 function Get-FilteredFiles {
     param(
         [Parameter(Mandatory = $true)]
-        [string]$SourcePath
+        [string]$SourcePath,
+
+        [string[]]$ExcludePatterns = @()
     )
 
     $root = Get-Item -LiteralPath $SourcePath
@@ -281,16 +283,35 @@ function Get-FilteredFiles {
         return @($root)
     }
 
+    $normalizedExcludes = @($ExcludePatterns | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     return Get-ChildItem -LiteralPath $SourcePath -Recurse -File | Where-Object {
-        $_.Extension -notin @(".pyc", ".pyo") -and
-        $_.FullName -notmatch "\\__pycache__(\\|$)"
+        if ($_.Extension -in @(".pyc", ".pyo") -or $_.FullName -match "\\(__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache)(\\|$)") {
+            return $false
+        }
+        if ($normalizedExcludes.Count -gt 0) {
+            $rel = Get-RelativePathNormalized -BasePath $SourcePath -TargetPath $_.FullName
+            $segments = $rel.Split("/")
+            foreach ($pattern in $normalizedExcludes) {
+                if ($_.Name -like $pattern -or $rel -like $pattern) {
+                    return $false
+                }
+                foreach ($segment in $segments) {
+                    if ($segment -like $pattern) {
+                        return $false
+                    }
+                }
+            }
+        }
+        return $true
     }
 }
 
 function Get-PathFingerprint {
     param(
         [Parameter(Mandatory = $true)]
-        [string]$Path
+        [string]$Path,
+
+        [string[]]$ExcludePatterns = @()
     )
 
     if (-not (Test-Path -LiteralPath $Path)) {
@@ -303,10 +324,29 @@ function Get-PathFingerprint {
         return Get-TextSha256 -Text ("file|{0}|{1}" -f $item.Name, $fileSha256)
     }
 
+    # 优先使用仓库 .venv Python 运行内容哈希脚本（纯内容 SHA-256，不依赖 mtime）
+    $cacheHelper = Join-Path $PSScriptRoot "build_cache.py"
+    $venvPython = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) ".venv\Scripts\python.exe"
+    $pythonExe = if (Test-Path -LiteralPath $venvPython) { $venvPython } else {
+        $pythonCmd = Get-Command "python" -ErrorAction SilentlyContinue
+        if ($null -ne $pythonCmd) { $pythonCmd.Source } else { $null }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($pythonExe) -and (Test-Path -LiteralPath $cacheHelper)) {
+        $helperArgs = @($cacheHelper, "fingerprint", "--path", $Path)
+        foreach ($pattern in @($ExcludePatterns | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })) {
+            $helperArgs += @("--exclude", $pattern)
+        }
+        $digest = (& $pythonExe @helperArgs 2>$null | Select-Object -Last 1)
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace([string]$digest)) {
+            return ([string]$digest).Trim()
+        }
+    }
+
     $lines = New-Object System.Collections.Generic.List[string]
-    foreach ($file in (Get-FilteredFiles -SourcePath $Path | Sort-Object FullName)) {
+    foreach ($file in (Get-FilteredFiles -SourcePath $Path -ExcludePatterns $ExcludePatterns | Sort-Object FullName)) {
         $relativePath = Get-RelativePathNormalized -BasePath $Path -TargetPath $file.FullName
-        $lines.Add(("{0}|{1}|{2}" -f $relativePath, $file.Length, $file.LastWriteTimeUtc.Ticks)) | Out-Null
+        $fileSha256 = Get-FileSha256 -Path $file.FullName
+        $lines.Add(("{0}|{1}|{2}" -f $relativePath, $file.Length, $fileSha256)) | Out-Null
     }
     return Get-TextSha256 -Text (($lines -join "`n"))
 }
@@ -527,7 +567,9 @@ function Copy-StagedEntry {
 
         [switch]$SkipCopy,
 
-        [switch]$UseHardLinks
+        [switch]$UseHardLinks,
+
+        [string[]]$ExcludePatterns = @()
     )
 
     if (-not (Test-Path -LiteralPath $SourcePath)) {
@@ -542,7 +584,7 @@ function Copy-StagedEntry {
 
     $sourceItem = Get-Item -LiteralPath $SourcePath
     if ($sourceItem.PSIsContainer) {
-        $files = Get-FilteredFiles -SourcePath $SourcePath
+        $files = Get-FilteredFiles -SourcePath $SourcePath -ExcludePatterns $ExcludePatterns
         if (-not $SkipCopy) {
             Remove-PathIfExists -Path $DestinationPath -AllowedRoot $StageRoot
             Ensure-Directory -Path $DestinationPath
@@ -821,6 +863,11 @@ if (-not $reuseManifestPartition) {
 foreach ($entry in $manifestEntries) {
     $sourcePath = Join-Path $projectRoot $entry.source
     $destinationPath = Join-Path $appRuntimeRoot $entry.destination
+    $entryExcludes = @()
+    $excludeProp = $entry.PSObject.Properties["excludePatterns"]
+    if ($null -ne $excludeProp -and $null -ne $excludeProp.Value) {
+        $entryExcludes = @($excludeProp.Value | ForEach-Object { [string]$_ })
+    }
     Copy-StagedEntry -SourcePath $sourcePath `
         -DestinationPath $destinationPath `
         -Category $entry.category `
@@ -832,7 +879,8 @@ foreach ($entry in $manifestEntries) {
         -StageRoot $stageRootPath `
         -Entries $lockEntries `
         -SkipCopy:$reuseManifestPartition `
-        -UseHardLinks
+        -UseHardLinks `
+        -ExcludePatterns $entryExcludes
 }
 if (-not $reuseManifestPartition) {
     Write-PartitionMetadata `
