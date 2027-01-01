@@ -174,7 +174,8 @@ func main() {
 	}
 
 	latestURL, updateConfigErr := bootstrap.ResolveLatestURL(options.RootDir, options.Channel)
-	metadataClient := &http.Client{Timeout: 5 * time.Second}
+	// 放宽至 15s 以适配跨境访问阿里云香港 OSS 的偶发网络抖动
+	metadataClient := &http.Client{Timeout: 15 * time.Second}
 	var snapshotMu sync.Mutex
 	var cached releaseMetadataCache
 
