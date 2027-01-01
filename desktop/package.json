@@ -20,11 +20,14 @@
                     "package:update:cu118":  "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\build-integrated-package.ps1 -Distribution portable -CudaRuntime cu118 -BuildUpdatePackages -SkipPortableZip",
                     "package:update:offline":  "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\build-offline-update-package.ps1",
                     "package:update:online":  "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\prepare-online-update.ps1",
+                    "package:update:online:diff":  "uv run python .\\scripts\\prepare-minimal-online-update.py",
                     "package:runtime:offline":  "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\build-offline-update-package.ps1 -UpdateKind runtime",
                     "package:installed":  "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\build-integrated-package.ps1 -Distribution installed",
                     "package:installed:offline":  "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\build-integrated-package.ps1 -Distribution installed -Offline",
                     "package:verify":  "npm run test \u0026\u0026 uv run pytest ../backend/tests/unit/test_packaged_runtime_settings.py -v",
                     "test:portable-offline-update":  "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\test-portable-offline-update.ps1",
+                    "test:portable-online-update":  "uv run python .\\scripts\\test-portable-online-update.py",
+                    "release:online:push":  "uv run python .\\scripts\\push-online-update-github.py",
                     "package":  "powershell -NoProfile -ExecutionPolicy Bypass -File .\\scripts\\build-integrated-package.ps1"
                 },
     "devDependencies":  {
