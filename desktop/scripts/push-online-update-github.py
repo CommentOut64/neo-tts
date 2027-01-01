@@ -108,6 +108,12 @@ def prepare_flat_assets(snapshot_root: Path, latest: dict, manifest: dict, stagi
     if diff_report.exists():
         stage_file(diff_report, "diff-report.json")
 
+    notes_url = str(manifest.get("notesUrl") or "")
+    if notes_url and not notes_url.startswith(("http://", "https://")):
+        notes_src = snapshot_root / notes_url
+        if notes_src.exists():
+            stage_file(notes_src, f"release-notes__{release_id}.md")
+
     for pkg_id, pkg in manifest["packages"].items():
         version = pkg["version"]
         stage_file(snapshot_root / pkg["url"], f"pkg__{pkg_id}__{version}.zip")

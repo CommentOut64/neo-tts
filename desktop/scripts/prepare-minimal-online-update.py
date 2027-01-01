@@ -6,6 +6,7 @@ Read-only with respect to both baseline and target portable directories.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import fnmatch
 import hashlib
@@ -16,6 +17,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import zipfile
 
 
@@ -67,12 +69,15 @@ def _is_excluded(rel_posix: str, name: str) -> bool:
     return False
 
 
-def scan_layer_tree(root: Path) -> dict[str, tuple[int, str]]:
-    """Return mapping of relative POSIX path -> (size_bytes, sha256)."""
+LARGE_IMMUTABLE_LAYERS = ("runtime", "models", "pretrained-models")
+
+
+def scan_layer_tree(root: Path, hash_contents: bool = True) -> dict[str, tuple[int, str]]:
+    """Return mapping of relative POSIX path -> (size_bytes, sha256 or 'size-only')."""
     if not root.exists():
         return {}
     resolved = root.resolve()
-    files: dict[str, tuple[int, str]] = {}
+    candidates: list[tuple[str, Path, int]] = []
     for dirpath, dirnames, filenames in os.walk(resolved):
         rel_dir = Path(dirpath).relative_to(resolved).as_posix()
         dirnames[:] = [
@@ -84,7 +89,20 @@ def scan_layer_tree(root: Path) -> dict[str, tuple[int, str]]:
             if _is_excluded(rel, filename):
                 continue
             full_path = Path(dirpath) / filename
-            files[rel] = (full_path.stat().st_size, file_sha256(full_path))
+            candidates.append((rel, full_path, full_path.stat().st_size))
+
+    if not hash_contents:
+        return {rel: (size, f"size:{size}") for rel, _, size in candidates}
+
+    def _hash_one(item: tuple[str, Path, int]) -> tuple[str, int, str]:
+        rel, full_path, size = item
+        return rel, size, file_sha256(full_path)
+
+    workers = min(8, max(2, os.cpu_count() or 4))
+    files: dict[str, tuple[int, str]] = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for rel, size, digest in pool.map(_hash_one, candidates):
+            files[rel] = (size, digest)
     return files
 
 
@@ -174,6 +192,7 @@ def compute_diff_report(
     target_portable: Path,
     force_include: set[str],
     full: bool,
+    strict_hash_all: bool = False,
 ) -> dict:
     baseline_state = load_current_state(baseline_portable)
     target_state = load_current_state(target_portable)
@@ -187,10 +206,17 @@ def compute_diff_report(
 
     layers: dict[str, dict] = {}
     for pkg_id in ALL_PACKAGE_ORDER:
+        t0 = time.monotonic()
         base_ver, base_dir = resolve_layer_dir(baseline_portable, baseline_state, pkg_id)
         targ_ver, targ_dir = resolve_layer_dir(target_portable, target_state, pkg_id)
-        base_files = scan_layer_tree(base_dir)
-        targ_files = scan_layer_tree(targ_dir)
+        # 对同版本号的数 GB 不可变大层先做全量文件列表+精确字节大小比对，避免重复读取 15GB 权重/CUDA DLL
+        use_fast_meta = (not strict_hash_all) and pkg_id in LARGE_IMMUTABLE_LAYERS and base_ver == targ_ver
+        base_files = scan_layer_tree(base_dir, hash_contents=not use_fast_meta)
+        targ_files = scan_layer_tree(targ_dir, hash_contents=not use_fast_meta)
+        print(
+            f"[diff] scanned {pkg_id:<18} ({len(base_files)} -> {len(targ_files)} files, {time.monotonic() - t0:.1f}s)",
+            flush=True,
+        )
         base_fp = tree_fingerprint(base_files)
         targ_fp = tree_fingerprint(targ_files)
 
@@ -253,6 +279,7 @@ def build_online_snapshot(
     min_bootstrap_version: str,
     channel: str = "stable",
     notes_url: str = "",
+    notes_file: Path | None = None,
     allow_overwrite: bool = False,
 ) -> Path:
     if channel != "stable":
@@ -310,7 +337,13 @@ def build_online_snapshot(
             "requirements": requirements,
             "packages": packages,
         }
-        if notes_url:
+        if notes_file is not None:
+            notes_rel = f"releases/{release_id}/release-notes/{release_id}.md"
+            notes_dest = temp_dir / notes_rel
+            notes_dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(notes_file, notes_dest)
+            manifest["notesUrl"] = notes_rel
+        elif notes_url:
             manifest["notesUrl"] = notes_url
 
         manifest_rel = f"releases/{release_id}/manifest.json"
@@ -332,7 +365,15 @@ def build_online_snapshot(
         write_json_utf8(temp_dir / f"channels/{channel}/latest.json", latest)
         write_json_utf8(temp_dir / "diff-report.json", report)
 
-        os.rename(temp_dir, output_root)
+        # Windows 刚写完大型 ZIP 后 Defender 可能短暂占用目录句柄，重试 rename 避免偶发 WinError 5
+        for attempt in range(8):
+            try:
+                os.rename(temp_dir, output_root)
+                break
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.5)
     finally:
         if temp_dir.exists():
             shutil.rmtree(temp_dir)
@@ -375,9 +416,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-root", type=Path, default=None)
     parser.add_argument("--min-bootstrap-version", default=None)
     parser.add_argument("--notes-url", default="")
+    parser.add_argument("--notes-file", type=Path, default=None, help="Local Markdown release notes file to embed into snapshot")
     parser.add_argument("--force-include", action="append", default=[])
     parser.add_argument("--full", action="store_true", help="Include all 6 application layers regardless of diff")
     parser.add_argument("--dry-run", action="store_true", help="Only print diff analysis without creating snapshot")
+    parser.add_argument("--strict-hash-all", action="store_true", help="Hash every file in runtime/models/pretrained-models even when version matches")
     parser.add_argument("--allow-overwrite", action="store_true")
     args = parser.parse_args(argv)
 
@@ -411,6 +454,7 @@ def main(argv: list[str] | None = None) -> int:
         target_portable=target_portable,
         force_include=force_include,
         full=args.full,
+        strict_hash_all=args.strict_hash_all,
     )
 
     if args.dry_run:
@@ -431,6 +475,7 @@ def main(argv: list[str] | None = None) -> int:
         output_root=output_root,
         min_bootstrap_version=min_bootstrap,
         notes_url=args.notes_url,
+        notes_file=args.notes_file,
         allow_overwrite=args.allow_overwrite,
     )
     _print_summary(report)
