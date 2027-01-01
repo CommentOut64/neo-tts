@@ -12,41 +12,104 @@ import (
 	"strings"
 )
 
+const (
+	DefaultPrimaryUpdateBaseURL = "https://neo-tts-update.oss-cn-hongkong.aliyuncs.com/updates"
+	LegacyFallbackUpdateBaseURL = "https://47.96.190.20:58473/updates"
+)
+
 type UpdateServiceConfig struct {
-	Enabled   bool   `json:"enabled"`
-	BaseURL   string `json:"baseUrl,omitempty"`
-	LatestURL string `json:"latestUrl,omitempty"`
+	Enabled          bool     `json:"enabled"`
+	BaseURL          string   `json:"baseUrl,omitempty"`
+	FallbackBaseURLs []string `json:"fallbackBaseUrls,omitempty"`
+	LatestURL        string   `json:"latestUrl,omitempty"`
 }
 
 func ResolveLatestURL(rootDir string, channel string) (string, error) {
+	urls, err := ResolveLatestURLs(rootDir, channel)
+	if err != nil || len(urls) == 0 {
+		return "", err
+	}
+	return urls[0], nil
+}
+
+func ResolveLatestURLs(rootDir string, channel string) ([]string, error) {
 	if exact := strings.TrimSpace(os.Getenv("NEO_TTS_UPDATE_LATEST_URL")); exact != "" {
-		return validateUpdateURL(exact)
+		validated, err := validateUpdateURL(exact)
+		if err != nil {
+			return nil, err
+		}
+		return []string{validated}, nil
 	}
 	if base := strings.TrimSpace(os.Getenv("NEO_TTS_UPDATE_BASE_URL")); base != "" {
-		return buildLatestURL(base, channel)
+		built, err := buildLatestURL(base, channel)
+		if err != nil {
+			return nil, err
+		}
+		return []string{built}, nil
 	}
 	path := filepath.Join(filepath.Clean(rootDir), "update-service.json")
 	payload, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", nil
+			return nil, nil
 		}
-		return "", fmt.Errorf("read update service configuration: %w", err)
+		return nil, fmt.Errorf("read update service configuration: %w", err)
 	}
 	var config UpdateServiceConfig
 	if err := json.Unmarshal(payload, &config); err != nil {
-		return "", fmt.Errorf("decode update service configuration: %w", err)
+		return nil, fmt.Errorf("decode update service configuration: %w", err)
 	}
 	if !config.Enabled {
-		return "", nil
+		return nil, nil
 	}
+
+	// 旧版便携包升级到新版 bootstrap 后，自动将退役主地址迁往阿里云香港 OSS，并保留旧地址作为备用源
+	if migrateLegacyUpdateServiceConfig(&config) {
+		_, _ = writeJSONAtomic(path, config)
+	}
+
+	resolved := make([]string, 0, 1+len(config.FallbackBaseURLs))
 	if exact := strings.TrimSpace(config.LatestURL); exact != "" {
-		return validateUpdateURL(exact)
+		validated, err := validateUpdateURL(exact)
+		if err != nil {
+			return nil, err
+		}
+		resolved = appendUniqueString(resolved, validated)
+	} else {
+		if strings.TrimSpace(config.BaseURL) == "" {
+			return nil, fmt.Errorf("update service is enabled but baseUrl is empty")
+		}
+		primary, err := buildLatestURL(config.BaseURL, channel)
+		if err != nil {
+			return nil, err
+		}
+		resolved = appendUniqueString(resolved, primary)
 	}
-	if strings.TrimSpace(config.BaseURL) == "" {
-		return "", fmt.Errorf("update service is enabled but baseUrl is empty")
+
+	for _, fallbackBase := range config.FallbackBaseURLs {
+		if strings.TrimSpace(fallbackBase) == "" {
+			continue
+		}
+		fallbackURL, err := buildLatestURL(fallbackBase, channel)
+		if err != nil {
+			continue
+		}
+		resolved = appendUniqueString(resolved, fallbackURL)
 	}
-	return buildLatestURL(config.BaseURL, channel)
+	return resolved, nil
+}
+
+func migrateLegacyUpdateServiceConfig(config *UpdateServiceConfig) bool {
+	if config == nil || !config.Enabled || strings.TrimSpace(config.LatestURL) != "" {
+		return false
+	}
+	normalizedBase := strings.TrimRight(strings.TrimSpace(config.BaseURL), "/")
+	if !strings.EqualFold(normalizedBase, LegacyFallbackUpdateBaseURL) {
+		return false
+	}
+	config.BaseURL = DefaultPrimaryUpdateBaseURL
+	config.FallbackBaseURLs = appendUniqueString(config.FallbackBaseURLs, LegacyFallbackUpdateBaseURL)
+	return true
 }
 
 func buildLatestURL(baseURL string, channel string) (string, error) {

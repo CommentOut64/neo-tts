@@ -15,6 +15,7 @@ export interface CheckForUpdateResponse {
 	status: string;
 	releaseId?: string;
 	notesUrl?: string;
+	releaseNotes?: string;
 	changedPackages?: string[];
 	estimatedDownloadBytes?: number;
 	minBootstrapVersion?: string;

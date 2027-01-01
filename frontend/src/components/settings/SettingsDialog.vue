@@ -745,6 +745,7 @@ function formatBytes(value: number): string {
       @ignore="ignoreUpdate"
       @start-download="startUpdateDownload"
       @restart-now="restartAndApplyUpdate"
+      @retry="handleCheckUpdate(false)"
     />
   </el-dialog>
 </template>

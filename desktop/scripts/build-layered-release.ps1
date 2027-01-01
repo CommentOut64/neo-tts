@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet("default")]
     [string]$Profile = "default",
 
@@ -392,20 +392,45 @@ function New-PackageArchive {
     $packageOutputRoot = Join-Path $packagesRoot $PackageId
     Ensure-Directory -Path $packageOutputRoot
     $archivePath = Join-Path $packageOutputRoot ("{0}.zip" -f $Version)
+    $fingerprintPath = "$archivePath.fingerprint"
+    $workspaceRoot = Join-Path $temporaryRoot $PackageId
+    Remove-PathIfExists -Path $workspaceRoot -AllowedRoot $temporaryRoot
+    Ensure-Directory -Path $workspaceRoot
+
+    & $Populate $workspaceRoot
+
+    if ((Get-ChildItem -LiteralPath $workspaceRoot -Force | Measure-Object).Count -eq 0) {
+        throw "Package '$PackageId' produced no files."
+    }
+
+    $cacheHelper = Join-Path $PSScriptRoot "build_cache.py"
+    $venvPython = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) ".venv\Scripts\python.exe"
+    $pythonExe = if (Test-Path -LiteralPath $venvPython) { $venvPython } else {
+        $pythonCmd = Get-Command "python" -ErrorAction SilentlyContinue
+        if ($null -ne $pythonCmd) { $pythonCmd.Source } else { $null }
+    }
+    $currentContentFingerprint = ""
+    if (-not [string]::IsNullOrWhiteSpace($pythonExe) -and (Test-Path -LiteralPath $cacheHelper)) {
+        $digest = (& $pythonExe $cacheHelper "fingerprint" "--path" $workspaceRoot 2>$null | Select-Object -Last 1)
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace([string]$digest)) {
+            $currentContentFingerprint = ([string]$digest).Trim()
+        }
+    }
+
+    $canReuseArchive = $false
     if ($KeepExistingPackages -and (Test-Path -LiteralPath $archivePath)) {
+        if (-not [string]::IsNullOrWhiteSpace($currentContentFingerprint) -and (Test-Path -LiteralPath $fingerprintPath)) {
+            $savedFingerprint = (Get-Content -Raw -LiteralPath $fingerprintPath).Trim()
+            if ($savedFingerprint -eq $currentContentFingerprint) {
+                $canReuseArchive = $true
+            }
+        }
+    }
+
+    if ($canReuseArchive) {
         Write-Host "[build-layered-release] Reusing existing package archive: $archivePath"
     }
     else {
-        $workspaceRoot = Join-Path $temporaryRoot $PackageId
-        Remove-PathIfExists -Path $workspaceRoot -AllowedRoot $temporaryRoot
-        Ensure-Directory -Path $workspaceRoot
-
-        & $Populate $workspaceRoot
-
-        if ((Get-ChildItem -LiteralPath $workspaceRoot -Force | Measure-Object).Count -eq 0) {
-            throw "Package '$PackageId' produced no files."
-        }
-
         if (Test-Path -LiteralPath $archivePath) {
             Remove-Item -LiteralPath $archivePath -Force
         }
@@ -414,6 +439,10 @@ function New-PackageArchive {
             -ArchivePath $archivePath `
             -SevenZipExe $sevenZipExe `
             -CompressionLevel $ZipCompressionLevel
+
+        if (-not [string]::IsNullOrWhiteSpace($currentContentFingerprint)) {
+            Write-Utf8File -Path $fingerprintPath -Content $currentContentFingerprint
+        }
     }
 
     if (-not (Test-Path -LiteralPath $archivePath)) {
@@ -552,18 +581,14 @@ if (-not $SkipBootstrapBuild) {
 }
 
 if (-not $SkipShellBuild) {
-    if (-not (Test-Path -LiteralPath (Join-Path $frontendDistPath "index.html"))) {
-        Invoke-NativeStep -Label "Build frontend for layered release" `
-            -WorkingDirectory $frontendRoot `
-            -FilePath "npm.cmd" `
-            -Arguments @("run", "build")
-    }
-    if (-not (Test-Path -LiteralPath $desktopDistPath)) {
-        Invoke-NativeStep -Label "Build desktop TypeScript for layered release" `
-            -WorkingDirectory $desktopRoot `
-            -FilePath "npm.cmd" `
-            -Arguments @("run", "build")
-    }
+    Invoke-NativeStep -Label "Build frontend for layered release" `
+        -WorkingDirectory $frontendRoot `
+        -FilePath "npm.cmd" `
+        -Arguments @("run", "build")
+    Invoke-NativeStep -Label "Build desktop TypeScript for layered release" `
+        -WorkingDirectory $desktopRoot `
+        -FilePath "npm.cmd" `
+        -Arguments @("run", "build")
     Invoke-NativeStep -Label "Build Windows dir artifact for layered release" `
         -WorkingDirectory $desktopRoot `
         -FilePath "npm.cmd" `

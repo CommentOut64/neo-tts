@@ -79,7 +79,8 @@ describe("online release snapshots", () => {
       f.save();
       f.run();
       const manifest = JSON.parse(readFileSync(path.join(f.output, "releases/v0.2.4/manifest.json"), "utf8"));
-      expect(manifest.notesUrl).toBe("https://47.96.190.20:58473/updates/releases/v0.2.4/release-notes/v0.2.4.md");
+      const serviceBase = JSON.parse(readFileSync(path.join(process.cwd(), "packaging/update-service.json"), "utf8")).baseUrl.replace(/\/+$/, "");
+      expect(manifest.notesUrl).toBe(`${serviceBase}/releases/v0.2.4/release-notes/v0.2.4.md`);
       expect(readFileSync(path.join(f.output, "releases/v0.2.4/release-notes/v0.2.4.md"), "utf8")).toBe("更新说明");
     } finally { rmSync(f.root, { recursive: true, force: true }); }
   });

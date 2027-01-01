@@ -1,0 +1,247 @@
+name: Sync Online Update to Aliyun HK OSS
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: "GitHub Draft Release numeric ID created by push-online-update-github.py"
+        required: true
+        type: string
+      delete_draft_after_sync:
+        description: "Delete temporary Draft Release after OSS sync succeeds"
+        required: false
+        default: true
+        type: boolean
+      allow_overwrite:
+        description: "Allow overwriting an already-published immutable release on OSS"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  sync-to-oss:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Draft Release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          mkdir -p /tmp/draft-assets
+          python3 - <<'PY'
+          import json, os, urllib.request
+          from pathlib import Path
+
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          release_id = os.environ["RELEASE_ID"].strip()
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases/{release_id}",
+              headers=headers,
+          )
+          with urllib.request.urlopen(req) as resp:
+              release = json.loads(resp.read().decode("utf-8"))
+
+          assets = release.get("assets") or []
+          if not assets:
+              raise SystemExit(f"Release {release_id} has no assets.")
+
+          dest = Path("/tmp/draft-assets")
+          for asset in assets:
+              name = asset["name"]
+              dl_req = urllib.request.Request(
+                  asset["url"],
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/octet-stream",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              out_path = dest / name
+              with urllib.request.urlopen(dl_req) as dl_resp, out_path.open("wb") as out:
+                  while True:
+                      chunk = dl_resp.read(4 * 1024 * 1024)
+                      if not chunk:
+                          break
+                      out.write(chunk)
+              print(f"Downloaded {name} ({out_path.stat().st_size} bytes)")
+          PY
+
+      - name: Verify checksums and reconstruct OSS snapshot layout
+        id: verify
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, shutil
+          from pathlib import Path
+
+          def sha256(p: Path) -> str:
+              h = hashlib.sha256()
+              with p.open("rb") as f:
+                  for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          src = Path("/tmp/draft-assets")
+          sums_path = src / "SHA256SUMS.txt"
+          if not sums_path.exists():
+              raise SystemExit("Missing SHA256SUMS.txt in draft assets")
+
+          for line in sums_path.read_text(encoding="utf-8").splitlines():
+              line = line.strip()
+              if not line:
+                  continue
+              expected, filename = line.split(None, 1)
+              target = src / filename.strip()
+              if not target.exists():
+                  raise SystemExit(f"Missing asset listed in SHA256SUMS.txt: {filename}")
+              actual = sha256(target)
+              if actual != expected.lower():
+                  raise SystemExit(f"SHA-256 mismatch for {filename}: got {actual}, want {expected}")
+
+          latest = json.loads((src / "latest.json").read_text(encoding="utf-8"))
+          release_id = latest["releaseId"]
+          if not re.fullmatch(r"v\d+\.\d+\.\d+", release_id):
+              raise SystemExit(f"Invalid releaseId: {release_id}")
+
+          manifest_src = src / "manifest.json"
+          if sha256(manifest_src) != latest["manifestSha256"]:
+              raise SystemExit("manifest.json SHA-256 does not match latest.json")
+
+          manifest = json.loads(manifest_src.read_text(encoding="utf-8"))
+          if manifest.get("updateKind") != "application" or "runtime" in (manifest.get("packages") or {}):
+              raise SystemExit("Online sync only allows application updates without runtime")
+
+          out_root = Path("/tmp/oss-snapshot")
+          if out_root.exists():
+              shutil.rmtree(out_root)
+
+          (out_root / "releases" / release_id).mkdir(parents=True, exist_ok=True)
+          (out_root / "channels" / "stable").mkdir(parents=True, exist_ok=True)
+          shutil.copy2(manifest_src, out_root / "releases" / release_id / "manifest.json")
+          shutil.copy2(src / "latest.json", out_root / "channels" / "stable" / "latest.json")
+
+          notes_flat = src / f"release-notes__{release_id}.md"
+          if notes_flat.exists():
+              notes_dst = out_root / "releases" / release_id / "release-notes" / f"{release_id}.md"
+              notes_dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(notes_flat, notes_dst)
+
+          for pkg_id, pkg in manifest["packages"].items():
+              version = pkg["version"]
+              flat_name = f"pkg__{pkg_id}__{version}.zip"
+              pkg_src = src / flat_name
+              if not pkg_src.exists():
+                  raise SystemExit(f"Missing package asset: {flat_name}")
+              if sha256(pkg_src) != pkg["sha256"]:
+                  raise SystemExit(f"Package SHA-256 mismatch for {pkg_id}")
+              dst = out_root / pkg["url"]
+              dst.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(pkg_src, dst)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh_out:
+              gh_out.write(f"release_id={release_id}\n")
+          print(f"Verified and reconstructed snapshot for {release_id}")
+          PY
+
+      - name: Install ossutil
+        run: |
+          curl -fsSL https://gosspublic.alicdn.com/ossutil/1.7.19/ossutil-v1.7.19-linux-amd64.zip -o /tmp/ossutil.zip
+          unzip -q /tmp/ossutil.zip -d /tmp/ossutil
+          chmod +x /tmp/ossutil/ossutil-v1.7.19-linux-amd64/ossutil64
+          sudo mv /tmp/ossutil/ossutil-v1.7.19-linux-amd64/ossutil64 /usr/local/bin/ossutil
+
+      - name: Upload immutable release then atomic latest.json to Aliyun HK OSS
+        env:
+          OSS_AK_ID: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_ID }}
+          OSS_AK_SECRET: ${{ secrets.ALIYUN_OSS_ACCESS_KEY_SECRET }}
+          OSS_BUCKET: ${{ secrets.ALIYUN_OSS_BUCKET }}
+          OSS_ENDPOINT: ${{ secrets.ALIYUN_OSS_ENDPOINT }}
+          OSS_PREFIX: ${{ secrets.ALIYUN_OSS_PREFIX }}
+          RELEASE_ID: ${{ steps.verify.outputs.release_id }}
+          ALLOW_OVERWRITE: ${{ inputs.allow_overwrite }}
+        run: |
+          set -euo pipefail
+          ENDPOINT="${OSS_ENDPOINT:-oss-cn-hongkong.aliyuncs.com}"
+          PREFIX="${OSS_PREFIX:-updates}"
+          PREFIX="${PREFIX#/}"
+          PREFIX="${PREFIX%/}"
+          OSS_ROOT="oss://${OSS_BUCKET}/${PREFIX}"
+
+          ossutil config -e "$ENDPOINT" -i "$OSS_AK_ID" -k "$OSS_AK_SECRET" -L EN
+
+          if [ "$ALLOW_OVERWRITE" != "true" ]; then
+            if ossutil stat "${OSS_ROOT}/releases/${RELEASE_ID}/manifest.json" >/dev/null 2>&1; then
+              echo "ERROR: Immutable release ${RELEASE_ID} already exists on OSS. Set allow_overwrite=true only if intentional."
+              exit 1
+            fi
+          fi
+
+          # 1. 先上传不可变版本目录与包文件（强缓存）
+          ossutil cp -r -f "/tmp/oss-snapshot/releases/${RELEASE_ID}/" "${OSS_ROOT}/releases/${RELEASE_ID}/" \
+            --meta "Cache-Control:public, max-age=31536000, immutable"
+
+          # 2. 最后上传 channels/stable/latest.json（禁止缓存，确保原子暴露）
+          ossutil cp -f "/tmp/oss-snapshot/channels/stable/latest.json" "${OSS_ROOT}/channels/stable/latest.json" \
+            --meta "Cache-Control:no-store, no-cache, must-revalidate"
+
+      - name: Public HTTPS smoke check (when ALIYUN_OSS_PUBLIC_BASE_URL is configured)
+        env:
+          PUBLIC_BASE_URL: ${{ secrets.ALIYUN_OSS_PUBLIC_BASE_URL }}
+          RELEASE_ID: ${{ steps.verify.outputs.release_id }}
+        run: |
+          if [ -z "${PUBLIC_BASE_URL:-}" ]; then
+            echo "ALIYUN_OSS_PUBLIC_BASE_URL not set; skipping public smoke check."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import hashlib, json, os, urllib.request
+
+          base = os.environ["PUBLIC_BASE_URL"].rstrip("/")
+          release_id = os.environ["RELEASE_ID"]
+
+          latest = json.loads(urllib.request.urlopen(f"{base}/channels/stable/latest.json", timeout=20).read().decode("utf-8"))
+          assert latest["releaseId"] == release_id, f"latest.json releaseId mismatch: {latest}"
+
+          manifest_bytes = urllib.request.urlopen(f"{base}/{latest['manifestUrl']}", timeout=20).read()
+          assert hashlib.sha256(manifest_bytes).hexdigest() == latest["manifestSha256"], "manifestSha256 mismatch on public URL"
+          manifest = json.loads(manifest_bytes.decode("utf-8"))
+
+          for pkg_id, pkg in manifest["packages"].items():
+              req = urllib.request.Request(f"{base}/{pkg['url']}", headers={"Range": "bytes=0-0"})
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  assert resp.status == 206, f"Expected 206 Range response for {pkg_id}, got {resp.status}"
+          print(f"Public HTTPS smoke check passed for {release_id}")
+          PY
+
+      - name: Clean up temporary Draft Release
+        if: ${{ inputs.delete_draft_after_sync == true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          python3 - <<'PY'
+          import os, urllib.request
+
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          release_id = os.environ["RELEASE_ID"].strip()
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases/{release_id}",
+              method="DELETE",
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              },
+          )
+          with urllib.request.urlopen(req) as resp:
+              print(f"Deleted temporary Draft Release {release_id} (HTTP {resp.status})")
+          PY

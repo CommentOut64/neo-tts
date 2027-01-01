@@ -39,8 +39,17 @@
       </p>
 
       <p v-else class="summary-text">
-        检测到新的分层更新，以下层包会在本次更新中替换：
+        检测到新版本，更新内容如下：
       </p>
+
+      <div v-if="releaseNoteLines.length" class="notes-section">
+        <div class="package-title">本次更新内容</div>
+        <ul class="notes-list">
+          <li v-for="(line, index) in releaseNoteLines" :key="index">
+            {{ line }}
+          </li>
+        </ul>
+      </div>
 
       <div v-if="state.changedPackages?.length" class="package-section">
         <div class="package-title">本次会替换的层包</div>
@@ -59,6 +68,16 @@
         <template v-if="state.progress.currentPackageId">
           ，当前层 {{ packageLabel(state.progress.currentPackageId) }}
         </template>
+      </div>
+
+      <div
+        v-if="state.status === 'downloading' && downloadPercentage !== null"
+        class="progress-block"
+      >
+        <el-progress :percentage="downloadPercentage" :stroke-width="8" />
+        <div v-if="byteProgressSummary" class="meta-line">
+          {{ byteProgressSummary }}
+        </div>
       </div>
 
       <div v-if="state.estimatedDownloadBytes" class="meta-line">
@@ -108,6 +127,13 @@
         >
           正在重启...
         </el-button>
+        <el-button
+          v-else-if="state.status === 'error'"
+          type="primary"
+          @click="$emit('retry')"
+        >
+          重新检查
+        </el-button>
       </div>
     </template>
   </el-dialog>
@@ -122,7 +148,7 @@ const props = defineProps<{
   state: AppUpdateState;
 }>();
 
-defineEmits(["update:visible", "ignore", "start-download", "restart-now"]);
+defineEmits(["update:visible", "ignore", "start-download", "restart-now", "retry"]);
 
 const dialogTitle = computed(() => {
   switch (props.state.status) {
@@ -153,6 +179,49 @@ const progressSummary = computed(() => {
     return `已完成 ${completed}，当前层 ${packageLabel(progress.currentPackageId)}。`;
   }
   return `已完成 ${completed}。`;
+});
+
+const downloadPercentage = computed<number | null>(() => {
+  const progress = props.state.progress;
+  if (!progress) {
+    return null;
+  }
+  const currentBytes = progress.currentPackageBytes ?? 0;
+  const totalBytes = progress.currentPackageTotal ?? 0;
+  if (totalBytes > 0) {
+    const ratio = Math.min(1, Math.max(0, currentBytes / totalBytes));
+    return Math.round(ratio * 100);
+  }
+  if (progress.totalPackages > 0) {
+    const ratio = Math.min(1, Math.max(0, progress.completedPackages / progress.totalPackages));
+    return Math.round(ratio * 100);
+  }
+  return null;
+});
+
+const byteProgressSummary = computed<string>(() => {
+  const progress = props.state.progress;
+  if (!progress) {
+    return "";
+  }
+  const currentBytes = progress.currentPackageBytes ?? 0;
+  const totalBytes = progress.currentPackageTotal ?? 0;
+  if (totalBytes > 0) {
+    return `当前层已下载 ${formatBytes(currentBytes)} / ${formatBytes(totalBytes)}`;
+  }
+  return "";
+});
+
+const releaseNoteLines = computed<string[]>(() => {
+  const raw = props.state.releaseNotes?.trim();
+  if (!raw) {
+    return [];
+  }
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"))
+    .map((line) => line.replace(/^[-*•]\s+/, ""));
 });
 
 const errorSummary = computed(() => {
@@ -211,6 +280,23 @@ function packageLabel(packageId: string): string {
   color: var(--color-danger, #c0392b);
 }
 
+.notes-section {
+  background: var(--color-secondary);
+  padding: 12px;
+  border-radius: 6px;
+}
+
+.notes-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--color-foreground);
+}
+
 .package-section {
   background: var(--color-secondary);
   padding: 12px;
@@ -229,6 +315,12 @@ function packageLabel(packageId: string): string {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.progress-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .meta-line {

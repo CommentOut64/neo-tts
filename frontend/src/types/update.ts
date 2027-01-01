@@ -23,6 +23,7 @@ export interface AppUpdateState {
   status: AppUpdateStatus;
   releaseId?: string;
   notesUrl?: string;
+  releaseNotes?: string;
   changedPackages?: string[];
   estimatedDownloadBytes?: number;
   minBootstrapVersion?: string;
@@ -40,6 +41,7 @@ export interface AppUpdateCheckResponse {
   status: Exclude<AppUpdateStatus, "idle" | "checking" | "switching">;
   releaseId?: string;
   notesUrl?: string;
+  releaseNotes?: string;
   changedPackages?: string[];
   estimatedDownloadBytes?: number;
   minBootstrapVersion?: string;

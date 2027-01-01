@@ -13,23 +13,20 @@
       "profileTags": []
     },
     {
-      "source": "backend/__init__.py",
-      "destination": "backend/__init__.py",
-      "category": "backend",
-      "layerPackage": "app-core",
-      "kind": "file",
-      "required": true,
-      "overwritePolicy": "replace",
-      "profileTags": []
-    },
-    {
-      "source": "backend/app",
-      "destination": "backend/app",
+      "source": "backend",
+      "destination": "backend",
       "category": "backend",
       "layerPackage": "app-core",
       "kind": "directory",
       "required": true,
       "overwritePolicy": "replace",
+      "excludePatterns": [
+        "tests",
+        ".pytest_cache",
+        "__pycache__",
+        "*.pyc",
+        "*.pyo"
+      ],
       "profileTags": []
     },
     {
