@@ -30,23 +30,6 @@
       "profileTags": []
     },
     {
-      "source": "runtime",
-      "destination": "runtime",
-      "category": "backend",
-      "layerPackage": "app-core",
-      "kind": "directory",
-      "required": true,
-      "overwritePolicy": "replace",
-      "excludePatterns": [
-        "tests",
-        ".pytest_cache",
-        "__pycache__",
-        "*.pyc",
-        "*.pyo"
-      ],
-      "profileTags": []
-    },
-    {
       "source": "GPT_SoVITS",
       "destination": "GPT_SoVITS",
       "category": "gpt-sovits",
