@@ -39,8 +39,17 @@
       </p>
 
       <p v-else class="summary-text">
-        检测到新的分层更新，以下层包会在本次更新中替换：
+        检测到新版本，更新内容如下：
       </p>
+
+      <div v-if="releaseNoteLines.length" class="notes-section">
+        <div class="package-title">本次更新内容</div>
+        <ul class="notes-list">
+          <li v-for="(line, index) in releaseNoteLines" :key="index">
+            {{ line }}
+          </li>
+        </ul>
+      </div>
 
       <div v-if="state.changedPackages?.length" class="package-section">
         <div class="package-title">本次会替换的层包</div>
@@ -203,6 +212,18 @@ const byteProgressSummary = computed<string>(() => {
   return "";
 });
 
+const releaseNoteLines = computed<string[]>(() => {
+  const raw = props.state.releaseNotes?.trim();
+  if (!raw) {
+    return [];
+  }
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"))
+    .map((line) => line.replace(/^[-*•]\s+/, ""));
+});
+
 const errorSummary = computed(() => {
   if (props.state.errorCode === "switch-failed") {
     return props.state.errorMessage || "上次更新失败，已回滚到当前稳定版本，可稍后重试。";
@@ -257,6 +278,23 @@ function packageLabel(packageId: string): string {
 
 .error-text {
   color: var(--color-danger, #c0392b);
+}
+
+.notes-section {
+  background: var(--color-secondary);
+  padding: 12px;
+  border-radius: 6px;
+}
+
+.notes-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--color-foreground);
 }
 
 .package-section {
